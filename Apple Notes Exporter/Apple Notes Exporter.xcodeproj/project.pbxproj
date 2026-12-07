@@ -1203,7 +1203,7 @@
 		};
 		25479E582E1C5D08003E49E6 /* XCRemoteSwiftPackageReference "swift-html-to-pdf" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/coenttb/swift-html-to-pdf/";
+			repositoryURL = "https://github.com/kzaremski/swift-html-to-pdf/";
 			requirement = {
 				kind = upToNextMajorVersion;
 				minimumVersion = 0.4.0;

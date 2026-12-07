@@ -200,7 +200,7 @@ struct LicensePermissionsView: View {
                                 name: "swift-html-to-pdf",
                                 licenseType: "Apache 2.0 License (with Runtime Library Exception)",
                                 copyright: "Copyright coenttb",
-                                url: "https://github.com/coenttb/swift-html-to-pdf",
+                                url: "https://github.com/kzaremski/swift-html-to-pdf",
                                 filename: "swift-html-to-pdf-LICENSE"
                             )
                             LicenseEntryView(
