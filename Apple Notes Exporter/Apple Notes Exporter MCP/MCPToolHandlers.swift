@@ -154,6 +154,17 @@ enum MCPToolHandlers {
                     ]),
                     "font_size": .object(["type": .string("number"),
                         "description": .string("Font size in points (default: 14).")]),
+                    "docx_font": .object([
+                        "type": .string("string"),
+                        "description": .string("Body font for docx output (default: calibri). Unknown values are rejected."),
+                        "enum": .array(DOCXConfiguration.FontFamily.allCases.map { .string($0.cliToken) })
+                    ]),
+                    "docx_font_size": .object([
+                        "type": .string("number"),
+                        "description": .string("Body font size in points for docx output (default: 11). Headings scale with it."),
+                        "minimum": .double(DOCXConfiguration.sizeRange.lowerBound),
+                        "maximum": .double(DOCXConfiguration.sizeRange.upperBound)
+                    ]),
                     "date_format": .object([
                         "type": .string("string"),
                         "description": .string("Date format for the filename prefix. Only used with add_date_prefix."),
@@ -377,6 +388,23 @@ enum MCPToolHandlers {
             return errorText("'concatenate' is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure, so there is nothing to join.")
         }
 
+        // DOCX typography. Unlike font_family, which silently falls through on
+        // an unknown value, these are rejected the same way the CLI rejects
+        // them, and before anything is written to disk.
+        var docxConfig = DOCXConfiguration.defaultConfiguration
+        let docxFontArg = args["docx_font"]
+        let docxSizeArg = args["docx_font_size"]
+        if let docxFontArg, docxFontArg.stringValue == nil {
+            return errorText("'docx_font' must be a string. Valid fonts: \(DOCXConfiguration.FontFamily.advertisedTokens).")
+        }
+        let docxSize = docxSizeArg.flatMap { $0.doubleValue ?? $0.intValue.map(Double.init) }
+        if docxSizeArg != nil && docxSize == nil {
+            return errorText("'docx_font_size' must be a number.")
+        }
+        if let message = docxConfig.apply(font: docxFontArg?.stringValue, size: docxSize) {
+            return errorText(message)
+        }
+
         // With zip the export is staged in a folder beside the archive and the
         // archive replaces it, so the caller's directory never holds loose
         // note files. The staging path stays inside the checked output path.
@@ -439,6 +467,8 @@ enum MCPToolHandlers {
                 linkEmbeddedImages: configs.html.linkEmbeddedImages
             )
         }
+
+        configs.docx = docxConfig
 
         if let htmlIndexes = args["html_indexes"]?.boolValue {
             configs.html.writeFolderIndexes = htmlIndexes
