@@ -379,6 +379,20 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertFalse(s.contains("urn:uuid:test-note-id"))
     }
 
+    func test_epub_chapter_keeps_color_spans_and_parses() throws {
+        // The markup NoteHTMLGenerator emits for colored and highlighted text
+        // (#47): innermost spans with double-quoted style attributes.
+        let html = "<html><body><b><span style=\"color: #FF0000\">red</span>"
+            + "<span style=\"color: #00796B; background-color: rgba(0, 199, 190, 0.18)\">mint</span></b>"
+            + "<br><span style=\"color: rgba(0, 0, 255, 0.50)\">a &amp; b</span></body></html>"
+        let note = sampleNote(html: html)
+        let chapter = try XCTUnwrap(readZIPEntry(note.toEPUB(), named: "OEBPS/chapter1.xhtml"))
+        let s = String(data: chapter, encoding: .utf8) ?? ""
+        XCTAssertTrue(s.contains("<span style=\"color: #FF0000\">red</span>"))
+        XCTAssertTrue(s.contains("background-color: rgba(0, 199, 190, 0.18)"))
+        XCTAssertTrue(XMLParser(data: chapter).parse(), "chapter XHTML with color spans should be well-formed")
+    }
+
     func test_epub_chapter_closes_void_tags_and_numeric_nbsp() throws {
         let html = "<html><body><p>Hi<br>there&nbsp;x<img src=\"a.png\" alt=\"a\"></p></body></html>"
         let note = sampleNote(html: html)
