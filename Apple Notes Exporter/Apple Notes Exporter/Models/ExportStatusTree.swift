@@ -108,6 +108,34 @@ enum ExportRunStatus: Equatable {
 ///
 /// GUI only. The CLI, the MCP server and the Shortcuts actions do not go
 /// through `ExportViewModel` and have no use for it.
+// MARK: - Log Line Markers
+
+/// The glyphs that mark a line of the flat export log, and the Errors Only
+/// filter built on them.
+///
+/// The filter compares Unicode scalars, not Characters. A warning is written
+/// as U+26A0 followed by the text variation selector U+FE0E, which Swift
+/// treats as one Character that is not equal to a bare U+26A0, so a
+/// Character-level `contains` drops every warning line.
+enum ExportLogLine {
+    static let failureMarker = "\u{2717}"
+    static let warningMarker = "\u{26A0}\u{FE0E}"
+
+    private static let failureScalar: Unicode.Scalar = "\u{2717}"
+    private static let warningScalar: Unicode.Scalar = "\u{26A0}"
+
+    /// True for a line that reports a failure or a warning.
+    static func isErrorOrWarning(_ line: String) -> Bool {
+        line.unicodeScalars.contains { $0 == failureScalar || $0 == warningScalar }
+    }
+
+    /// A warning line as the log shows it: given the warning marker unless
+    /// it already carries a failure or warning marker of its own.
+    static func warning(_ message: String) -> String {
+        isErrorOrWarning(message) ? message : warningMarker + " " + message
+    }
+}
+
 @MainActor
 final class ExportStatusTree: ObservableObject {
 
@@ -328,11 +356,28 @@ final class ExportStatusTree: ObservableObject {
 
     // MARK: - Helpers
 
-    /// The status a note's task ends in when it throws. A cancellation, or
-    /// any error after the user asked to cancel, is not a failure of the note.
+    /// The status a note's task ends in when it throws. A CancellationError
+    /// is a cancellation. After the user asked to cancel, an error whose
+    /// domain and code say "cancelled" (an interrupted WebKit or URL load, a
+    /// cancelled Cocoa operation) is one too. Any other error is a real
+    /// failure of the note, even when it lands just after a cancel request,
+    /// so the tree, the log and the failure count agree on it.
     nonisolated static func terminalStatus(for error: Error, cancelRequested: Bool) -> ExportItemStatus {
-        if cancelRequested || error is CancellationError { return .cancelled }
+        if error is CancellationError { return .cancelled }
+        if cancelRequested && isCancellationError(error) { return .cancelled }
         return .failed
+    }
+
+    nonisolated static func isCancellationError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        switch nsError.domain {
+        case NSCocoaErrorDomain:
+            return nsError.code == NSUserCancelledError
+        case NSURLErrorDomain:
+            return nsError.code == NSURLErrorCancelled
+        default:
+            return false
+        }
     }
 
     nonisolated static func unchangedSummary(_ count: Int) -> String? {

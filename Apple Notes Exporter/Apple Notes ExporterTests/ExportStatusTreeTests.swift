@@ -199,8 +199,43 @@ final class ExportStatusTreeTests: XCTestCase {
 
     func test_terminalStatus_mapsCancellationToCancelled() {
         XCTAssertEqual(ExportStatusTree.terminalStatus(for: CancellationError(), cancelRequested: false), .cancelled)
-        XCTAssertEqual(ExportStatusTree.terminalStatus(for: ExportError.pdfGenerationTimeout, cancelRequested: true), .cancelled)
         XCTAssertEqual(ExportStatusTree.terminalStatus(for: ExportError.pdfGenerationTimeout, cancelRequested: false), .failed)
+    }
+
+    func test_terminalStatus_unrelatedErrorAfterCancel_isFailed() {
+        // A real failure that lands just after Cancel is still a failure.
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: ExportError.pdfGenerationTimeout, cancelRequested: true), .failed)
+        let diskFull = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: diskFull, cancelRequested: true), .failed)
+    }
+
+    func test_terminalStatus_cancelledDomainErrorAfterCancel_isCancelled() {
+        let userCancelled = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        let urlCancelled = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: userCancelled, cancelRequested: true), .cancelled)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: urlCancelled, cancelRequested: true), .cancelled)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: userCancelled, cancelRequested: false), .failed)
+    }
+
+    // MARK: - Log Filter
+
+    func test_errorsOnlyFilter_keepsWarningWithVariationSelector() {
+        // The ENEX oversize line, as the log writes it: U+26A0 U+FE0E.
+        let enexLine = "[12:00:00] \u{26A0}\u{FE0E} 'x' is 30 MB, over Evernote's 25 MB per-note limit"
+        XCTAssertFalse(enexLine.contains("\u{26A0}"), "Character-level contains misses the warning")
+        XCTAssertTrue(ExportLogLine.isErrorOrWarning(enexLine))
+        XCTAssertTrue(ExportLogLine.isErrorOrWarning("[12:00:00] \u{2717} Failed to export note - x"))
+        XCTAssertFalse(ExportLogLine.isErrorOrWarning("[12:00:00] \u{2713} Exported note: x"))
+        XCTAssertFalse(ExportLogLine.isErrorOrWarning("[12:00:00] Cancelled export of note 'x'"))
+    }
+
+    func test_warningLine_getsMarkerOnce() {
+        let marked = ExportLogLine.warning("Could not set timestamps on a.png: denied")
+        XCTAssertTrue(marked.hasPrefix(ExportLogLine.warningMarker + " "))
+        XCTAssertTrue(ExportLogLine.isErrorOrWarning(marked))
+        XCTAssertEqual(ExportLogLine.warning(marked), marked)
+        let failure = "\u{2717} Failed to export attachment - a.png"
+        XCTAssertEqual(ExportLogLine.warning(failure), failure)
     }
 
     // MARK: - Run Outcome

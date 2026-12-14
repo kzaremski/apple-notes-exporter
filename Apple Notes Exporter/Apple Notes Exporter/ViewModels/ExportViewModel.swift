@@ -222,7 +222,7 @@ class ExportViewModel: ObservableObject {
                     libraryNoteIds = Set(try await repository.fetchNotes(includeDeleted: false).map(\.id))
                 } catch {
                     libraryNoteIds = nil
-                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
+                    log(ExportLogLine.warningMarker + " Could not read the full library; deleted notes will not be pruned this run.")
                     Logger.noteExport.warning(
                         "Library read failed during incremental sync; skipping prune: \(error.localizedDescription, privacy: .public)"
                     )
@@ -666,10 +666,16 @@ class ExportViewModel: ObservableObject {
             _ = await tracker.noteCompleted()
             statusTree.setStatus(note.id, .succeeded)
         } catch {
-            // A note interrupted by a cancel is not a failed note. The tree
-            // never downgrades a final status, so this also cannot undo a
-            // cancel that was settled first.
-            statusTree.setStatus(note.id, ExportStatusTree.terminalStatus(for: error, cancelRequested: shouldCancel))
+            // A note interrupted by a cancel is not a failed note: it is not
+            // counted as failed and gets no red log line, so the tree, the
+            // log and the statistics agree. The tree never downgrades a final
+            // status, so this also cannot undo a cancel that was settled first.
+            let terminal = ExportStatusTree.terminalStatus(for: error, cancelRequested: shouldCancel)
+            statusTree.setStatus(note.id, terminal)
+            if terminal == .cancelled {
+                log("Cancelled export of note '\(note.title)'", item: note.id)
+                return
+            }
             await tracker.noteFailed()
 
             // Build detailed error message for user logs
@@ -856,7 +862,7 @@ class ExportViewModel: ObservableObject {
             log("✓ Exported note: \(note.title)", item: note.id)
             if format == .enex,
                let warning = ENEXLimits.oversizeWarning(title: note.title, byteCount: content.utf8.count) {
-                log("⚠︎ \(warning)", item: note.id, isWarning: true)
+                log(warning, item: note.id, isWarning: true)
             }
         }
 
@@ -928,9 +934,13 @@ class ExportViewModel: ObservableObject {
 
     /// Log a line that belongs to one note, and keep it with that note in the
     /// status tree so its detail popover can show it.
+    ///
+    /// A warning line gets the warning marker if it has none, so the Errors
+    /// Only filter keeps it (attachment timestamp warnings arrive unmarked).
     private func log(_ message: String, item noteId: String, isWarning: Bool = false) {
-        log(message)
-        statusTree.addMessage(message, for: noteId, isWarning: isWarning)
+        let line = isWarning ? ExportLogLine.warning(message) : message
+        log(line)
+        statusTree.addMessage(line, for: noteId, isWarning: isWarning)
     }
 
     // MARK: - Content Generation

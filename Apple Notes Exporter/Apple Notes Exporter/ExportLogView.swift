@@ -32,7 +32,6 @@ struct ExportLogView: View {
 
     @State private var logFilter: LogFilter = .all
     @AppStorage("exportLogViewMode") private var viewMode: ViewMode = .log
-    @StateObject private var escMonitor = EscKeyMonitor()
 
     enum LogFilter: String, CaseIterable {
         case all = "Show All"
@@ -107,8 +106,6 @@ struct ExportLogView: View {
         }
         .padding(20)
         .frame(minWidth: 500, minHeight: 400)
-        .onAppear { escMonitor.install(onEscape: onClose) }
-        .onDisappear { escMonitor.remove() }
     }
 }
 
@@ -124,7 +121,7 @@ struct ExportLogPane: View {
     /// view shows in that mode.
     var filteredLogEntries: [String] {
         guard errorsOnly else { return exportViewModel.exportLog }
-        return exportViewModel.exportLog.filter { $0.contains("✗") || $0.contains("⚠") }
+        return exportViewModel.exportLog.filter(ExportLogLine.isErrorOrWarning)
     }
 
     var body: some View {
@@ -135,32 +132,55 @@ struct ExportLogPane: View {
 
 // MARK: - Esc Key Monitor
 
-/// Closes the window on Esc. The monitor used to be added on every appear
-/// and never removed, so each reopening of the window stacked another one.
-/// It is now removed when the view goes away, or at the latest when the
-/// view's state is released along with its window.
-final class EscKeyMonitor: ObservableObject {
-    private var token: Any?
+/// Closes one window on Esc, even while its read-only log text view has focus.
+///
+/// The monitor used to be added on every appear of the view and never
+/// removed, so each reopening of the window stacked another one, and it
+/// swallowed Esc in every window of the app. It is now tied to the window
+/// itself: it only acts on key events aimed at that window (so Esc in the
+/// details popover, which has a window of its own, still closes just the
+/// popover), and it removes itself when the window closes. It does not rely
+/// on SwiftUI sending onDisappear for a hosting view in a closed window.
+/// Both callbacks run on the main thread: local event monitors always do,
+/// and willCloseNotification is posted on the main thread.
+final class EscKeyMonitor {
+    private var keyMonitor: Any?
+    private var closeObserver: NSObjectProtocol?
 
-    func install(onEscape: @escaping () -> Void) {
-        remove()
-        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 { // Esc key
-                onEscape()
-                return nil
+    /// Install a monitor for `window`. The monitor keeps itself alive until
+    /// the window closes, so the caller does not need to hold on to it.
+    static func install(on window: NSWindow) {
+        let monitor = EscKeyMonitor()
+        monitor.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
+            guard event.keyCode == 53, // Esc key
+                  let window = window,
+                  event.window === window,
+                  window.attachedSheet == nil else {
+                return event
             }
-            return event
+            window.performClose(nil)
+            return nil
+        }
+        // The observer block owns the monitor until the window closes.
+        monitor.closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: nil
+        ) { _ in
+            monitor.remove()
         }
     }
 
-    func remove() {
-        if let token = token {
-            NSEvent.removeMonitor(token)
+    private func remove() {
+        if let keyMonitor = keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
         }
-        token = nil
+        keyMonitor = nil
+        if let closeObserver = closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
+        closeObserver = nil
     }
-
-    deinit { remove() }
 }
 
 // MARK: - Selectable Log View
