@@ -178,6 +178,13 @@ actor SyncManifestTracker {
         manifest.pruneDeleted(presentNoteIds: presentNoteIds)
     }
 
+    /// Put back an entry that `pruneDeleted` removed, for a note whose files
+    /// could not be deleted. The next sync then tries again instead of
+    /// forgetting files that are still on disk.
+    func restore(noteId: String, entry: SyncManifest.SyncedNoteEntry) {
+        manifest.notes[noteId] = entry
+    }
+
     /// Close out this incremental run with a file/folder-level diff.
     func finishRun(pruned: [SyncManifest.PrunedNote]) {
         let deleted = pruned.map { SyncManifest.HistoryItem(noteId: $0.noteId, path: $0.entry.exportedPath) }
@@ -280,10 +287,15 @@ func refreshSelection(
 
 /// Delete a previously-exported note file and its attachment files.
 /// Also deletes any resulting empty `(Attachments)` or ancestor folders up to (but not including) the output root.
+///
+/// Returns the relative paths that are still on disk afterwards, so a caller
+/// can keep the manifest entry and retry on the next sync. A file that was
+/// already gone counts as deleted.
+@discardableResult
 func deleteExportedNoteFiles(
     outputRoot: URL,
     entry: SyncManifest.SyncedNoteEntry
-) {
+) -> [String] {
     let fm = FileManager.default
 
     // Collect all files to delete: the note plus its attachments
@@ -292,11 +304,21 @@ func deleteExportedNoteFiles(
 
     // Track parent directories for cleanup pass
     var touchedDirs: Set<URL> = []
+    var failed: [String] = []
 
     for relPath in allPaths {
         let fileURL = outputRoot.appendingPathComponent(relPath)
-        try? fm.removeItem(at: fileURL)
         touchedDirs.insert(fileURL.deletingLastPathComponent())
+        // attributesOfItem does not follow symlinks, so a dangling link still
+        // counts as present and is removed rather than skipped.
+        guard (try? fm.attributesOfItem(atPath: fileURL.path)) != nil else { continue }
+        do {
+            try fm.removeItem(at: fileURL)
+        } catch {
+            if (try? fm.attributesOfItem(atPath: fileURL.path)) != nil {
+                failed.append(relPath)
+            }
+        }
     }
 
     // Bottom-up cleanup: remove now-empty folders (Attachments, then account/folder hierarchy),
@@ -318,6 +340,37 @@ func deleteExportedNoteFiles(
             current = current.deletingLastPathComponent()
         }
     }
+    return failed
+}
+
+/// What a sync prune did: the notes whose files are gone, and the notes whose
+/// files could not be deleted (their manifest entries were kept).
+struct ExportPruneOutcome {
+    var removed: [SyncManifest.PrunedNote] = []
+    var failed: [(note: SyncManifest.PrunedNote, paths: [String])] = []
+}
+
+/// Drop manifest entries for notes no longer in `presentNoteIds` and delete
+/// their exported files. Shared by the app and the CLI so a failed delete is
+/// handled the same way in both: the entry goes back into the manifest, so the
+/// next sync retries and run history does not claim a file was removed.
+func pruneDeletedExports(
+    tracker: SyncManifestTracker,
+    presentNoteIds: Set<String>,
+    outputRoot: URL
+) async -> ExportPruneOutcome {
+    var outcome = ExportPruneOutcome()
+    let candidates = await tracker.pruneDeleted(presentNoteIds: presentNoteIds)
+    for pruned in candidates {
+        let stillThere = deleteExportedNoteFiles(outputRoot: outputRoot, entry: pruned.entry)
+        if stillThere.isEmpty {
+            outcome.removed.append(pruned)
+        } else {
+            await tracker.restore(noteId: pruned.noteId, entry: pruned.entry)
+            outcome.failed.append((note: pruned, paths: stillThere))
+        }
+    }
+    return outcome
 }
 
 // MARK: - Export Progress Tracker Actor

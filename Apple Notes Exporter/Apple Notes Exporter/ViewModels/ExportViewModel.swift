@@ -294,7 +294,9 @@ class ExportViewModel: ObservableObject {
                     await syncTracker!.finishRun(pruned: removed)
                     let updatedManifest = await syncTracker!.getManifest()
                     try updatedManifest.save(to: outputURL)
-                    log("✓ All notes are up to date, nothing to export")
+                    log(removed.isEmpty
+                        ? "✓ All notes are up to date, nothing to export"
+                        : "✓ All present notes are up to date; pruned \(removed.count) deleted note(s)")
                     exportState = .completed(ExportStatistics(
                         successfulNotes: 0,
                         failedNotes: 0,
@@ -386,8 +388,15 @@ class ExportViewModel: ObservableObject {
 
             // Set folder timestamps based on their notes. Single File writes no
             // folder tree, and stamping paths that were never created throws.
+            // A volume that refuses dates (some network shares) must not fail
+            // an export whose files were all written.
             if singleFileURL == nil {
-                try await setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                do {
+                    try setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                } catch {
+                    log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
+                    Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
 
             // Prune deleted notes from manifest, remove their files, then save.
@@ -857,8 +866,14 @@ class ExportViewModel: ObservableObject {
             }
         }
 
-        // Set file timestamps to match note's creation and modification dates
-        try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        // Set file timestamps to match note's creation and modification dates.
+        // The note itself was written, so a volume that refuses dates (some
+        // network shares) is worth a warning, not a failed note.
+        do {
+            try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        } catch {
+            log("⚠︎ Could not set file dates for \(note.title): \(error.localizedDescription)")
+        }
 
         // Record in sync manifest if tracking
         if let syncTracker = syncTracker, let rootURL = outputRootURL {
@@ -905,14 +920,24 @@ class ExportViewModel: ObservableObject {
         guard let presentIds = prunePresentNoteIds(
             libraryNoteIds: libraryNoteIds,
             selectedNoteIds: selected.map(\.id)
-        ) else { return [] }
+        ) else {
+            if libraryNoteIds?.isEmpty == true {
+                log("⚠︎ The library read came back empty; deleted notes will not be pruned this run.")
+            }
+            return []
+        }
 
-        let removed = await tracker.pruneDeleted(presentNoteIds: presentIds)
-        for pruned in removed {
-            deleteExportedNoteFiles(outputRoot: outputRoot, entry: pruned.entry)
+        let outcome = await pruneDeletedExports(
+            tracker: tracker, presentNoteIds: presentIds, outputRoot: outputRoot
+        )
+        for pruned in outcome.removed {
             log("✓ Pruned deleted note: \(pruned.entry.exportedPath)")
         }
-        return removed
+        for failure in outcome.failed {
+            log("⚠︎ Could not remove \(failure.paths.joined(separator: ", ")); will retry on the next sync")
+            Logger.noteExport.warning("Prune failed for \(failure.paths.count) file(s)")
+        }
+        return outcome.removed
     }
 
     /// Add a log entry (thread-safe)

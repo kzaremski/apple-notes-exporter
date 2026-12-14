@@ -1124,6 +1124,74 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertTrue(result.isEmpty)
     }
 
+    // MARK: - Prune failures
+
+    private func syncEntry(_ path: String, attachments: [String] = []) -> SyncManifest.SyncedNoteEntry {
+        SyncManifest.SyncedNoteEntry(
+            modificationDate: Date(timeIntervalSince1970: 0), exportedPath: path, attachmentPaths: attachments
+        )
+    }
+
+    /// Make `dir` refuse deletions of its children, undone at teardown so the
+    /// temporary directory can still be cleaned up.
+    private func makeUndeletable(_ dir: URL) throws {
+        // Root ignores directory permissions, so the setup would prove nothing.
+        guard getuid() != 0 else { throw XCTSkip("permissions are not enforced for root") }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+    }
+
+    func test_deleteExportedNoteFiles_missingFileIsSuccess() throws {
+        let root = try makeTempDirectory()
+        let failed = deleteExportedNoteFiles(outputRoot: root, entry: syncEntry("Account/Gone.md", attachments: ["Account/gone.png"]))
+        XCTAssertEqual(failed, [], "a file that is already gone has nothing left to delete")
+    }
+
+    func test_deleteExportedNoteFiles_reportsUndeletableFile() throws {
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: folder.appendingPathComponent("Stuck.md"))
+        try makeUndeletable(folder)
+
+        let failed = deleteExportedNoteFiles(outputRoot: root, entry: syncEntry("Account/Stuck.md"))
+
+        XCTAssertEqual(failed, ["Account/Stuck.md"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Stuck.md").path))
+    }
+
+    func test_syncManifestTracker_restoreKeepsEntryAndOmitsFromHistory() async throws {
+        let root = try makeTempDirectory()
+        let stuckFolder = root.appendingPathComponent("Stuck")
+        let freeFolder = root.appendingPathComponent("Free")
+        for dir in [stuckFolder, freeFolder] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("x".utf8).write(to: stuckFolder.appendingPathComponent("A.md"))
+        try Data("x".utf8).write(to: freeFolder.appendingPathComponent("B.md"))
+        try makeUndeletable(stuckFolder)
+
+        let tracker = SyncManifestTracker(manifest: SyncManifest(
+            lastSync: Date(timeIntervalSince1970: 0),
+            notes: ["a": syncEntry("Stuck/A.md"), "b": syncEntry("Free/B.md"), "c": syncEntry("Free/C.md")]
+        ))
+
+        let outcome = await pruneDeletedExports(tracker: tracker, presentNoteIds: ["c"], outputRoot: root)
+        await tracker.finishRun(pruned: outcome.removed)
+        let manifest = await tracker.getManifest()
+
+        XCTAssertEqual(outcome.removed.map(\.noteId), ["b"])
+        XCTAssertEqual(outcome.failed.map { $0.note.noteId }, ["a"])
+        XCTAssertEqual(outcome.failed.first?.paths, ["Stuck/A.md"])
+        XCTAssertNotNil(manifest.notes["a"], "an entry whose file is still on disk must be kept for a retry")
+        XCTAssertNil(manifest.notes["b"])
+        XCTAssertNotNil(manifest.notes["c"])
+        XCTAssertEqual(manifest.history.last?.deleted.map(\.noteId), ["b"],
+                       "history must not claim a file was removed when it was not")
+    }
+
     // MARK: - Export destination
 
     func test_destination_cannotBeBothZipAndTar() {
