@@ -484,18 +484,19 @@ struct RTFOptionsView: View {
 struct DOCXOptionsView: View {
     @Binding var config: DOCXConfiguration
 
-    /// Shows 10.5 as "10.5" and 11 as "11" so half-point sizes survive.
-    private var sizeText: Binding<String> {
-        Binding(
-            get: { String(format: "%g", config.fontSizePoints) },
-            set: { text in
-                guard let value = Double(text.trimmingCharacters(in: .whitespaces)),
-                      value.isFinite else { return }
-                config.fontSizePoints = min(max(value, DOCXConfiguration.sizeRange.lowerBound),
-                                            DOCXConfiguration.sizeRange.upperBound)
-            }
-        )
-    }
+    /// Commits on end of editing (Return or focus loss), not per keystroke,
+    /// so typing "12" or "10.5" is not clamped halfway through. Shows 11 as
+    /// "11" and 10.5 as "10.5"; out-of-range or non-numeric input is rejected.
+    private static let sizeFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = 1
+        formatter.minimum = NSNumber(value: DOCXConfiguration.sizeRange.lowerBound)
+        formatter.maximum = NSNumber(value: DOCXConfiguration.sizeRange.upperBound)
+        return formatter
+    }()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -516,7 +517,7 @@ struct DOCXOptionsView: View {
             HStack {
                 Text("Font Size:")
                     .frame(width: 120, alignment: .leading)
-                TextField("", text: sizeText)
+                TextField("", value: $config.fontSizePoints, formatter: Self.sizeFormatter)
                     .frame(width: 60)
                 Stepper("", value: $config.fontSizePoints, in: DOCXConfiguration.sizeRange, step: 1)
                 Text("pt")

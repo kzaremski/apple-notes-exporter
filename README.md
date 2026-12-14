@@ -204,7 +204,7 @@ Built with Swift ArgumentParser. JSON output on stdout for piping into other too
 
 Five actions are available in the Shortcuts app under "Apple Notes Exporter":
 
-* **Export Notes** - Every export option the CLI has, 23 of them: format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes, filename date prefix, and font family and size.
+* **Export Notes** - Every CLI export option except the DOCX typography flags (`--docx-font`, `--docx-font-size`): format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes, filename date prefix, and font family and size.
 * **List Notes** - Notes matching the same filters, for feeding into the rest of a shortcut.
 * **List Accounts** - Returns a list of available note accounts.
 * **List Folders** - Returns a list of folders, optionally filtered by account.
