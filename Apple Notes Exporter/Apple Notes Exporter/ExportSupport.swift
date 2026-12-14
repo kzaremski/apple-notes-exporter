@@ -196,6 +196,86 @@ actor SyncManifestTracker {
     }
 }
 
+// MARK: - Selection Refresh
+
+/// What a GUI selection covered wholesale, so that notes created after the
+/// library was loaded can join an export when the user had selected the whole
+/// library, a whole account, or a whole folder.
+struct NewNoteSelectionScope: Equatable {
+    /// Every note id the GUI knew about when the selection was made. A fresh
+    /// note outside this set was created after the library loaded.
+    var knownNoteIds: Set<String>
+    /// Folders whose entire contents (notes and subfolders) were selected.
+    var folderIds: Set<String>
+    /// Accounts whose entire contents were selected.
+    var accountIds: Set<String>
+}
+
+/// Re-resolve a selection made against an older snapshot of the library.
+///
+/// The GUI loads the library once and the user may export much later, after
+/// notes were edited, deleted, trashed or created. Exporting the stale rows
+/// would write old content and old modification dates (so an incremental sync
+/// sees no change), and would hand deleted notes to the renderer.
+///
+/// - Selected notes that still exist are replaced by their fresh rows.
+/// - Selected notes missing from `library` are dropped.
+/// - Selected notes that were live when selected but are now in Recently
+///   Deleted are dropped, so a sync prunes them like any other deletion. A note
+///   that was already deleted when selected (an explicit choice) is kept.
+/// - With a `newNoteScope`, live notes created since the selection was made are
+///   appended when their account, or their folder or one of its ancestors, was
+///   selected wholesale. `folders` supplies the parent chain for that check and
+///   should come from the same snapshot as `library`.
+func refreshSelection(
+    _ selected: [NotesNote],
+    from library: [NotesNote],
+    newNoteScope: NewNoteSelectionScope? = nil,
+    folders: [NotesFolder] = []
+) -> [NotesNote] {
+    var fresh: [String: NotesNote] = [:]
+    fresh.reserveCapacity(library.count)
+    for note in library { fresh[note.id] = note }
+
+    var result: [NotesNote] = []
+    result.reserveCapacity(selected.count)
+    var seen: Set<String> = []
+    for old in selected {
+        guard !seen.contains(old.id), let current = fresh[old.id] else { continue }
+        if current.isDeleted && !old.isDeleted { continue }
+        seen.insert(old.id)
+        result.append(current)
+    }
+
+    guard let scope = newNoteScope,
+          !scope.folderIds.isEmpty || !scope.accountIds.isEmpty else { return result }
+
+    var parentOf: [String: String] = [:]
+    for folder in folders {
+        if let parent = folder.parentId { parentOf[folder.id] = parent }
+    }
+    func folderIsCovered(_ folderId: String) -> Bool {
+        var current: String? = folderId
+        var visited: Set<String> = []
+        // The cap and the visited set guard against a cyclic ZPARENT chain.
+        while let id = current, visited.count < 64, !visited.contains(id) {
+            if scope.folderIds.contains(id) { return true }
+            visited.insert(id)
+            current = parentOf[id]
+        }
+        return false
+    }
+
+    for note in library
+    where !note.isDeleted && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
+        if scope.accountIds.contains(note.accountId) || folderIsCovered(note.folderId) {
+            seen.insert(note.id)
+            result.append(note)
+        }
+    }
+    return result
+}
+
 // MARK: - Shared Deletion Helper
 
 /// Delete a previously-exported note file and its attachment files.
@@ -763,8 +843,13 @@ let exportProducedExtensions: Set<String> = Set(ExportFormat.allCases.map(\.file
 /// falling back to the current selection: judging deletion against a subset
 /// would delete the exported files of every note the user simply did not
 /// select this time.
+///
+/// An empty library also returns nil. A read that comes back empty while a
+/// manifest still lists notes is far more likely to be a failed or truncated
+/// read than a library whose every note was deleted, and treating it as real
+/// would delete every exported file.
 func prunePresentNoteIds(libraryNoteIds: Set<String>?, selectedNoteIds: [String]) -> Set<String>? {
-    guard let libraryNoteIds else { return nil }
+    guard let libraryNoteIds, !libraryNoteIds.isEmpty else { return nil }
     return libraryNoteIds.union(selectedNoteIds)
 }
 

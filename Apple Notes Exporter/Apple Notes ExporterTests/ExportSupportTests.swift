@@ -1042,6 +1042,88 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(present, ["a", "b"])
     }
 
+    func test_prune_isSkippedWhenTheLibraryReadComesBackEmpty() {
+        // An empty read is far likelier to be a failed or truncated one than a
+        // library with every note deleted, and trusting it would delete every
+        // exported file. The selection alone must not stand in for the library.
+        XCTAssertNil(prunePresentNoteIds(libraryNoteIds: [], selectedNoteIds: ["a"]))
+    }
+
+    // MARK: - Selection refresh
+
+    private func refreshNote(
+        _ id: String, title: String = "T", modified: TimeInterval = 0,
+        folder: String = "f", account: String = "a", deleted: Bool = false
+    ) -> NotesNote {
+        var note = NotesNote(
+            id: id, title: title, plaintext: "", htmlBody: nil,
+            creationDate: Date(timeIntervalSince1970: 0),
+            modificationDate: Date(timeIntervalSince1970: modified),
+            folderId: folder, accountId: account, attachments: []
+        )
+        note.isDeleted = deleted
+        return note
+    }
+
+    func test_refreshSelection_dropsMissingAndUsesFreshRows() {
+        let stale = [refreshNote("1", title: "Old", modified: 1), refreshNote("2")]
+        let library = [refreshNote("1", title: "New", modified: 2), refreshNote("3")]
+
+        let result = refreshSelection(stale, from: library)
+
+        XCTAssertEqual(result.map(\.id), ["1"], "a note gone from Apple Notes must leave the selection")
+        XCTAssertEqual(result.first?.title, "New")
+        XCTAssertEqual(result.first?.modificationDate, Date(timeIntervalSince1970: 2),
+                       "a stale modification date makes sync think nothing changed")
+        XCTAssertFalse(result.contains { $0.id == "3" }, "without a scope, unselected notes stay out")
+    }
+
+    func test_refreshSelection_dropsNotesTrashedSinceSelectionButKeepsChosenDeletedOnes() {
+        let stale = [refreshNote("1"), refreshNote("2", deleted: true)]
+        let library = [refreshNote("1", deleted: true), refreshNote("2", deleted: true)]
+
+        let result = refreshSelection(stale, from: library)
+
+        // "1" was live when picked and has since been trashed; "2" was picked
+        // from Recently Deleted on purpose.
+        XCTAssertEqual(result.map(\.id), ["2"])
+    }
+
+    func test_refreshSelection_addsNewNotesOnlyUnderWholesaleSelections() {
+        let folders = [
+            NotesFolder(id: "parent", name: "Parent", parentId: nil, accountId: "a"),
+            NotesFolder(id: "child", name: "Child", parentId: "parent", accountId: "a"),
+            NotesFolder(id: "other", name: "Other", parentId: nil, accountId: "a")
+        ]
+        let stale = [refreshNote("1", folder: "child")]
+        let library = [
+            refreshNote("1", folder: "child"),
+            refreshNote("new-in-child", folder: "child"),
+            refreshNote("new-in-other", folder: "other"),
+            refreshNote("new-in-b", folder: "x", account: "b"),
+            refreshNote("new-but-deleted", folder: "child", deleted: true),
+            refreshNote("known-unselected", folder: "child")
+        ]
+        let scope = NewNoteSelectionScope(
+            knownNoteIds: ["1", "known-unselected"], folderIds: ["parent"], accountIds: ["b"]
+        )
+
+        let result = Set(refreshSelection(stale, from: library, newNoteScope: scope, folders: folders).map(\.id))
+
+        XCTAssertEqual(result, ["1", "new-in-child", "new-in-b"],
+                       "new notes join only under a wholly selected folder (or ancestor) or account")
+    }
+
+    func test_refreshSelection_survivesACyclicFolderChain() {
+        let folders = [
+            NotesFolder(id: "x", name: "X", parentId: "y", accountId: "a"),
+            NotesFolder(id: "y", name: "Y", parentId: "x", accountId: "a")
+        ]
+        let scope = NewNoteSelectionScope(knownNoteIds: [], folderIds: ["z"], accountIds: [])
+        let result = refreshSelection([], from: [refreshNote("n", folder: "x")], newNoteScope: scope, folders: folders)
+        XCTAssertTrue(result.isEmpty)
+    }
+
     // MARK: - Export destination
 
     func test_destination_cannotBeBothZipAndTar() {

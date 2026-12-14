@@ -150,7 +150,45 @@ class NotesViewModel: ObservableObject {
     /// Reload notes from database (useful after permissions granted)
     func reload() async {
         selectionState.clearAll()
+        // The repository keeps one NoteStore snapshot for its lifetime. Without
+        // dropping it, a reload re-reads that same old copy and never shows
+        // anything changed in Apple Notes since the app launched.
+        repository.invalidateCache()
         await loadNotes()
+    }
+
+    /// The parts of the current selection that were made wholesale (the whole
+    /// library, an account, or a folder), for an export to pick up notes
+    /// created after the library loaded. A folder counts only while every note
+    /// and subfolder under it is still selected, so deselecting one note turns
+    /// the folder back into a hand-picked set.
+    var newNoteSelectionScope: NewNoteSelectionScope {
+        var folderIds: Set<String> = []
+        var accountIds: Set<String> = []
+
+        func fullySelected(_ node: NotesHierarchy.FolderNode) -> Bool {
+            // Evaluate every child so nested fully selected folders are
+            // recorded even when a sibling is not.
+            let childResults = node.subfolders.map { fullySelected($0) }
+            let notesSelected = node.notes.allSatisfy { selectionState.isNoteSelected($0.id) }
+            let isEmpty = node.notes.isEmpty && node.subfolders.isEmpty
+            let selected = isEmpty
+                ? selectionState.isFolderSelected(node.folder.id, in: hierarchy)
+                : (notesSelected && !childResults.contains(false))
+            if selected { folderIds.insert(node.folder.id) }
+            return selected
+        }
+
+        for account in hierarchy.accounts {
+            let results = account.folders.map { fullySelected($0) }
+            if !results.isEmpty && !results.contains(false) {
+                accountIds.insert(account.account.id)
+            }
+        }
+
+        var known = Set(rawNotes.map(\.id))
+        known.formUnion(allNotes.map(\.id))
+        return NewNoteSelectionScope(knownNoteIds: known, folderIds: folderIds, accountIds: accountIds)
     }
 
     // MARK: - Selection Management

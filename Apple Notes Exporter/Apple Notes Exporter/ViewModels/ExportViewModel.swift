@@ -151,8 +151,10 @@ class ExportViewModel: ObservableObject {
         _ notes: [NotesNote],
         toDirectory destinationURL: URL,
         format: ExportFormat,
-        includeAttachments: Bool = true
+        includeAttachments: Bool = true,
+        newNoteScope: NewNoteSelectionScope? = nil
     ) async {
+        var notes = notes
         // Reset state and clear log for new export
         shouldCancel = false
         exportLog = []
@@ -202,6 +204,13 @@ class ExportViewModel: ObservableObject {
             }
             // Incremental sync: load existing manifest and filter to new/changed notes
             let isSync = configurations.incrementalSync
+
+            // The selection was made against the snapshot the GUI loaded, which
+            // may be long out of date. Re-read NoteStore once and resolve the
+            // selection against it, so edits, deletions and (for a wholesale
+            // selection) new notes since launch are all seen. The same read
+            // supplies the library that pruning is judged against.
+            repository.invalidateCache()
             // Pruning must be judged against the whole library, not this run's
             // selection, or exporting a subset would delete the files of every
             // note the user did not happen to select this time.
@@ -210,16 +219,38 @@ class ExportViewModel: ObservableObject {
             // would say "the library contains nothing", and every previously
             // exported note would be pruned from disk as deleted.
             var libraryNoteIds: Set<String>?
-            if isSync {
-                do {
-                    libraryNoteIds = Set(try await repository.fetchNotes(includeDeleted: false).map(\.id))
-                } catch {
-                    libraryNoteIds = nil
-                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
-                    Logger.noteExport.warning(
-                        "Library read failed during incremental sync; skipping prune: \(error.localizedDescription, privacy: .public)"
-                    )
+            do {
+                // Deleted rows are fetched too, so a note the user deliberately
+                // selected from Recently Deleted still resolves. They are left
+                // out of the library that pruning compares against.
+                let library = try await repository.fetchNotes(includeDeleted: true)
+                var folders: [NotesFolder] = []
+                if newNoteScope != nil {
+                    folders = (try? await repository.fetchFolders()) ?? []
                 }
+                let refreshed = refreshSelection(notes, from: library, newNoteScope: newNoteScope, folders: folders)
+                let refreshedIds = Set(refreshed.map(\.id))
+                let originalIds = Set(notes.map(\.id))
+                let dropped = originalIds.subtracting(refreshedIds).count
+                let added = refreshedIds.subtracting(originalIds).count
+                if dropped > 0 {
+                    log("Skipping \(dropped) selected note(s) deleted from Apple Notes since the library was loaded")
+                }
+                if added > 0 {
+                    log("Including \(added) note(s) created since the library was loaded")
+                }
+                notes = refreshed
+                if isSync {
+                    libraryNoteIds = Set(library.filter { !$0.isDeleted }.map(\.id))
+                }
+            } catch {
+                libraryNoteIds = nil
+                if isSync {
+                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
+                }
+                Logger.noteExport.warning(
+                    "Library refresh failed; exporting the loaded selection and skipping prune: \(error.localizedDescription, privacy: .public)"
+                )
             }
             let existingManifest = isSync ? SyncManifest.load(from: outputURL) : nil
             let syncTracker: SyncManifestTracker?
