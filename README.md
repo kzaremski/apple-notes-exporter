@@ -51,7 +51,7 @@ Many choose to do all of their note taking and planning through Apple Notes beca
 * **MD** - Markdown format. Useful for moving to other Markdown-based apps like Obsidian. Images included inline via base64 embed syntax.
 * **RTF** - Rich text format. Opens in WordPad (Windows) or TextEdit (macOS). **Configurable:** font family and font size.
 * **TXT** - Plain text, no formatting or images.
-* **DOCX** - Microsoft Word format for Office and Google Docs.
+* **DOCX** - Microsoft Word format for Office and Google Docs. Bold, italic, headings and lists are kept; text colors are not yet exported. **Configurable:** body font (Calibri, Aptos, Arial, Helvetica, Times New Roman, Georgia, Cambria, Courier New) and size (8 to 72 pt, default Calibri 11 pt); headings scale with the body size. CLI: `--docx-font` and `--docx-font-size`; MCP: `docx_font` and `docx_font_size`. Shortcuts exports always use Calibri 11 pt. Word substitutes a font that is not installed.
 * **ODT** - OpenDocument text for LibreOffice and other open-source editors.
 * **EPUB** - E-book format for Kindle, Apple Books, and other e-readers. Archives follow the EPUB 3 OCF layout (uncompressed `mimetype` first) so Apple Books can open them.
 
@@ -254,6 +254,8 @@ notes-export export --output ~/backups/notes --format markdown --incremental --r
 # Inspect manifest state without touching the database
 notes-export sync-status --output ~/backups/notes
 ```
+
+Incremental sync skips notes by modification date only, so changing the format or the export options (for example DOCX font or size) does not re-export unchanged notes. Use `--reset-sync` after such a change.
 
 The GUI also exposes incremental sync as a toggle in the export options, and hides it when the destination cannot support it. Incremental sync needs per-note files in a folder, so it is not available with the ZIP, TAR or Single File destinations (see [Output Destinations](#output-destinations)).
 
