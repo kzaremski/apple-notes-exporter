@@ -207,8 +207,17 @@ struct NotesHierarchy {
         let folder: NotesFolder
         let subfolders: [FolderNode]
         let notes: [NotesNote]
+        /// Every folder merged into this node. Same-named sibling folders (for
+        /// example several CloudKit "Notes" folders) share one node, and
+        /// `folder` is only the first of them.
+        var mergedFolderIds: [String] = []
 
         var id: String { folder.id }
+
+        /// `folder.id` plus the ids of every folder merged into this node.
+        var allFolderIds: Set<String> {
+            Set(mergedFolderIds).union([folder.id])
+        }
 
         /// Count all notes recursively
         var totalNoteCount: Int {
@@ -329,7 +338,8 @@ struct NotesHierarchy {
                     folderNodes[index] = FolderNode(
                         folder: node.folder,
                         subfolders: node.subfolders,
-                        notes: (node.notes + unfiled).sorted { sortNotes($0, $1, by: sortBy) }
+                        notes: (node.notes + unfiled).sorted { sortNotes($0, $1, by: sortBy) },
+                        mergedFolderIds: node.mergedFolderIds
                     )
                 } else {
                     let placeholder = NotesFolder(
@@ -397,7 +407,12 @@ struct NotesHierarchy {
                 sortNotes(note1, note2, by: sortBy)
             }
 
-        return FolderNode(folder: representativeFolder, subfolders: subfolders, notes: folderNotes)
+        return FolderNode(
+            folder: representativeFolder,
+            subfolders: subfolders,
+            notes: folderNotes,
+            mergedFolderIds: folders.map(\.id)
+        )
     }
 
     /// Sort two folders based on the given sort option

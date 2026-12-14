@@ -1163,6 +1163,23 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(result.map(\.id), ["2"])
     }
 
+    func test_refreshSelection_includeDeletedKeepsTrashedAndAdmitsDeletedNewNotes() {
+        let stale = [refreshNote("1")]
+        let library = [
+            refreshNote("1", deleted: true),
+            refreshNote("new-deleted", deleted: true),
+            refreshNote("new-live")
+        ]
+        let scope = NewNoteSelectionScope(knownNoteIds: ["1"], folderIds: [], accountIds: ["a"])
+
+        let off = Set(refreshSelection(stale, from: library, newNoteScope: scope).map(\.id))
+        let on = Set(refreshSelection(stale, from: library, newNoteScope: scope, includeDeleted: true).map(\.id))
+
+        XCTAssertEqual(off, ["new-live"], "without the toggle, trashed notes leave the export")
+        XCTAssertEqual(on, ["1", "new-deleted", "new-live"],
+                       "with the toggle, trashed notes are exported, as the CLI's --include-deleted does")
+    }
+
     func test_refreshSelection_addsNewNotesOnlyUnderWholesaleSelections() {
         let folders = [
             NotesFolder(id: "parent", name: "Parent", parentId: nil, accountId: "a"),

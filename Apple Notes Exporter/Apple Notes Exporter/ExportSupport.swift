@@ -234,11 +234,16 @@ struct NewNoteSelectionScope: Equatable {
 ///   appended when their account, or their folder or one of its ancestors, was
 ///   selected wholesale. `folders` supplies the parent chain for that check and
 ///   should come from the same snapshot as `library`.
+/// - With `includeDeleted` (the export also covers Recently Deleted), a note
+///   trashed since it was selected is kept, and new notes already in Recently
+///   Deleted can join under a wholesale selection, matching the CLI's
+///   `--include-deleted`, which exports such notes rather than pruning them.
 func refreshSelection(
     _ selected: [NotesNote],
     from library: [NotesNote],
     newNoteScope: NewNoteSelectionScope? = nil,
-    folders: [NotesFolder] = []
+    folders: [NotesFolder] = [],
+    includeDeleted: Bool = false
 ) -> [NotesNote] {
     var fresh: [String: NotesNote] = [:]
     fresh.reserveCapacity(library.count)
@@ -249,7 +254,7 @@ func refreshSelection(
     var seen: Set<String> = []
     for old in selected {
         guard !seen.contains(old.id), let current = fresh[old.id] else { continue }
-        if current.isDeleted && !old.isDeleted { continue }
+        if current.isDeleted && !old.isDeleted && !includeDeleted { continue }
         seen.insert(old.id)
         result.append(current)
     }
@@ -274,7 +279,7 @@ func refreshSelection(
     }
 
     for note in library
-    where !note.isDeleted && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
+    where (includeDeleted || !note.isDeleted) && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
         if scope.accountIds.contains(note.accountId) || folderIsCovered(note.folderId) {
             seen.insert(note.id)
             result.append(note)

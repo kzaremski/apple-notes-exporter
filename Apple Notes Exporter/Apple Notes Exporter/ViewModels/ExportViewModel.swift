@@ -72,6 +72,11 @@ enum ExportState: Equatable {
     }
 }
 
+/// The library refresh before an export read no notes at all while the
+/// selection was not empty. Handled like a failed read: the loaded selection is
+/// exported as is and nothing is pruned.
+private struct EmptyLibraryReadError: Error {}
+
 // MARK: - Export ViewModel
 
 @MainActor
@@ -219,16 +224,48 @@ class ExportViewModel: ObservableObject {
             // would say "the library contains nothing", and every previously
             // exported note would be pruned from disk as deleted.
             var libraryNoteIds: Set<String>?
+            // Folders read alongside the library, reused by sync path healing
+            // below so both see the same snapshot.
+            var refreshedFolders: [NotesFolder]?
             do {
                 // Deleted rows are fetched too, so a note the user deliberately
                 // selected from Recently Deleted still resolves. They are left
                 // out of the library that pruning compares against.
-                let library = try await repository.fetchNotes(includeDeleted: true)
-                var folders: [NotesFolder] = []
-                if newNoteScope != nil {
-                    folders = (try? await repository.fetchFolders()) ?? []
+                var library = try await repository.fetchNotes(includeDeleted: true)
+                // The live NoteStore can come back empty on the first read
+                // (TCC / WAL), as NotesViewModel.loadNotes also works around.
+                // Retry before trusting an empty read against a non-empty
+                // selection.
+                if library.isEmpty && !notes.isEmpty {
+                    for attempt in 1...3 {
+                        repository.invalidateCache()
+                        try await Task.sleep(nanoseconds: 400_000_000)
+                        Logger.noteExport.info("Retrying NoteStore read before export (attempt \(attempt + 1))")
+                        library = try await repository.fetchNotes(includeDeleted: true)
+                        if !library.isEmpty { break }
+                    }
                 }
-                let refreshed = refreshSelection(notes, from: library, newNoteScope: newNoteScope, folders: folders)
+                if library.isEmpty && !notes.isEmpty {
+                    // Still empty: far likelier a failed read than a library
+                    // whose every selected note was deleted. Export the loaded
+                    // selection and leave libraryNoteIds nil so nothing is pruned.
+                    throw EmptyLibraryReadError()
+                }
+                if newNoteScope != nil {
+                    do {
+                        refreshedFolders = try await repository.fetchFolders()
+                    } catch {
+                        // Without the parent chain, a new note is matched only
+                        // against its own folder, not a selected ancestor.
+                        log("⚠︎ Could not read folders; notes created in subfolders since the library was loaded may be left out.")
+                        Logger.noteExport.warning(
+                            "Folder read failed during selection refresh: \(error.localizedDescription, privacy: .public)"
+                        )
+                    }
+                }
+                let refreshed = refreshSelection(
+                    notes, from: library, newNoteScope: newNoteScope, folders: refreshedFolders ?? []
+                )
                 let refreshedIds = Set(refreshed.map(\.id))
                 let originalIds = Set(notes.map(\.id))
                 let dropped = originalIds.subtracting(refreshedIds).count
@@ -245,7 +282,10 @@ class ExportViewModel: ObservableObject {
                 }
             } catch {
                 libraryNoteIds = nil
-                if isSync {
+                if error is EmptyLibraryReadError {
+                    log("⚠︎ The library read came back empty; exporting the notes as loaded"
+                        + (isSync ? " and skipping pruning this run." : "."))
+                } else if isSync {
                     log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
                 }
                 Logger.noteExport.warning(
@@ -263,7 +303,12 @@ class ExportViewModel: ObservableObject {
                 // "Unknown Folder" and then overwrote them there forever; the
                 // same applies to a note moved between folders in Apple Notes.
                 let accounts = try await repository.fetchAccounts()
-                let folders = try await repository.fetchFolders()
+                let folders: [NotesFolder]
+                if let refreshedFolders {
+                    folders = refreshedFolders
+                } else {
+                    folders = try await repository.fetchFolders()
+                }
                 var accountLookup: [String: String] = [:]
                 for account in accounts { accountLookup[account.id] = account.name }
                 var folderLookup: [String: NotesFolder] = [:]

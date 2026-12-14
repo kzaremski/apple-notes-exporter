@@ -175,7 +175,9 @@ class NotesViewModel: ObservableObject {
             let selected = isEmpty
                 ? selectionState.isFolderSelected(node.folder.id, in: hierarchy)
                 : (notesSelected && !childResults.contains(false))
-            if selected { folderIds.insert(node.folder.id) }
+            // Record every folder merged into this node, not just the one it
+            // displays, so a new note in any same-named duplicate is covered.
+            if selected { folderIds.formUnion(node.allFolderIds) }
             return selected
         }
 
