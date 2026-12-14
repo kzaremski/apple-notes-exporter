@@ -962,7 +962,7 @@ class ExportViewModel: ObservableObject {
 
         switch format {
         case .docx:
-            return noteWithHTML.toDOCX()
+            return noteWithHTML.toDOCX(configuration: configurations.docx)
         case .odt:
             return noteWithHTML.toODT()
         case .epub:
