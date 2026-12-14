@@ -21,5 +21,260 @@
 import XCTest
 @testable import Apple_Notes_Exporter
 
+/// Contentless stub note rows (#45): rows the modern note query matches that
+/// have no title, no body blob, no dates and no lock. They used to export as
+/// empty files named "2001-01-01 (n)". These tests run the real C parser
+/// through DatabaseNotesRepository, the path the GUI, CLI and MCP all use.
 final class StubNoteTests: XCTestCase {
+
+    /// 2024-03-15 12:00:00 UTC, as Core Data seconds since 2001-01-01. Noon
+    /// UTC keeps the calendar day the same in every time zone from UTC-11 to
+    /// UTC+11, so date-derived titles do not depend on where the tests run.
+    private let march15: Double = 732_196_800
+    /// 2024-06-20 12:00:00 UTC.
+    private let june20: Double = 740_577_600
+
+    // Primary keys of the rows in `makeLibrary`.
+    private enum PK {
+        // Stubs: must be skipped.
+        static let stubNullEverything: Int64 = 10
+        static let stubRenamedEntityNullData: Int64 = 11
+        static let stubZeroDates: Int64 = 12
+        static let stubEmptyBlobBlankTitle: Int64 = 13
+        static let stubMarkedForDeletion: Int64 = 14
+        // Real notes: must be kept.
+        static let lockedNoContent: Int64 = 20
+        static let lockedWithTitle: Int64 = 21
+        static let bodyNotDownloaded: Int64 = 22
+        static let untitledWithBody: Int64 = 23
+        static let titledNoDates: Int64 = 24
+        static let untitledModificationOnly: Int64 = 25
+        static let renamedEntityWithBody: Int64 = 26
+        static let deletedRealNote: Int64 = 27
+    }
+
+    private static let stubCount = 5
+
+    private func makeLibrary() throws -> String {
+        var fixture = NoteStoreFixture()
+        fixture.addAccount(pk: 1)
+        fixture.addFolder(pk: 2, title: "Notes", account: 1)
+
+        // An ICNote row with nothing at all and no ZICNOTEDATA row.
+        fixture.addNote(pk: PK.stubNullEverything, title: nil,
+                        creationDate: nil, modificationDate: nil,
+                        folder: 2, account: 1)
+        // A non-ICNote row that only matches through `data.Z_PK IS NOT NULL`,
+        // with a ZICNOTEDATA row whose ZDATA is NULL.
+        fixture.addNote(pk: PK.stubRenamedEntityNullData, entity: .renamedNote, title: nil,
+                        creationDate: nil, modificationDate: nil,
+                        folder: 2, account: 1, body: .nullData)
+        // Dates stored as a literal 0.0 rather than NULL.
+        fixture.addNote(pk: PK.stubZeroDates, title: nil,
+                        creationDate: 0, modificationDate: 0,
+                        folder: 2, account: 1, passwordProtected: false)
+        // A zero-length ZDATA blob and a whitespace-only title.
+        fixture.addNote(pk: PK.stubEmptyBlobBlankTitle, title: " \t\n",
+                        creationDate: nil, modificationDate: nil,
+                        folder: 2, account: 1, body: .blob([]))
+        // A stub that is also marked for deletion: skipped even when deleted
+        // notes are requested.
+        fixture.addNote(pk: PK.stubMarkedForDeletion, title: nil,
+                        creationDate: nil, modificationDate: nil,
+                        folder: 2, account: 1, markedForDeletion: true)
+
+        // A locked note with no title, dates or body: kept.
+        fixture.addNote(pk: PK.lockedNoContent, title: nil,
+                        creationDate: nil, modificationDate: nil,
+                        folder: 2, account: 1, passwordProtected: true)
+        // A locked note with a title and dates but no body: kept.
+        fixture.addNote(pk: PK.lockedWithTitle, title: "Locked Note",
+                        creationDate: march15, modificationDate: june20,
+                        folder: 2, account: 1, passwordProtected: true)
+        // A note whose body has not been downloaded: kept.
+        fixture.addNote(pk: PK.bodyNotDownloaded, title: "Not Downloaded",
+                        creationDate: march15, modificationDate: june20,
+                        folder: 2, account: 1)
+        // An untitled note with a body (a pure ink drawing, say): kept, and
+        // titled with its creation date.
+        fixture.addNote(pk: PK.untitledWithBody, title: nil,
+                        creationDate: march15, modificationDate: june20,
+                        folder: 2, account: 1, body: .blob(NoteStoreFixture.opaqueBody))
+        // A titled note with NULL dates: kept under its own title.
+        fixture.addNote(pk: PK.titledNoDates, title: "No Dates",
+                        creationDate: nil, modificationDate: nil,
+                        folder: 2, account: 1)
+        // No title and no creation date, but a modification date: kept, and
+        // titled with the modification date.
+        fixture.addNote(pk: PK.untitledModificationOnly, title: nil,
+                        creationDate: nil, modificationDate: june20,
+                        folder: 2, account: 1)
+        // A non-ICNote row with a real body: kept.
+        fixture.addNote(pk: PK.renamedEntityWithBody, entity: .renamedNote,
+                        title: "Renamed Entity Note",
+                        creationDate: march15, modificationDate: june20,
+                        folder: 2, account: 1, body: .blob(NoteStoreFixture.opaqueBody))
+        // A real note marked for deletion: only with includeDeleted.
+        fixture.addNote(pk: PK.deletedRealNote, title: "Deleted Note",
+                        creationDate: march15, modificationDate: june20,
+                        folder: 2, account: 1, body: .blob(NoteStoreFixture.opaqueBody),
+                        markedForDeletion: true)
+
+        return try fixture.build(for: self)
+    }
+
+    private func notesByID(_ notes: [NotesNote]) -> [Int64: NotesNote] {
+        var result: [Int64: NotesNote] = [:]
+        for note in notes {
+            if let pk = Int64(note.id) { result[pk] = note }
+        }
+        return result
+    }
+
+    // MARK: - Skipping
+
+    func test_fetchNotes_skipsContentlessStubRows() async throws {
+        let repository = DatabaseNotesRepository(databasePath: try makeLibrary())
+        let notes = notesByID(try await repository.fetchNotes(includeDeleted: false))
+
+        XCTAssertEqual(Set(notes.keys), [
+            PK.lockedNoContent, PK.lockedWithTitle, PK.bodyNotDownloaded,
+            PK.untitledWithBody, PK.titledNoDates, PK.untitledModificationOnly,
+            PK.renamedEntityWithBody,
+        ])
+        XCTAssertEqual(repository.lastSkippedStubNoteCount, Self.stubCount)
+    }
+
+    func test_fetchNotes_includeDeleted_stillSkipsStubs() async throws {
+        let repository = DatabaseNotesRepository(databasePath: try makeLibrary())
+        let notes = notesByID(try await repository.fetchNotes(includeDeleted: true))
+
+        XCTAssertNil(notes[PK.stubMarkedForDeletion], "a deleted stub is still a stub")
+        XCTAssertNotNil(notes[PK.deletedRealNote], "a deleted real note is kept when asked for")
+        XCTAssertEqual(notes[PK.deletedRealNote]?.isDeleted, true)
+        for stub in [PK.stubNullEverything, PK.stubRenamedEntityNullData,
+                     PK.stubZeroDates, PK.stubEmptyBlobBlankTitle] {
+            XCTAssertNil(notes[stub], "stub row \(stub) should be skipped")
+        }
+        XCTAssertEqual(notes.count, 8)
+        XCTAssertEqual(repository.lastSkippedStubNoteCount, Self.stubCount)
+    }
+
+    func test_fetchNotes_libraryWithoutStubs_reportsZeroSkipped() async throws {
+        var fixture = NoteStoreFixture()
+        fixture.addAccount(pk: 1)
+        fixture.addFolder(pk: 2, title: "Notes", account: 1)
+        fixture.addNote(pk: 10, title: "Only Note",
+                        creationDate: march15, modificationDate: june20,
+                        folder: 2, account: 1, body: .blob(NoteStoreFixture.opaqueBody))
+        let repository = DatabaseNotesRepository(databasePath: try fixture.build(for: self))
+
+        let notes = try await repository.fetchNotes(includeDeleted: false)
+
+        XCTAssertEqual(notes.map(\.id), ["10"])
+        XCTAssertEqual(notes.first?.title, "Only Note")
+        XCTAssertEqual(repository.lastSkippedStubNoteCount, 0)
+    }
+
+    func test_fetchNotes_onlyStubs_returnsEmpty() async throws {
+        var fixture = NoteStoreFixture()
+        fixture.addAccount(pk: 1)
+        fixture.addFolder(pk: 2, title: "Notes", account: 1)
+        for pk in Int64(10)..<13 {
+            fixture.addNote(pk: pk, title: nil, creationDate: nil, modificationDate: nil,
+                            folder: 2, account: 1)
+        }
+        let repository = DatabaseNotesRepository(databasePath: try fixture.build(for: self))
+
+        let notes = try await repository.fetchNotes(includeDeleted: true)
+
+        XCTAssertTrue(notes.isEmpty)
+        XCTAssertEqual(repository.lastSkippedStubNoteCount, 3)
+    }
+
+    // MARK: - Kept rows and their titles
+
+    func test_fetchNotes_keptRows_haveExpectedTitles() async throws {
+        let repository = DatabaseNotesRepository(databasePath: try makeLibrary())
+        let notes = notesByID(try await repository.fetchNotes(includeDeleted: false))
+
+        XCTAssertEqual(notes[PK.lockedNoContent]?.title, "Untitled")
+        XCTAssertEqual(notes[PK.lockedWithTitle]?.title, "Locked Note")
+        XCTAssertEqual(notes[PK.bodyNotDownloaded]?.title, "Not Downloaded")
+        XCTAssertEqual(notes[PK.untitledWithBody]?.title, "2024-03-15")
+        XCTAssertEqual(notes[PK.titledNoDates]?.title, "No Dates")
+        XCTAssertEqual(notes[PK.untitledModificationOnly]?.title, "2024-06-20")
+        XCTAssertEqual(notes[PK.renamedEntityWithBody]?.title, "Renamed Entity Note")
+        for note in notes.values {
+            XCTAssertFalse(note.title.hasPrefix("2001-01-01"), "\(note.id) got a reference-date title")
+            XCTAssertFalse(note.title.hasPrefix("2000-12-31"), "\(note.id) got a reference-date title")
+        }
+    }
+
+    func test_fetchNotes_keptRows_keepFolderAndAccount() async throws {
+        let repository = DatabaseNotesRepository(databasePath: try makeLibrary())
+        let notes = try await repository.fetchNotes(includeDeleted: false)
+
+        XCTAssertFalse(notes.isEmpty)
+        for note in notes {
+            XCTAssertEqual(note.folderId, "2", "note \(note.id)")
+            XCTAssertEqual(note.accountId, "1", "note \(note.id)")
+        }
+    }
+
+    // MARK: - Title fallback
+
+    private let utc = TimeZone(identifier: "UTC")!
+    private let losAngeles = TimeZone(identifier: "America/Los_Angeles")!
+    private let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+
+    func test_noteTitle_storedTitleWins_trimmed() {
+        let title = DatabaseNotesRepository.noteTitle(
+            rawTitle: "  Groceries \n", creationDate: march15, modificationDate: june20, timeZone: utc)
+        XCTAssertEqual(title, "Groceries")
+    }
+
+    func test_noteTitle_blankTitle_usesCreationDate() {
+        for zone in [utc, losAngeles, tokyo] {
+            XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+                rawTitle: " \t", creationDate: march15, modificationDate: june20, timeZone: zone),
+                "2024-03-15", zone.identifier)
+            XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+                rawTitle: nil, creationDate: march15, modificationDate: june20, timeZone: zone),
+                "2024-03-15", zone.identifier)
+        }
+    }
+
+    func test_noteTitle_zeroCreationDate_usesModificationDate() {
+        for zone in [utc, losAngeles, tokyo] {
+            XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+                rawTitle: nil, creationDate: 0, modificationDate: june20, timeZone: zone),
+                "2024-06-20", zone.identifier)
+        }
+    }
+
+    func test_noteTitle_noDates_isUntitledInEveryTimeZone() {
+        // The old fallback formatted 0 directly: 2001-01-01 in UTC, and
+        // 2000-12-31 west of UTC.
+        for zone in [utc, losAngeles, tokyo] {
+            XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+                rawTitle: nil, creationDate: 0, modificationDate: 0, timeZone: zone),
+                "Untitled", zone.identifier)
+            XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+                rawTitle: "", creationDate: 0, modificationDate: 0, timeZone: zone),
+                "Untitled", zone.identifier)
+        }
+    }
+
+    func test_noteTitle_dayBoundary_followsTimeZone() {
+        // 2024-03-15 23:30 UTC is still the 15th in Los Angeles and already
+        // the 16th in Tokyo: the fallback formats in the given zone.
+        let lateMarch15 = march15 + 11.5 * 3600
+        XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+            rawTitle: nil, creationDate: lateMarch15, modificationDate: 0, timeZone: utc), "2024-03-15")
+        XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+            rawTitle: nil, creationDate: lateMarch15, modificationDate: 0, timeZone: losAngeles), "2024-03-15")
+        XCTAssertEqual(DatabaseNotesRepository.noteTitle(
+            rawTitle: nil, creationDate: lateMarch15, modificationDate: 0, timeZone: tokyo), "2024-03-16")
+    }
 }
