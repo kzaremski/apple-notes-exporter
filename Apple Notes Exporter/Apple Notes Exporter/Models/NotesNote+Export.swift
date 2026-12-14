@@ -439,7 +439,7 @@ private struct HTMLToOPMLConverter {
 
 private struct HTMLToOrgConverter {
     static func convert(_ html: String, title: String, creationDate: Date, modificationDate: Date) -> String {
-        let bodyContent = extractHTMLBody(html)
+        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         let isoFormatter = DateFormatter()
         isoFormatter.dateFormat = "yyyy-MM-dd EEE HH:mm"
@@ -526,7 +526,7 @@ private struct HTMLToOrgConverter {
 
 private struct HTMLToRSTConverter {
     static func convert(_ html: String, title: String) -> String {
-        let bodyContent = extractHTMLBody(html)
+        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         var result = ""
 
@@ -610,7 +610,7 @@ private struct HTMLToRSTConverter {
 
 private struct HTMLToAsciiDocConverter {
     static func convert(_ html: String, title: String) -> String {
-        let bodyContent = extractHTMLBody(html)
+        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         var result = ""
 
@@ -713,7 +713,7 @@ private struct HTMLToPlainTextConverter {
         var listDepth = 0
 
         // Extract content between <body> tags
-        let bodyContent = extractHTMLBody(html)
+        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         // Simple HTML parsing - process tag by tag
         var currentText = bodyContent
@@ -846,7 +846,7 @@ private struct HTMLToPlainTextConverter {
 
 private struct HTMLToMarkdownConverter {
     static func convert(_ html: String) -> String {
-        let bodyContent = extractHTMLBody(html)
+        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         var result = bodyContent
 
@@ -1023,7 +1023,7 @@ private struct HTMLToRTFConverter {
         """
         let rtfFooter = "\n}"
 
-        let bodyContent = extractHTMLBody(html)
+        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         // IMPORTANT: We must escape text content BEFORE converting HTML tags to RTF codes.
         // Otherwise escapeRTF would destroy the RTF control characters we insert.
@@ -1190,7 +1190,7 @@ private struct HTMLToLatexConverter {
         """
         let latexFooter = "\n\\end{document}\n"
 
-        let bodyContent = extractHTMLBody(html)
+        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         var result = bodyContent
 
@@ -1344,6 +1344,23 @@ func extractHTMLBody(_ html: String) -> String {
     // whether it survives used to depend on which engine built the document.
     return String(afterOpen[..<bodyEnd.lowerBound])
         .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Unwraps the inline color and highlight spans NoteHTMLGenerator emits
+/// (`<span style="...">text</span>`), keeping their text.
+///
+/// The text formats cannot show color, and several of their converters match
+/// links and headings with `([^<]*)`, so a span inside `<a>` or `<h1>` would
+/// make the link or heading fall through to the generic tag stripper and lose
+/// its URL or heading markup. The generator always emits these spans
+/// innermost, with already-escaped text and no nested tags, which is what
+/// the pattern relies on. Attachment marker spans carry `data-attachment-id`
+/// rather than `style`, so they are left alone.
+func stripInlineColorSpans(_ html: String) -> String {
+    guard html.contains("<span style=\"") else { return html }
+    return html.replacingOccurrences(of: "<span style=\"[^\"]*\">([^<]*)</span>",
+                                     with: "$1",
+                                     options: .regularExpression)
 }
 
 // MARK: - ENEX (Evernote Export) Converter
