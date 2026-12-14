@@ -17,3 +17,372 @@
 //  You should have received a copy of the GNU General Public License
 //  along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+
+import Foundation
+import Combine
+
+// MARK: - Status Values
+
+/// Where one note stands in the current export.
+///
+/// A note only ever moves forward through these, so a late report cannot undo
+/// a final outcome: a note that was cancelled stays cancelled even if its task
+/// then throws on the way out.
+enum ExportItemStatus: Int, CaseIterable {
+    case pending
+    case exporting
+    /// Single File only: the note was rendered, but nothing is on disk until
+    /// the combined file is written at the end of the run.
+    case processed
+    case succeeded
+    /// Written, but something about it did not work out (a failed attachment,
+    /// a timestamp that could not be set, an ENEX size warning).
+    case warning
+    case failed
+    case cancelled
+
+    var isTerminal: Bool {
+        switch self {
+        case .pending, .exporting, .processed: return false
+        case .succeeded, .warning, .failed, .cancelled: return true
+        }
+    }
+
+    /// What "Errors Only" shows. Warnings are included on purpose.
+    var isProblem: Bool { self == .failed || self == .warning }
+
+    fileprivate var rank: Int {
+        switch self {
+        case .pending: return 0
+        case .exporting: return 1
+        case .processed: return 2
+        case .succeeded, .warning, .failed, .cancelled: return 3
+        }
+    }
+}
+
+/// Per-status note counts for an account or folder, over all of its
+/// descendants.
+struct ExportStatusCounts: Equatable {
+    private var byStatus: [Int] = Array(repeating: 0, count: ExportItemStatus.allCases.count)
+
+    var total: Int { byStatus.reduce(0, +) }
+    var finished: Int {
+        self[.succeeded] + self[.warning] + self[.failed] + self[.cancelled]
+    }
+    var problems: Int { self[.failed] + self[.warning] }
+
+    subscript(status: ExportItemStatus) -> Int {
+        get { byStatus[status.rawValue] }
+        set { byStatus[status.rawValue] = newValue }
+    }
+
+    func adding(_ other: ExportStatusCounts) -> ExportStatusCounts {
+        var sum = self
+        for status in ExportItemStatus.allCases { sum[status] += other[status] }
+        return sum
+    }
+}
+
+/// The outcome of the run as a whole, separate from any one note: the
+/// manifest, the archive or the Single File write can still fail after every
+/// note went through.
+enum ExportRunStatus: Equatable {
+    case idle
+    case running
+    case completed
+    case cancelled
+    case failed(String)
+}
+
+// MARK: - Status Tree
+
+/// Per-note export status, arranged as account, folder and note, for the
+/// Export Log window's tree view.
+///
+/// Storage is flat (dictionaries keyed by id), so a status change costs one
+/// lookup plus a walk up the note's ancestors, and a row reads its counts in
+/// constant time. Changes are coalesced: however many arrive, observers hear
+/// about them at most once per `publishInterval`, so a large export does not
+/// redraw the window once per note.
+///
+/// GUI only. The CLI, the MCP server and the Shortcuts actions do not go
+/// through `ExportViewModel` and have no use for it.
+@MainActor
+final class ExportStatusTree: ObservableObject {
+
+    enum NodeKind {
+        case account
+        case folder
+        case note
+    }
+
+    struct Node: Identifiable {
+        let id: String
+        let kind: NodeKind
+        let name: String
+        let parentId: String?
+        fileprivate(set) var childIds: [String] = []
+    }
+
+    // MARK: State
+
+    private(set) var nodes: [String: Node] = [:]
+    private(set) var rootIds: [String] = []
+    private(set) var runStatus: ExportRunStatus = .idle
+    /// A line shown above the tree, such as the unchanged-note count of an
+    /// incremental sync. Unchanged notes get no rows of their own.
+    private(set) var headerSummary: String?
+
+    private var statuses: [String: ExportItemStatus] = [:]
+    private var counts: [String: ExportStatusCounts] = [:]
+    private var messages: [String: [String]] = [:]
+    private var attachmentFailures: [String: Int] = [:]
+    private var notesWithWarnings: Set<String> = []
+    /// Note ids in build order, so a sweep over them is stable.
+    private var noteIds: [String] = []
+
+    // MARK: Publishing
+
+    let publishInterval: TimeInterval
+    private var flushScheduled = false
+
+    init(publishInterval: TimeInterval = 0.1) {
+        self.publishInterval = publishInterval
+    }
+
+    // MARK: - Reading
+
+    func node(_ id: String) -> Node? { nodes[id] }
+
+    func status(of noteId: String) -> ExportItemStatus? { statuses[noteId] }
+
+    func counts(for containerId: String) -> ExportStatusCounts {
+        counts[containerId] ?? ExportStatusCounts()
+    }
+
+    func messages(for id: String) -> [String] { messages[id] ?? [] }
+
+    func failedAttachmentCount(for noteId: String) -> Int { attachmentFailures[noteId] ?? 0 }
+
+    /// Totals over every note in the tree.
+    var overallCounts: ExportStatusCounts {
+        rootIds.reduce(ExportStatusCounts()) { $0.adding(counts(for: $1)) }
+    }
+
+    /// True when the item, or anything under it, failed or has a warning.
+    func hasProblems(_ id: String) -> Bool {
+        guard let node = nodes[id] else { return false }
+        switch node.kind {
+        case .note: return statuses[id]?.isProblem ?? false
+        case .account, .folder: return counts(for: id).problems > 0
+        }
+    }
+
+    // MARK: - Building
+
+    /// Start a new run: drop everything from the last one.
+    func reset() {
+        nodes = [:]
+        rootIds = []
+        statuses = [:]
+        counts = [:]
+        messages = [:]
+        attachmentFailures = [:]
+        notesWithWarnings = []
+        noteIds = []
+        headerSummary = nil
+        runStatus = .running
+        publishNow()
+    }
+
+    /// Lay out the notes this run will export. Takes the output of
+    /// `flattenExportHierarchy`, so the order matches the export order.
+    func build(from placements: [NoteExportPlacement]) {
+        build(entries: placements.map {
+            (noteId: $0.note.id, title: $0.note.title, folderName: $0.folderName, accountName: $0.accountName)
+        })
+    }
+
+    /// The same, without needing whole notes.
+    ///
+    /// Splitting `folderName` on "/" is safe: `folderPath(for:in:)` runs every
+    /// component through `sanitizeExportFilename`, which replaces "/", before
+    /// joining them with "/".
+    func build(entries: [(noteId: String, title: String, folderName: String, accountName: String)]) {
+        for entry in entries where nodes[entry.noteId] == nil {
+            let accountId = Self.accountNodeId(entry.accountName)
+            if nodes[accountId] == nil {
+                nodes[accountId] = Node(id: accountId, kind: .account, name: entry.accountName, parentId: nil)
+                rootIds.append(accountId)
+            }
+
+            var parentId = accountId
+            var path = ""
+            for component in entry.folderName.split(separator: "/") {
+                path = path.isEmpty ? String(component) : path + "/" + component
+                let folderId = Self.folderNodeId(account: entry.accountName, path: path)
+                if nodes[folderId] == nil {
+                    nodes[folderId] = Node(id: folderId, kind: .folder, name: String(component), parentId: parentId)
+                    nodes[parentId]?.childIds.append(folderId)
+                }
+                parentId = folderId
+            }
+
+            nodes[entry.noteId] = Node(id: entry.noteId, kind: .note, name: entry.title, parentId: parentId)
+            nodes[parentId]?.childIds.append(entry.noteId)
+            statuses[entry.noteId] = .pending
+            noteIds.append(entry.noteId)
+            forEachAncestor(of: entry.noteId) { counts[$0, default: ExportStatusCounts()][.pending] += 1 }
+        }
+        markDirty()
+    }
+
+    func setHeaderSummary(_ summary: String?) {
+        headerSummary = summary
+        markDirty()
+    }
+
+    // MARK: - Updating Notes
+
+    /// Move a note to a new status. Backward moves are ignored, which is what
+    /// keeps a cancelled note from turning red when its task throws on the
+    /// way out. A note that would succeed becomes a warning instead when it
+    /// had a failed attachment or a warning message.
+    func setStatus(_ noteId: String, _ newStatus: ExportItemStatus) {
+        guard let old = statuses[noteId], newStatus.rank > old.rank else { return }
+        var target = newStatus
+        if target == .succeeded && noteHasWarnings(noteId) {
+            target = .warning
+        }
+        apply(target, to: noteId, from: old)
+    }
+
+    /// Attach a log line to an item, shown in its detail popover. A warning
+    /// line on a note that already finished cleanly turns it into a warning.
+    func addMessage(_ message: String, for id: String, isWarning: Bool = false) {
+        guard nodes[id] != nil else { return }
+        messages[id, default: []].append(message)
+        if isWarning {
+            notesWithWarnings.insert(id)
+            if statuses[id] == .succeeded { apply(.warning, to: id, from: .succeeded) }
+        }
+        markDirty()
+    }
+
+    /// Record attachments of a note that could not be written.
+    func recordAttachmentFailures(_ count: Int, for noteId: String) {
+        guard count > 0, nodes[noteId] != nil else { return }
+        attachmentFailures[noteId, default: 0] += count
+        if statuses[noteId] == .succeeded { apply(.warning, to: noteId, from: .succeeded) }
+        markDirty()
+    }
+
+    /// Settle every note that has not reached a final outcome. Notes that did
+    /// finish are left alone.
+    func markRemaining(as status: ExportItemStatus) {
+        for id in noteIds {
+            if let current = statuses[id], !current.isTerminal {
+                setStatus(id, status)
+            }
+        }
+    }
+
+    /// Single File: once the combined file is written (or fails to be), the
+    /// notes that were only rendered get their real outcome.
+    func resolveProcessed(as status: ExportItemStatus) {
+        for id in noteIds where statuses[id] == .processed {
+            setStatus(id, status)
+        }
+    }
+
+    // MARK: - Run Outcome
+
+    func finishCompleted() {
+        resolveProcessed(as: .succeeded)
+        runStatus = .completed
+        publishNow()
+    }
+
+    func finishCancelled() {
+        markRemaining(as: .cancelled)
+        runStatus = .cancelled
+        publishNow()
+    }
+
+    /// The run threw. Rendered-but-unwritten notes failed with it; notes that
+    /// never got going were not attempted, so they read as cancelled.
+    func finishFailed(_ message: String) {
+        resolveProcessed(as: .failed)
+        markRemaining(as: .cancelled)
+        runStatus = .failed(message)
+        publishNow()
+    }
+
+    /// An incremental sync that found nothing to export.
+    func finishUpToDate(unchangedCount: Int) {
+        headerSummary = Self.unchangedSummary(unchangedCount)
+        runStatus = .completed
+        publishNow()
+    }
+
+    // MARK: - Helpers
+
+    /// The status a note's task ends in when it throws. A cancellation, or
+    /// any error after the user asked to cancel, is not a failure of the note.
+    nonisolated static func terminalStatus(for error: Error, cancelRequested: Bool) -> ExportItemStatus {
+        if cancelRequested || error is CancellationError { return .cancelled }
+        return .failed
+    }
+
+    nonisolated static func unchangedSummary(_ count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return "\(count) unchanged note\(count == 1 ? "" : "s") not re-exported"
+    }
+
+    nonisolated static func accountNodeId(_ accountName: String) -> String {
+        "\u{1}account\u{1}" + accountName
+    }
+
+    nonisolated static func folderNodeId(account: String, path: String) -> String {
+        "\u{1}folder\u{1}" + account + "\u{1}" + path
+    }
+
+    private func noteHasWarnings(_ noteId: String) -> Bool {
+        (attachmentFailures[noteId] ?? 0) > 0 || notesWithWarnings.contains(noteId)
+    }
+
+    private func apply(_ status: ExportItemStatus, to noteId: String, from old: ExportItemStatus) {
+        statuses[noteId] = status
+        forEachAncestor(of: noteId) { id in
+            counts[id, default: ExportStatusCounts()][old] -= 1
+            counts[id, default: ExportStatusCounts()][status] += 1
+        }
+        markDirty()
+    }
+
+    private func forEachAncestor(of id: String, _ body: (String) -> Void) {
+        var current = nodes[id]?.parentId
+        while let id = current {
+            body(id)
+            current = nodes[id]?.parentId
+        }
+    }
+
+    /// Schedule one publish for however many changes arrive before it fires.
+    private func markDirty() {
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        let delay = UInt64(max(0, publishInterval) * 1_000_000_000)
+        Task { @MainActor [weak self] in
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+            guard let self = self else { return }
+            self.flushScheduled = false
+            self.objectWillChange.send()
+        }
+    }
+
+    private func publishNow() {
+        objectWillChange.send()
+    }
+}
