@@ -17,3 +17,347 @@
 //  You should have received a copy of the GNU General Public License
 //  along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+
+import SwiftUI
+import AppKit
+
+/// The Export Log window's tree mode: every note of the current export under
+/// its account and folder, each with its status.
+///
+/// Observes only the status tree, which publishes at most a few times a
+/// second, never the view model, which publishes on every log line.
+/// Containers start collapsed. With `errorsOnly` the tree shows only items
+/// that failed or have a warning, and opens the containers that hold them.
+@MainActor
+struct ExportStatusTreeView: View {
+    @EnvironmentObject var tree: ExportStatusTree
+    let errorsOnly: Bool
+
+    @State private var expanded: Set<String> = []
+    /// Containers the user closed while Errors Only had opened them.
+    @State private var collapsed: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ExportRunBanner()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            Divider()
+
+            if visibleRoots.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(emptyMessage)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                List {
+                    ForEach(visibleRoots, id: \.self) { id in
+                        ExportStatusNodeView(
+                            id: id,
+                            errorsOnly: errorsOnly,
+                            isExpanded: isExpanded
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var visibleRoots: [String] {
+        errorsOnly ? tree.rootIds.filter { tree.hasProblems($0) } : tree.rootIds
+    }
+
+    private var emptyMessage: String {
+        if errorsOnly && !tree.rootIds.isEmpty { return "No errors or warnings" }
+        if case .idle = tree.runStatus { return "No export has run yet" }
+        return "No notes to show"
+    }
+
+    private func isExpanded(_ id: String) -> Binding<Bool> {
+        Binding(
+            get: {
+                if expanded.contains(id) { return true }
+                return errorsOnly && !collapsed.contains(id) && tree.hasProblems(id)
+            },
+            set: { open in
+                if open {
+                    expanded.insert(id)
+                    collapsed.remove(id)
+                } else {
+                    expanded.remove(id)
+                    collapsed.insert(id)
+                }
+            }
+        )
+    }
+}
+
+// MARK: - Rows
+
+/// One account, folder or note. A container builds its children only while
+/// it is expanded.
+@MainActor
+private struct ExportStatusNodeView: View {
+    @EnvironmentObject var tree: ExportStatusTree
+    let id: String
+    let errorsOnly: Bool
+    let isExpanded: @MainActor (String) -> Binding<Bool>
+
+    var body: some View {
+        if let node = tree.node(id) {
+            switch node.kind {
+            case .note:
+                ExportNoteRow(node: node)
+            case .account, .folder:
+                DisclosureGroup(isExpanded: isExpanded(id)) {
+                    ForEach(visibleChildren(of: node), id: \.self) { childId in
+                        ExportStatusNodeView(id: childId, errorsOnly: errorsOnly, isExpanded: isExpanded)
+                    }
+                } label: {
+                    ExportContainerRow(node: node, counts: tree.counts(for: id))
+                }
+            }
+        }
+    }
+
+    private func visibleChildren(of node: ExportStatusTree.Node) -> [String] {
+        errorsOnly ? node.childIds.filter { tree.hasProblems($0) } : node.childIds
+    }
+}
+
+private struct ExportContainerRow: View {
+    let node: ExportStatusTree.Node
+    let counts: ExportStatusCounts
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: node.kind == .account ? "person.crop.circle" : "folder")
+                .foregroundColor(.accentColor)
+                .frame(width: 16)
+            Text(node.name.isEmpty ? "Untitled" : node.name)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            if counts[.failed] > 0 {
+                ExportCountBadge(count: counts[.failed], color: .red, help: "Failed")
+            }
+            if counts[.warning] > 0 {
+                ExportCountBadge(count: counts[.warning], color: .orange, help: "Exported with warnings")
+            }
+            Text("\(counts.finished)/\(counts.total)")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+}
+
+@MainActor
+private struct ExportNoteRow: View {
+    @EnvironmentObject var tree: ExportStatusTree
+    let node: ExportStatusTree.Node
+
+    @State private var showingDetails = false
+
+    var body: some View {
+        let status = tree.status(of: node.id) ?? .pending
+        let failedAttachments = tree.failedAttachmentCount(for: node.id)
+        HStack(spacing: 6) {
+            ExportStatusGlyph(status: status)
+                .frame(width: 16)
+            Text(node.name.isEmpty ? "Untitled" : node.name)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if failedAttachments > 0 {
+                Text("\(failedAttachments) attachment\(failedAttachments == 1 ? "" : "s") failed")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            }
+            Spacer()
+            Button {
+                showingDetails = true
+            } label: {
+                Image(systemName: "info.circle")
+            }
+            .buttonStyle(BorderlessButtonStyle())
+            .help("Show details")
+            .popover(isPresented: $showingDetails, arrowEdge: .trailing) {
+                ExportNoteDetails(title: node.name, status: status, messages: tree.messages(for: node.id))
+            }
+        }
+    }
+}
+
+private struct ExportNoteDetails: View {
+    let title: String
+    let status: ExportItemStatus
+    let messages: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                ExportStatusGlyph(status: status)
+                Text(title.isEmpty ? "Untitled" : title)
+                    .font(.headline)
+                    .lineLimit(2)
+            }
+            Text(status.label)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Divider()
+            if messages.isEmpty {
+                Text("No messages for this note.")
+                    .foregroundColor(.secondary)
+            } else {
+                ScrollView {
+                    Text(messages.joined(separator: "\n"))
+                        .font(.system(size: NSFont.smallSystemFontSize, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxHeight: 200)
+            }
+            HStack {
+                Spacer()
+                Button("Copy") {
+                    let text = ([title, status.label] + messages).joined(separator: "\n")
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 380)
+    }
+}
+
+// MARK: - Run Banner
+
+/// The outcome of the run as a whole, plus overall counts. A failure after
+/// the notes went through (manifest, archive, Single File write) shows here.
+@MainActor
+private struct ExportRunBanner: View {
+    @EnvironmentObject var tree: ExportStatusTree
+
+    var body: some View {
+        let counts = tree.overallCounts
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                ExportRunGlyph(runStatus: tree.runStatus, hasProblems: counts.problems > 0)
+                Text(title)
+                    .fontWeight(.medium)
+                    .lineLimit(2)
+                Spacer()
+                if counts.total > 0 {
+                    Text(summary(counts))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            if let header = tree.headerSummary {
+                Text(header)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private var title: String {
+        switch tree.runStatus {
+        case .idle: return "No export has run yet"
+        case .running: return "Exporting..."
+        case .completed: return "Export finished"
+        case .cancelled: return "Export cancelled"
+        case .failed(let message): return "Export failed: \(message)"
+        }
+    }
+
+    private func summary(_ counts: ExportStatusCounts) -> String {
+        var parts = ["\(counts.finished) of \(counts.total) done"]
+        if counts[.warning] > 0 { parts.append("\(counts[.warning]) with warnings") }
+        if counts[.failed] > 0 { parts.append("\(counts[.failed]) failed") }
+        if counts[.cancelled] > 0 { parts.append("\(counts[.cancelled]) cancelled") }
+        return parts.joined(separator: ", ")
+    }
+}
+
+// MARK: - Small Pieces
+
+private struct ExportRunGlyph: View {
+    let runStatus: ExportRunStatus
+    let hasProblems: Bool
+
+    var body: some View {
+        switch runStatus {
+        case .idle:
+            Image(systemName: "circle").foregroundColor(.secondary)
+        case .running:
+            ProgressView().controlSize(.small)
+        case .completed:
+            if hasProblems {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+            } else {
+                Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+            }
+        case .cancelled:
+            Image(systemName: "minus.circle").foregroundColor(.secondary)
+        case .failed:
+            Image(systemName: "xmark.octagon.fill").foregroundColor(.red)
+        }
+    }
+}
+
+private struct ExportStatusGlyph: View {
+    let status: ExportItemStatus
+
+    var body: some View {
+        switch status {
+        case .pending:
+            Image(systemName: "circle").foregroundColor(.secondary)
+        case .exporting:
+            ProgressView().controlSize(.small).scaleEffect(0.7)
+        case .processed:
+            Image(systemName: "clock").foregroundColor(.secondary)
+        case .succeeded:
+            Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+        case .warning:
+            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+        case .failed:
+            Image(systemName: "xmark.circle.fill").foregroundColor(.red)
+        case .cancelled:
+            Image(systemName: "minus.circle").foregroundColor(.secondary)
+        }
+    }
+}
+
+private struct ExportCountBadge: View {
+    let count: Int
+    let color: SwiftUI.Color
+    let help: String
+
+    var body: some View {
+        Text("\(count)")
+            .font(.caption)
+            .foregroundColor(.white)
+            .padding(.horizontal, 5)
+            .background(Capsule().fill(color))
+            .help(help)
+    }
+}
+
+extension ExportItemStatus {
+    /// How the status reads in a note's detail popover.
+    var label: String {
+        switch self {
+        case .pending: return "Waiting"
+        case .exporting: return "Exporting"
+        case .processed: return "Rendered, waiting for the combined file"
+        case .succeeded: return "Exported"
+        case .warning: return "Exported with warnings"
+        case .failed: return "Failed"
+        case .cancelled: return "Cancelled"
+        }
+    }
+}

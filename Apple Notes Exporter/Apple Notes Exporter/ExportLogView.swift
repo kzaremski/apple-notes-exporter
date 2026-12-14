@@ -21,11 +21,17 @@
 import SwiftUI
 import AppKit
 
+/// The Export Log window. Shows either the flat log or the per-note status
+/// tree, chosen with a Tree/Log control that is remembered across launches.
+///
+/// This view observes nothing that changes during an export: the log pane
+/// observes the view model and the tree pane observes only the status tree,
+/// so a log line redraws the log and nothing else.
 struct ExportLogView: View {
-    @EnvironmentObject var exportViewModel: ExportViewModel
     var onClose: () -> Void
 
     @State private var logFilter: LogFilter = .all
+    @AppStorage("exportLogViewMode") private var viewMode: ViewMode = .log
     @StateObject private var escMonitor = EscKeyMonitor()
 
     enum LogFilter: String, CaseIterable {
@@ -33,29 +39,45 @@ struct ExportLogView: View {
         case errorsOnly = "Show Errors Only"
     }
 
-    var filteredLogEntries: [String] {
-        switch logFilter {
-        case .all:
-            return exportViewModel.exportLog
-        case .errorsOnly:
-            return exportViewModel.exportLog.filter { $0.contains("✗") }
-        }
+    enum ViewMode: String, CaseIterable {
+        case tree = "Tree"
+        case log = "Log"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Export Log")
-                .font(.title)
+            HStack {
+                Text("Export Log")
+                    .font(.title)
 
-            // Use NSTextView for selectable text with color support
-            SelectableLogView(logEntries: filteredLogEntries)
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(SwiftUI.Color.gray.opacity(0.3), lineWidth: 1)
-                )
+                Spacer()
 
-            // Filter controls and close button below log
+                Picker("View", selection: $viewMode) {
+                    ForEach(ViewMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(SegmentedPickerStyle())
+                .labelsHidden()
+                .fixedSize()
+            }
+
+            Group {
+                switch viewMode {
+                case .log:
+                    ExportLogPane(errorsOnly: logFilter == .errorsOnly)
+                case .tree:
+                    ExportStatusTreeView(errorsOnly: logFilter == .errorsOnly)
+                }
+            }
+            .cornerRadius(6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(SwiftUI.Color.gray.opacity(0.3), lineWidth: 1)
+            )
+
+            // Filter controls and close button below the log. The filter
+            // applies to both views.
             HStack {
                 // Radio buttons horizontally on the left
                 HStack(spacing: 15) {
@@ -87,6 +109,27 @@ struct ExportLogView: View {
         .frame(minWidth: 500, minHeight: 400)
         .onAppear { escMonitor.install(onEscape: onClose) }
         .onDisappear { escMonitor.remove() }
+    }
+}
+
+// MARK: - Log Pane
+
+/// The flat log. The only part of the window that observes the view model.
+@MainActor
+struct ExportLogPane: View {
+    @EnvironmentObject var exportViewModel: ExportViewModel
+    let errorsOnly: Bool
+
+    /// Errors Only keeps failures and warnings, the same set the tree
+    /// view shows in that mode.
+    var filteredLogEntries: [String] {
+        guard errorsOnly else { return exportViewModel.exportLog }
+        return exportViewModel.exportLog.filter { $0.contains("✗") || $0.contains("⚠") }
+    }
+
+    var body: some View {
+        // Use NSTextView for selectable text with color support
+        SelectableLogView(logEntries: filteredLogEntries)
     }
 }
 

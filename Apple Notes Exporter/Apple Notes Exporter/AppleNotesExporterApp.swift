@@ -97,6 +97,7 @@ class AppleNotesExporterState: ObservableObject {
             window.close()
         })
         .environmentObject(exportViewModel)
+        .environmentObject(exportViewModel.statusTree)
 
         window.contentView = NSHostingView(rootView: contentView)
         window.center()
