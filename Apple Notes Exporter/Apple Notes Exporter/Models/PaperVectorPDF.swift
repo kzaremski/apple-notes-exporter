@@ -399,14 +399,16 @@ enum PaperVectorPDF {
         let radius = max(point.width, 0.25) / 2
         let steps = 10
         for step in 1 ... steps {
-            let angle = startAngle - .pi * CGFloat(step) / CGFloat(steps)
+            // All Double: mixing CGFloat and Double here makes cos/sin
+            // ambiguous on Xcode 16.
+            let angle = Double(startAngle) - .pi * Double(step) / Double(steps)
             context.addLine(to: CGPoint(x: point.x + cos(angle) * radius,
                                         y: point.y + sin(angle) * radius))
         }
     }
 
     private static func angle(from p: PaperStrokePoint, to q: CGPoint) -> CGFloat {
-        atan2(q.y - p.y, q.x - p.x)
+        CGFloat(atan2(Double(q.y) - p.y, Double(q.x) - p.x))
     }
 
     /// Catmull-Rom resampling. The step is tied to segment length so long
