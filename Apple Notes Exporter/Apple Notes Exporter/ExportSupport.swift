@@ -403,6 +403,9 @@ actor ExportProgressTracker {
 /// Pre-allocate a unique filename for each note, honoring the sync manifest's existing paths.
 /// Returns `[note.id: <relative path from output root, including extension>]`.
 ///
+/// `existingManifest` must be the manifest the export writes against (after
+/// any path healing), so that its recorded paths are both reused and reserved.
+///
 /// Output filenames match what exportNote will produce later, so we can rewrite
 /// applenotes:note/UUID links to real file paths before the notes are rendered.
 func buildInternalLinkPathMap(
@@ -415,21 +418,37 @@ func buildInternalLinkPathMap(
     existingManifest: SyncManifest?
 ) -> [String: String] {
     var map: [String: String] = [:]
+    var reservedByFolder: [String: Set<String>] = [:]
+    let rootPath = outputRoot.standardizedFileURL.path
 
-    // Start with any paths already recorded from previous sync runs.
+    // Start with the paths recorded by previous sync runs. Each of those files
+    // is still on disk, so its name is taken in its folder: a new note with the
+    // same title must get a suffix rather than overwrite it.
     if let manifest = existingManifest {
         for (id, entry) in manifest.notes {
             map[id] = entry.exportedPath
+            let fileURL = outputRoot.appendingPathComponent(entry.exportedPath)
+            let folderKey = fileURL.deletingLastPathComponent().standardizedFileURL.path
+            reservedByFolder[folderKey, default: []].insert(exportFilenameKey(fileURL.lastPathComponent))
+        }
+        // Links in note bodies use ZIDENTIFIER, which the manifest does not
+        // record, so map it for every note that already has a file.
+        for note in allNotes where !note.identifier.isEmpty {
+            if let entry = manifest.notes[note.id] {
+                map[note.identifier] = entry.exportedPath
+            }
         }
     }
 
     // Pre-allocate filenames for notes being exported this run.
-    var reservedByFolder: [String: Set<String>] = [:]
-    let rootPath = outputRoot.standardizedFileURL.path
-
     for pair in notesWithPaths {
         let note = pair.note
         let folderURL = pair.folderURL
+
+        // A note already in the manifest is written back to its recorded path
+        // (the export overrides the filename with it), so links must point
+        // there too rather than at a freshly allocated name.
+        if existingManifest?.notes[note.id] != nil { continue }
 
         let baseName: String
         if addDatePrefix {

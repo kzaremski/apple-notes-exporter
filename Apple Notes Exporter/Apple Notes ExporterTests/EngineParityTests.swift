@@ -418,6 +418,37 @@ final class EngineParityTests: XCTestCase {
         XCTAssertFalse(files.keys.contains { $0.hasSuffix("Work Note.md") }, "\(files.keys.sorted())")
     }
 
+    func test_sync_newNoteWithAnExportedTitleDoesNotOverwriteIt() async throws {
+        // Regression: in sync mode a new note titled like an unchanged,
+        // already exported note took that note's filename and overwrote it.
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+        let sync = { (c: inout ExportConfigurations) in c.incrementalSync = true }
+
+        try await exportViaApp(format: .markdown, db: db, to: appOut, configure: sync)
+        try await exportViaCLI(format: .markdown, db: db, to: cliOut, configure: sync)
+
+        try runSQLite("""
+        INSERT INTO ZNOTEBODY VALUES (4, 'A newer note that reuses the title.');
+        INSERT INTO ZNOTE VALUES (4, 727012800, 728600000, 'First Note', 4, 1);
+        """, on: db)
+
+        try await exportViaApp(format: .markdown, db: db, to: appOut, configure: sync)
+        try await exportViaCLI(format: .markdown, db: db, to: cliOut, configure: sync)
+
+        for (engine, output) in [("app", appOut), ("cli", cliOut)] {
+            let files = filesUnder(output)
+            let originals = files.filter { $0.key.hasSuffix("/First Note.md") }
+            let copies = files.filter { $0.key.hasSuffix("/First Note (2).md") }
+            XCTAssertEqual(originals.count, 1, "\(engine): \(files.keys.sorted())")
+            XCTAssertEqual(copies.count, 1, "\(engine): \(files.keys.sorted())")
+            XCTAssertTrue(originals.values.first?.contains("ampersand") ?? false,
+                          "\(engine): the original note's file was overwritten")
+            XCTAssertTrue(copies.values.first?.contains("reuses the title") ?? false, "\(engine)")
+        }
+    }
+
     /// The names of the files inside a zip container, or empty if it is not one.
     private func zipMembers(at url: URL) -> Set<String> {
         let process = Process()

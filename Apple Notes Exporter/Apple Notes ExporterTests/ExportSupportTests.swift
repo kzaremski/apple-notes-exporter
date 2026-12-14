@@ -662,6 +662,80 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(Set(keys).count, 3, "case-only title differences must not share a file: \(map)")
     }
 
+    func test_buildInternalLinkPathMap_reservesNamesOfUnchangedManifestEntries() throws {
+        // Regression: names were reserved only among this run's notes, so in
+        // sync mode a new note titled like an unchanged, already exported one
+        // was handed the same filename and overwrote that note's file.
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account/Folder")
+        let manifest = SyncManifest(lastSync: Date(), notes: [
+            "old": SyncManifest.SyncedNoteEntry(
+                modificationDate: Date(), exportedPath: "Account/Folder/title.md", attachmentPaths: []
+            )
+        ])
+        let newNote = NotesNote(
+            id: "new", title: "Title", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+
+        let map = buildInternalLinkPathMap(
+            allNotes: [newNote],
+            notesWithPaths: [(note: newNote, folderURL: folder)],
+            outputRoot: root,
+            format: .markdown,
+            addDatePrefix: false,
+            dateFormat: "yyyy-MM-dd",
+            existingManifest: manifest
+        )
+
+        XCTAssertEqual(map["old"], "Account/Folder/title.md")
+        XCTAssertEqual(map["new"], "Account/Folder/Title (2).md")
+    }
+
+    func test_buildInternalLinkPathMap_reexportedNoteKeepsItsRecordedPath() throws {
+        // A changed note is written back to its manifest path, even after a
+        // rename, so links to it must resolve there and not to a new name.
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account/Folder")
+        let manifest = SyncManifest(lastSync: Date(), notes: [
+            "x": SyncManifest.SyncedNoteEntry(
+                modificationDate: Date(), exportedPath: "Account/Folder/Old Title.md", attachmentPaths: []
+            )
+        ])
+        var renamed = NotesNote(
+            id: "x", title: "New Title", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+        renamed.identifier = "AAAAAAAA-0000-0000-0000-000000000001"
+        var unchanged = NotesNote(
+            id: "y", title: "Other", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+        unchanged.identifier = "AAAAAAAA-0000-0000-0000-000000000002"
+        var withUnchanged = manifest
+        withUnchanged.notes["y"] = SyncManifest.SyncedNoteEntry(
+            modificationDate: Date(), exportedPath: "Account/Folder/Other.md", attachmentPaths: []
+        )
+
+        let map = buildInternalLinkPathMap(
+            allNotes: [renamed, unchanged],
+            notesWithPaths: [(note: renamed, folderURL: folder)],
+            outputRoot: root,
+            format: .markdown,
+            addDatePrefix: false,
+            dateFormat: "yyyy-MM-dd",
+            existingManifest: withUnchanged
+        )
+
+        XCTAssertEqual(map["x"], "Account/Folder/Old Title.md")
+        XCTAssertEqual(map[renamed.identifier], "Account/Folder/Old Title.md")
+        XCTAssertEqual(map[unchanged.identifier], "Account/Folder/Other.md",
+                       "links by UUID to an unchanged note must resolve to its existing file")
+    }
+
     func test_exportFilenameKey_ignoresCaseAndUnicodeNormalization() {
         XCTAssertEqual(exportFilenameKey("Art.md"), exportFilenameKey("art.md"))
         XCTAssertEqual(exportFilenameKey("Caf\u{00E9}.md"), exportFilenameKey("Cafe\u{0301}.md"))

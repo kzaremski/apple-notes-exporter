@@ -349,7 +349,7 @@ class ExportViewModel: ObservableObject {
                 format: format,
                 addDatePrefix: configurations.addDateToFilename,
                 dateFormat: configurations.filenameDateFormat.rawValue,
-                existingManifest: existingManifest
+                existingManifest: activeManifest
             )
             defer { self.internalLinkMap = [:] }
 
