@@ -113,6 +113,15 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
     /// snapshot handle across threads.
     private let dbQueue = DispatchQueue(label: "com.zaremski.AppleNotesExporter.notestore", qos: .userInitiated)
     private var cachedDB: OpaquePointer?
+    private var skippedStubNoteCount = 0
+
+    /// Contentless stub rows (no title, body or dates) the parser skipped in
+    /// the most recent fetchNotes call. Diagnostic only; 0 before any fetch.
+    var lastSkippedStubNoteCount: Int {
+        dbLock.lock()
+        defer { dbLock.unlock() }
+        return skippedStubNoteCount
+    }
 
     /// Initialize with custom database path (useful for testing)
     init(databasePath: String = defaultNotesDatabasePath()) {
@@ -293,6 +302,9 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
                 var count: Int = 0
                 let fetched = ane_fetch_notes(db, &count)
                 let skippedStubs = ane_last_skipped_stub_count(db)
+                self.dbLock.lock()
+                self.skippedStubNoteCount = Int(skippedStubs)
+                self.dbLock.unlock()
                 if skippedStubs > 0 {
                     Logger.noteQuery.info("Skipped \(skippedStubs, privacy: .public) contentless stub note rows (no title, body or dates)")
                 }
