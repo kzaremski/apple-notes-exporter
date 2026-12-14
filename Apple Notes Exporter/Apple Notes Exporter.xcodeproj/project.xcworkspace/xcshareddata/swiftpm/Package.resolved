@@ -85,7 +85,7 @@
     {
       "identity" : "swift-html-to-pdf",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/coenttb/swift-html-to-pdf",
+      "location" : "https://github.com/kzaremski/swift-html-to-pdf",
       "state" : {
         "revision" : "445d920c28b4b62d3208763511794253fd7c9e15",
         "version" : "0.4.0"
