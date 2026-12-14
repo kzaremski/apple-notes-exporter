@@ -26,6 +26,7 @@ struct ExportLogView: View {
     var onClose: () -> Void
 
     @State private var logFilter: LogFilter = .all
+    @StateObject private var escMonitor = EscKeyMonitor()
 
     enum LogFilter: String, CaseIterable {
         case all = "Show All"
@@ -84,17 +85,39 @@ struct ExportLogView: View {
         }
         .padding(20)
         .frame(minWidth: 500, minHeight: 400)
-        .onAppear {
-            // Handle Esc key to close window
-            NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                if event.keyCode == 53 { // Esc key
-                    onClose()
-                    return nil
-                }
-                return event
+        .onAppear { escMonitor.install(onEscape: onClose) }
+        .onDisappear { escMonitor.remove() }
+    }
+}
+
+// MARK: - Esc Key Monitor
+
+/// Closes the window on Esc. The monitor used to be added on every appear
+/// and never removed, so each reopening of the window stacked another one.
+/// It is now removed when the view goes away, or at the latest when the
+/// view's state is released along with its window.
+final class EscKeyMonitor: ObservableObject {
+    private var token: Any?
+
+    func install(onEscape: @escaping () -> Void) {
+        remove()
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { // Esc key
+                onEscape()
+                return nil
             }
+            return event
         }
     }
+
+    func remove() {
+        if let token = token {
+            NSEvent.removeMonitor(token)
+        }
+        token = nil
+    }
+
+    deinit { remove() }
 }
 
 // MARK: - Selectable Log View
