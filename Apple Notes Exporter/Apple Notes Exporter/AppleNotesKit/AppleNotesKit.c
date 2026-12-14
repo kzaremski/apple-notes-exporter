@@ -1393,54 +1393,10 @@ ane_note *ane_fetch_notes_in_range(ane_db *db,
     sqlite3_bind_double(stmt, 1, start_core);
     sqlite3_bind_double(stmt, 2, end_core);
 
-    /* The range statement has the same column layout as STMT_NOTES */
-    int has_password = _has_column(db, "ZPASSWORDPROTECTED");
-
-    size_t capacity = 256;
-    ane_note *notes = (ane_note *)calloc(capacity, sizeof(ane_note));
-    if (!notes) return NULL;
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        if (*count >= capacity) {
-            capacity *= 2;
-            ane_note *nn = (ane_note *)realloc(notes,
-                capacity * sizeof(ane_note));
-            if (!nn) break;
-            notes = nn;
-        }
-
-        ane_note *n = &notes[*count];
-        n->pk = sqlite3_column_int64(stmt, 0);
-        n->title = _strdup_col(stmt, 1);
-        n->creation_date = sqlite3_column_double(stmt, 2);
-        n->modification_date = sqlite3_column_double(stmt, 3);
-        n->folder_title = NULL;
-        n->account_name = NULL;
-        n->account_identifier = NULL;
-        n->is_legacy = 0;
-
-        /* FOLDER_ID -- column 4 */
-        n->folder_pk = (sqlite3_column_type(stmt, 4) == SQLITE_NULL)
-            ? -1
-            : sqlite3_column_int64(stmt, 4);
-
-        /* ACCOUNT_FK -- column 5 */
-        n->account_pk = (sqlite3_column_type(stmt, 5) == SQLITE_NULL)
-            ? -1
-            : sqlite3_column_int64(stmt, 5);
-
-        n->protobuf_data = _blobdup_col(stmt, 6, &n->protobuf_len);
-        n->is_pinned = sqlite3_column_int(stmt, 7);
-        n->is_password_protected = has_password
-            ? sqlite3_column_int(stmt, 8)
-            : 0;
-        n->identifier = _strdup_col(stmt, has_password ? 9 : 8);
-        n->marked_for_deletion = sqlite3_column_int(stmt, sqlite3_column_count(stmt) - 1);
-
-        (*count)++;
-    }
-
-    return notes;
+    /* The range statement has the same column layout as STMT_NOTES, so the
+     * shared row loop reads it. sqlite3_reset() inside _fetch_notes_impl
+     * keeps the bindings set above. */
+    return _fetch_notes_impl(db, stmt, count);
 }
 
 /* ── Attachment ownership validation ────────────────────────── */
