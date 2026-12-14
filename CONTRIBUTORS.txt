@@ -5,4 +5,6 @@ Contributors:
 - Sascha Schneppmüller (GitHub: @Schneppi) - Redesigned app icon
 - David Ginsburg (GitHub: @davideg) - Fixed Markdown export to decode HTML entities
 - Vaughan Risher (GitHub: @vrisher) - Preserved image attachments in Markdown exports
+- Vasily Zakharov (GitHub: @vzd3v) - Stopped exports from copying the Notes database once per note with attachments
+- Camille Damore (GitHub: @camilledamore) - Fixed notes with titles differing only by case overwriting each other on export
 - Muhannad (GitHub: @MuhannadYT) - Added Vector PDF export, redrawing handwritten notes as vector art split across pages
