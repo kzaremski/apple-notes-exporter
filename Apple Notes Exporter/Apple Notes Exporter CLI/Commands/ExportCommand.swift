@@ -36,7 +36,7 @@ struct ExportCommand: AsyncParsableCommand {
           Documents:  html, pdf, pdf-vector, markdown, rtf, txt, tex, docx, odt, epub
           Data:       json, jsonl, xml, csv
           Outlines:   opml, org, rst, adoc
-          Interchange: enex
+          Interchange: enex, anytype
         PDF uses headless WebKit and may take a few seconds per note.
         PDF-VECTOR redraws Apple Pencil handwriting as vector art instead of
         the low-resolution image Notes keeps for it, splitting the canvas
@@ -155,9 +155,9 @@ struct ExportCommand: AsyncParsableCommand {
             throw ExitCode(2)
         }
 
-        if concatenate && !exportFormat.supportsConcatenation {
+        if concatenate, let reason = exportFormat.concatenationUnavailableReason {
             CLIOutput.writeError(.incompatibleOptions(
-                "--concatenate is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure, so there is nothing to join."
+                "--concatenate is not available for \(exportFormat.cliToken): \(reason)"
             ))
             throw ExitCode(2)
         }
