@@ -155,8 +155,10 @@ extension NotesNote {
 
     /// Convert note to DOCX format (returns raw ZIP data)
     /// Microsoft Word Open XML format
-    func toDOCX() -> Data {
-        return HTMLToDOCXConverter.convert(self)
+    /// The configuration sets the body font and size written to styles.xml;
+    /// the default reproduces the long-standing Calibri 11pt output exactly.
+    func toDOCX(configuration: DOCXConfiguration = .defaultConfiguration) -> Data {
+        return HTMLToDOCXConverter.convert(self, configuration: configuration)
     }
 
     /// Convert note to ODT format (returns raw ZIP data)
@@ -1703,8 +1705,58 @@ private struct HTMLToENEXConverter {
 
 // MARK: - DOCX Converter
 
+/// word/styles.xml for DOCX output. Internal rather than private so tests can
+/// check the typography without unzipping a package.
+enum DOCXStyles {
+    /// Base heading sizes in half-points at the default 11pt body. Headings
+    /// scale with the body so a smaller body does not leave giant headings.
+    private static let headingBaseHalfPoints = (h1: 48, h2: 36, h3: 28)
+    private static let referenceBodyPoints = 11.0
+
+    /// Body size in half-points (w:sz units), so 10.5pt survives as 21.
+    static func bodyHalfPoints(for configuration: DOCXConfiguration) -> Int {
+        Int((configuration.clampedSize * 2).rounded())
+    }
+
+    /// A heading size scaled from its 11pt base, never smaller than the body
+    /// plus one point. At 11pt this yields exactly 48/36/28.
+    static func headingHalfPoints(base: Int, for configuration: DOCXConfiguration) -> Int {
+        let body = bodyHalfPoints(for: configuration)
+        let scaled = Int((Double(base) * configuration.clampedSize / referenceBodyPoints).rounded())
+        return max(body + 2, scaled)
+    }
+
+    static func stylesXML(for configuration: DOCXConfiguration) -> String {
+        // rFonts sets ascii, hAnsi and cs only. eastAsia is left out on
+        // purpose: forcing a Latin font there would override the CJK
+        // fallback Word picks for Chinese, Japanese and Korean runs.
+        let font = HTMLToXMLConverter.escapeXML(configuration.fontFamily.wordFontName)
+        let body = bodyHalfPoints(for: configuration)
+        let h1 = headingHalfPoints(base: headingBaseHalfPoints.h1, for: configuration)
+        let h2 = headingHalfPoints(base: headingBaseHalfPoints.h2, for: configuration)
+        let h3 = headingHalfPoints(base: headingBaseHalfPoints.h3, for: configuration)
+
+        // Note: Word and LibreOffice require a Normal style and docDefaults to
+        // render the document without "file is corrupt, recover?" warnings.
+        return """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:docDefaults>
+        <w:rPrDefault><w:rPr><w:rFonts w:ascii="\(font)" w:hAnsi="\(font)" w:cs="\(font)"/><w:sz w:val="\(body)"/><w:szCs w:val="\(body)"/></w:rPr></w:rPrDefault>
+        <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+        </w:docDefaults>
+        <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
+        <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="240" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="\(h1)"/><w:szCs w:val="\(h1)"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="200" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="\(h2)"/><w:szCs w:val="\(h2)"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="160" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="\(h3)"/><w:szCs w:val="\(h3)"/></w:rPr></w:style>
+        <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style>
+        </w:styles>
+        """
+    }
+}
+
 private struct HTMLToDOCXConverter {
-    static func convert(_ note: NotesNote) -> Data {
+    static func convert(_ note: NotesNote, configuration: DOCXConfiguration = .defaultConfiguration) -> Data {
         // Parse HTML body and convert to WordprocessingML with formatting
         let html = note.htmlBody ?? "<p>\(HTMLToXMLConverter.escapeXML(note.plaintext))</p>"
 
@@ -1737,22 +1789,7 @@ private struct HTMLToDOCXConverter {
         </w:document>
         """
 
-        // Note: Word and LibreOffice require a Normal style and docDefaults to
-        // render the document without "file is corrupt, recover?" warnings.
-        let stylesXML = """
-        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-        <w:docDefaults>
-        <w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault>
-        <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>
-        </w:docDefaults>
-        <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
-        <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="240" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr></w:style>
-        <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="200" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr></w:style>
-        <w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="160" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>
-        <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style>
-        </w:styles>
-        """
+        let stylesXML = DOCXStyles.stylesXML(for: configuration)
 
         // Default Extension entries for any image types we embedded.
         let usedExts = Set(images.map { $0.ext })
