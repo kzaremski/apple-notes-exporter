@@ -248,6 +248,39 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
         }
     }
 
+    // MARK: - Title Fallback
+
+    /// Display title for a note row. A non-blank stored title wins. Otherwise
+    /// the creation date (yyyy-MM-dd, in `timeZone`), then the modification
+    /// date, then "Untitled". Dates are compared as raw seconds since
+    /// 2001-01-01, because a missing date reads as 0 and would otherwise
+    /// format as 2001-01-01, or 2000-12-31 west of UTC.
+    static func noteTitle(
+        rawTitle: String?,
+        creationDate: Double,
+        modificationDate: Double,
+        timeZone: TimeZone = .current
+    ) -> String {
+        if let raw = rawTitle {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let fallbackDate: Double
+        if creationDate != 0 {
+            fallbackDate = creationDate
+        } else if modificationDate != 0 {
+            fallbackDate = modificationDate
+        } else {
+            return "Untitled"
+        }
+        // Locale and calendar stay the user's, as before, so fallback titles
+        // (and the filenames derived from them) do not change for existing notes.
+        let formatter = DateFormatter()
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date(timeIntervalSinceReferenceDate: fallbackDate))
+    }
+
     func fetchNotes(includeDeleted: Bool = false) async throws -> [NotesNote] {
         try await withCheckedThrowingContinuation { continuation in
             self.dbQueue.async {
@@ -258,7 +291,13 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
                 // Shared snapshot handle; closed in deinit.
 
                 var count: Int = 0
-                guard let raw = ane_fetch_notes(db, &count), count > 0 else {
+                let fetched = ane_fetch_notes(db, &count)
+                let skippedStubs = ane_last_skipped_stub_count(db)
+                if skippedStubs > 0 {
+                    Logger.noteQuery.info("Skipped \(skippedStubs, privacy: .public) contentless stub note rows (no title, body or dates)")
+                }
+                guard let raw = fetched, count > 0 else {
+                    ane_free_notes(fetched, count)
                     continuation.resume(returning: [])
                     return
                 }
@@ -273,22 +312,14 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
                 for i in 0..<count {
                     let n = raw[i]
 
-                    // Title: COALESCE(ZTITLE2, ZTITLE1, ZTITLE) in the SQL covers typed and
-                    // handwriting-recognized notes; fall back to creation date for pure ink
-                    // drawings where all three title columns are NULL.
-                    let title: String
-                    if let ptr = n.title {
-                        let t = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if t.isEmpty {
-                            let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
-                            title = df.string(from: Date(timeIntervalSinceReferenceDate: n.creation_date))
-                        } else {
-                            title = t
-                        }
-                    } else {
-                        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
-                        title = df.string(from: Date(timeIntervalSinceReferenceDate: n.creation_date))
-                    }
+                    // Title: one resolved column (ZTITLE2 when any ICNote row uses it,
+                    // otherwise ZTITLE1; see _resolve_title_col in AppleNotesKit.c).
+                    // Pure ink drawings and other untitled notes fall back to a date.
+                    let title = Self.noteTitle(
+                        rawTitle: n.title.map { String(cString: $0) },
+                        creationDate: n.creation_date,
+                        modificationDate: n.modification_date
+                    )
 
                     // Convert CoreTime dates to Swift Date
                     // CoreTime is seconds since 2001-01-01, Date(timeIntervalSinceReferenceDate:) uses the same epoch
