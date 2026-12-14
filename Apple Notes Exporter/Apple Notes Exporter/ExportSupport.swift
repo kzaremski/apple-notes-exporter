@@ -735,8 +735,10 @@ func htmlConfiguration(for format: ExportFormat, base: HTMLConfiguration) -> HTM
         // base64 only for the converter to strip it is wasted work.
         config.embedImagesInline = false
         config.linkEmbeddedImages = false
-    case .markdown:
+    case .markdown, .anytype:
         // Markdown links the exported file rather than carrying the bytes.
+        // Anytype also drops base64 images on import, so linking is the only
+        // way its images arrive at all.
         config.embedImagesInline = false
         config.linkEmbeddedImages = true
     case .html, .pdf, .pdfVector, .rtf, .tex, .json, .jsonl, .xml, .csv,
@@ -846,7 +848,7 @@ enum ConcatenatedExport {
             return "\n\n'''\n\n"                            // thematic break
         case .jsonl, .xml, .csv, .opml, .enex:
             return "\n"
-        case .pdfVector, .docx, .odt, .epub:
+        case .pdfVector, .docx, .odt, .epub, .anytype:
             return ""                                       // cannot be joined
         }
     }
@@ -875,7 +877,7 @@ enum ConcatenatedExport {
         case .html, .txt, .markdown, .rtf, .tex, .jsonl,
              .org, .rst, .adoc:
             return joined                       // no wrapper: notes just abut
-        case .pdf, .pdfVector, .docx, .odt, .epub:
+        case .pdf, .pdfVector, .docx, .odt, .epub, .anytype:
             return joined                       // never concatenated; see supportsConcatenation
         }
     }
@@ -1649,6 +1651,7 @@ func generateExportTextContent(
     case .html:     return note.htmlBody ?? ""
     case .txt:      return note.toPlainText()
     case .markdown: return note.toMarkdown()
+    case .anytype:  return note.toAnytypeMarkdown(folderPath: folderName, accountName: accountName)
     case .rtf:      return note.toRTF(fontFamily: rtfFontFamily, fontSize: rtfFontSize)
     case .tex:      return note.toLatex(template: latexTemplate)
     case .json:     return note.toJSON(folderName: folderName, accountName: accountName)

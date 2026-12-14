@@ -104,6 +104,7 @@ final class MarkdownExportTests: XCTestCase {
         )
 
         for (name, output) in [("markdown", note.toMarkdown()),
+                               ("anytype", note.toAnytypeMarkdown()),
                                ("org", note.toOrg()),
                                ("rst", note.toRST()),
                                ("asciidoc", note.toAsciiDoc()),
