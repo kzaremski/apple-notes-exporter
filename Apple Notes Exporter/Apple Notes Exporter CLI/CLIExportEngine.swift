@@ -586,7 +586,7 @@ actor CLIExportEngine {
         )
         let enrichedNote = noteWithHTML(note, html: html)
         switch format {
-        case .docx: return enrichedNote.toDOCX()
+        case .docx: return enrichedNote.toDOCX(configuration: configurations.docx)
         case .odt:  return enrichedNote.toODT()
         case .epub: return enrichedNote.toEPUB()
         default:    throw CLIError.unsupportedFormat(format)

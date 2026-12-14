@@ -295,6 +295,55 @@ final class EngineParityTests: XCTestCase {
         )
     }
 
+    /// Both engines must hand the DOCX settings to the writer. The packaged
+    /// structure test above compares member names only, so it cannot see a
+    /// front end that forgets to pass the configuration.
+    func test_appAndCLIApplyTheSameDOCXTypography() async throws {
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+        let typography: (inout ExportConfigurations) -> Void = {
+            $0.docx = DOCXConfiguration(fontFamily: .arial, fontSizePoints: 9)
+        }
+
+        try await exportViaApp(format: .docx, db: db, to: appOut, configure: typography)
+        try await exportViaCLI(format: .docx, db: db, to: cliOut, configure: typography)
+
+        let appFiles = Set(filesUnder(appOut).keys).filter { $0.hasSuffix(".docx") }
+        let cliFiles = Set(filesUnder(cliOut).keys).filter { $0.hasSuffix(".docx") }
+        XCTAssertFalse(appFiles.isEmpty, "the app wrote no .docx files")
+        XCTAssertEqual(appFiles, cliFiles)
+
+        for relative in appFiles.sorted() {
+            let appStyles = try XCTUnwrap(
+                zipMember("word/styles.xml", at: appOut.appendingPathComponent(relative)),
+                "\(relative): app output has no word/styles.xml")
+            let cliStyles = try XCTUnwrap(
+                zipMember("word/styles.xml", at: cliOut.appendingPathComponent(relative)),
+                "\(relative): CLI output has no word/styles.xml")
+            XCTAssertEqual(appStyles, cliStyles, "\(relative): styles.xml differs between app and CLI")
+
+            let text = String(decoding: appStyles, as: UTF8.self)
+            XCTAssertTrue(text.contains(#"w:ascii="Arial""#), "\(relative): app ignored the DOCX font")
+            XCTAssertTrue(text.contains(#"<w:sz w:val="18"/>"#), "\(relative): app ignored the DOCX size")
+        }
+    }
+
+    /// One member of a zip container, or nil if it is missing.
+    private func zipMember(_ name: String, at url: URL) -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        process.arguments = ["-p", url.path, name]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, !data.isEmpty else { return nil }
+        return data
+    }
+
     /// The names of the files inside a zip container, or empty if it is not one.
     private func zipMembers(at url: URL) -> Set<String> {
         let process = Process()
