@@ -587,9 +587,11 @@ private struct HTMLToRSTConverter {
         body = body.replacingOccurrences(of: "<pre[^>]*>", with: "\n.. code-block::\n\n   ", options: .regularExpression)
         body = body.replacingOccurrences(of: "</pre>", with: "\n")
 
-        // Convert links
+        // Convert links. The RST target is wrapped in angle brackets, which
+        // the tag stripper below would remove, so write private-use
+        // placeholders here and restore the brackets after stripping.
         body = body.replacingOccurrences(of: "<a href=[\"']([^\"']*)[\"'][^>]*>([^<]*)</a>",
-                                         with: "`$2 <$1>`_",
+                                         with: "`$2 \u{E000}$1\u{E001}`_",
                                          options: .regularExpression)
 
         // Convert lists
@@ -609,6 +611,8 @@ private struct HTMLToRSTConverter {
 
         // Strip remaining tags
         body = body.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        body = body.replacingOccurrences(of: "\u{E000}", with: "<")
+        body = body.replacingOccurrences(of: "\u{E001}", with: ">")
 
         // Clean up multiple newlines
         body = body.replacingOccurrences(of: "\n\n\n+", with: "\n\n", options: .regularExpression)
