@@ -53,7 +53,7 @@ struct ExportStatusTreeView: View {
                 }
                 .frame(maxWidth: .infinity)
             } else {
-                List {
+                SwiftUI.List {
                     ForEach(visibleRoots, id: \.self) { id in
                         ExportStatusNodeView(
                             id: id,
