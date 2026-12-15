@@ -62,7 +62,7 @@ enum MCPToolHandlers {
                     "account": .object(["type": .string("string"),
                         "description": .string("Account name filter (partial match).")]),
                     "folder": .object(["type": .string("string"),
-                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders.")]),
+                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders. The id of a hidden folder (list_folders with include_hidden) needs include_deleted.")]),
                     "folder_contains": .object(["type": .string("boolean"),
                         "description": .string("Treat folder as a substring instead of an exact name.")]),
                     "no_subfolders": .object(["type": .string("boolean"),
@@ -126,7 +126,7 @@ enum MCPToolHandlers {
                     "account": .object(["type": .string("string"),
                         "description": .string("Account name filter (partial match).")]),
                     "folder": .object(["type": .string("string"),
-                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders.")]),
+                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders. The id of a hidden folder (list_folders with include_hidden) needs include_deleted.")]),
                     "folder_contains": .object(["type": .string("boolean"),
                         "description": .string("Treat folder as a substring instead of an exact name.")]),
                     "no_subfolders": .object(["type": .string("boolean"),
@@ -296,14 +296,24 @@ enum MCPToolHandlers {
         async let allNotes    = engine.fetchNotes(includeDeleted: includeDeleted || parseListArgument(folderFilter).contains { isRecentlyDeletedFolderName($0) })
         let (accounts, folders, notes) = try await (allAccounts, allFolders, allNotes)
 
+        let folderTokens = folderFilter.map { [$0] } ?? []
+        let matchContains = args["folder_contains"]?.boolValue ?? false
+        let hiddenFolders: [NotesFolder]
+        switch await resolveFolderFilters(folderTokens, folders: folders, matchContains: matchContains,
+                                          includeDeleted: includeDeleted, engine: engine) {
+        case .failure(let error): return errorText(error.message)
+        case .success(let hidden): hiddenFolders = hidden
+        }
+
         var filtered = applyNoteSelection(
             notes: notes,
             folders: folders,
-            folderFilters: folderFilter.map { [$0] } ?? [],
-            matchContains: args["folder_contains"]?.boolValue ?? false,
+            folderFilters: folderTokens,
+            matchContains: matchContains,
             includeSubfolders: !(args["no_subfolders"]?.boolValue ?? false),
             includeDeleted: includeDeleted,
-            noteIds: []
+            noteIds: [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountFilter = args["account"]?.stringValue?.lowercased() {
@@ -360,6 +370,39 @@ enum MCPToolHandlers {
             )
         }
         return jsonText(Response(notes: dtos, count: dtos.count))
+    }
+
+    // MARK: - Folder filters
+
+    struct FolderFilterError: Error { let message: String }
+
+    /// Check a folder filter the way the CLI does: a filter matching no folder
+    /// fails instead of widening to the whole library, and the id of a hidden
+    /// folder is accepted only with include_deleted. On success, returns the
+    /// hidden folders the selection may use.
+    private static func resolveFolderFilters(
+        _ tokens: [String],
+        folders: [NotesFolder],
+        matchContains: Bool,
+        includeDeleted: Bool,
+        engine: CLIExportEngine
+    ) async -> Swift.Result<[NotesFolder], FolderFilterError> {
+        guard !parseListArgument(tokens).isEmpty else { return .success([]) }
+        let hiddenFolders = (try? await engine.fetchFolderVisibility())?.hiddenFolders ?? []
+        let unmatched = unmatchedFolderFilters(
+            filters: tokens, folders: folders, matchContains: matchContains, hiddenFolders: hiddenFolders)
+        if !unmatched.isEmpty {
+            let missing = unmatched.map { "'\($0)'" }.joined(separator: ", ")
+            return .failure(FolderFilterError(message:
+                "No folder matches \(missing). 'folder' takes an exact folder name or id; set folder_contains for a substring match, or call list_folders to see what is available."))
+        }
+        let wantsTrash = parseListArgument(tokens).contains { isRecentlyDeletedFolderName($0) }
+        let hidden = hiddenFolderFilters(
+            filters: tokens, folders: folders, hiddenFolders: hiddenFolders, matchContains: matchContains)
+        if !hidden.isEmpty && !includeDeleted && !wantsTrash {
+            return .failure(FolderFilterError(message: hiddenFolderFilterMessage(hidden, remedy: "Set include_deleted")))
+        }
+        return .success(hiddenFolders)
     }
 
     // MARK: - export_notes
@@ -513,14 +556,25 @@ enum MCPToolHandlers {
             return errorText("Cannot read the Notes database. Grant Full Disk Access to the process running this MCP server in System Settings → Privacy & Security → Full Disk Access.")
         }
 
+        let folderTokens = args["folder"]?.stringValue.map { [$0] } ?? []
+        let matchContains = args["folder_contains"]?.boolValue ?? false
+        let includeDeleted = args["include_deleted"]?.boolValue ?? false
+        let hiddenFolders: [NotesFolder]
+        switch await resolveFolderFilters(folderTokens, folders: folders, matchContains: matchContains,
+                                          includeDeleted: includeDeleted, engine: engine) {
+        case .failure(let error): return errorText(error.message)
+        case .success(let hidden): hiddenFolders = hidden
+        }
+
         var filtered = applyNoteSelection(
             notes: allNotes,
             folders: folders,
-            folderFilters: args["folder"]?.stringValue.map { [$0] } ?? [],
-            matchContains: args["folder_contains"]?.boolValue ?? false,
+            folderFilters: folderTokens,
+            matchContains: matchContains,
             includeSubfolders: !(args["no_subfolders"]?.boolValue ?? false),
-            includeDeleted: args["include_deleted"]?.boolValue ?? false,
-            noteIds: args["notes"]?.stringValue.map { [$0] } ?? []
+            includeDeleted: includeDeleted,
+            noteIds: args["notes"]?.stringValue.map { [$0] } ?? [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountFilter = args["account"]?.stringValue?.lowercased() {
