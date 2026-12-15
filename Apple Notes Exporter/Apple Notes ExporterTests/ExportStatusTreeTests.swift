@@ -19,7 +19,330 @@
 //
 
 import XCTest
+import Combine
 @testable import Apple_Notes_Exporter
 
+@MainActor
 final class ExportStatusTreeTests: XCTestCase {
+
+    private typealias Entry = (noteId: String, title: String, folderName: String, accountName: String)
+
+    /// iCloud/A holds n1 and n2, iCloud/A/B holds n3, On My Mac (no folder) holds n4.
+    private func makeTree() -> ExportStatusTree {
+        let tree = ExportStatusTree(publishInterval: 0)
+        tree.reset()
+        let entries: [Entry] = [
+            (noteId: "n1", title: "One", folderName: "A", accountName: "iCloud"),
+            (noteId: "n2", title: "Two", folderName: "A", accountName: "iCloud"),
+            (noteId: "n3", title: "Three", folderName: "A/B", accountName: "iCloud"),
+            (noteId: "n4", title: "Four", folderName: "", accountName: "On My Mac"),
+        ]
+        tree.build(entries: entries)
+        return tree
+    }
+
+    private var account: String { ExportStatusTree.accountNodeId("iCloud") }
+    private var folderA: String { ExportStatusTree.folderNodeId(account: "iCloud", path: "A") }
+    private var folderB: String { ExportStatusTree.folderNodeId(account: "iCloud", path: "A/B") }
+
+    // MARK: - Building
+
+    func test_build_nestsFoldersUnderOneAccount() {
+        let tree = makeTree()
+        XCTAssertEqual(tree.rootIds, [account, ExportStatusTree.accountNodeId("On My Mac")])
+        XCTAssertEqual(tree.node(account)?.childIds, [folderA])
+        XCTAssertEqual(tree.node(folderA)?.childIds, ["n1", "n2", folderB])
+        XCTAssertEqual(tree.node(folderB)?.childIds, ["n3"])
+        XCTAssertEqual(tree.node(folderB)?.name, "B")
+        XCTAssertEqual(tree.node(ExportStatusTree.accountNodeId("On My Mac"))?.childIds, ["n4"])
+        XCTAssertEqual(tree.counts(for: account).total, 3)
+        XCTAssertEqual(tree.counts(for: folderA)[.pending], 3)
+        XCTAssertEqual(tree.counts(for: folderB)[.pending], 1)
+        XCTAssertEqual(tree.status(of: "n1"), .pending)
+    }
+
+    func test_build_ignoresDuplicateNoteIds() {
+        let tree = makeTree()
+        tree.build(entries: [(noteId: "n1", title: "One", folderName: "A", accountName: "iCloud")])
+        XCTAssertEqual(tree.counts(for: account).total, 3)
+        XCTAssertEqual(tree.node(folderA)?.childIds.filter { $0 == "n1" }.count, 1)
+    }
+
+    // MARK: - Aggregates
+
+    func test_finishingNotes_updatesEveryAncestor() {
+        let tree = makeTree()
+        tree.setStatus("n1", .exporting)
+        tree.setStatus("n1", .succeeded)
+        tree.setStatus("n3", .exporting)
+        tree.setStatus("n3", .succeeded)
+
+        XCTAssertEqual(tree.counts(for: folderB).finished, 1)
+        XCTAssertEqual(tree.counts(for: folderA).finished, 2)
+        XCTAssertEqual(tree.counts(for: folderA).total, 3)
+        XCTAssertEqual(tree.counts(for: account).finished, 2)
+        XCTAssertEqual(tree.counts(for: account)[.pending], 1)
+        XCTAssertEqual(tree.counts(for: account)[.exporting], 0)
+        XCTAssertEqual(tree.overallCounts.total, 4)
+        XCTAssertEqual(tree.overallCounts[.succeeded], 2)
+    }
+
+    func test_transitions_moveCountsBetweenBuckets() {
+        let tree = makeTree()
+        tree.setStatus("n1", .exporting)
+        tree.setStatus("n1", .failed)
+        tree.setStatus("n2", .exporting)
+        tree.setStatus("n2", .cancelled)
+        tree.setStatus("n3", .processed)
+        tree.setStatus("n3", .succeeded)
+
+        let counts = tree.counts(for: folderA)
+        XCTAssertEqual(counts[.failed], 1)
+        XCTAssertEqual(counts[.cancelled], 1)
+        XCTAssertEqual(counts[.succeeded], 1)
+        XCTAssertEqual(counts[.exporting], 0)
+        XCTAssertEqual(counts[.processed], 0)
+        XCTAssertEqual(counts[.pending], 0)
+        XCTAssertEqual(counts.total, 3)
+        XCTAssertEqual(counts.problems, 1)
+    }
+
+    func test_processed_canStillFail() {
+        let tree = makeTree()
+        tree.setStatus("n1", .processed)
+        tree.resolveProcessed(as: .failed)
+        XCTAssertEqual(tree.status(of: "n1"), .failed)
+        XCTAssertEqual(tree.counts(for: folderA)[.processed], 0)
+    }
+
+    // MARK: - Monotonic Status
+
+    func test_terminalStatus_isNotDowngraded() {
+        let tree = makeTree()
+        tree.setStatus("n1", .exporting)
+        tree.setStatus("n1", .cancelled)
+        tree.setStatus("n1", .failed)
+        tree.setStatus("n1", .exporting)
+        XCTAssertEqual(tree.status(of: "n1"), .cancelled)
+        XCTAssertEqual(tree.counts(for: folderA)[.cancelled], 1)
+        XCTAssertEqual(tree.counts(for: folderA)[.failed], 0)
+    }
+
+    func test_processed_doesNotGoBackToExporting() {
+        let tree = makeTree()
+        tree.setStatus("n1", .processed)
+        tree.setStatus("n1", .exporting)
+        XCTAssertEqual(tree.status(of: "n1"), .processed)
+    }
+
+    func test_markRemaining_leavesFinishedNotesAlone() {
+        let tree = makeTree()
+        tree.setStatus("n1", .succeeded)
+        tree.setStatus("n2", .failed)
+        tree.setStatus("n3", .exporting)
+        tree.markRemaining(as: .cancelled)
+
+        XCTAssertEqual(tree.status(of: "n1"), .succeeded)
+        XCTAssertEqual(tree.status(of: "n2"), .failed)
+        XCTAssertEqual(tree.status(of: "n3"), .cancelled)
+        XCTAssertEqual(tree.status(of: "n4"), .cancelled)
+        XCTAssertEqual(tree.overallCounts.finished, 4)
+    }
+
+    func test_cancelThenLateFailure_staysCancelled() {
+        // The order a real cancel produces: the run is settled first, then an
+        // in-flight task throws CancellationError and reports.
+        let tree = makeTree()
+        tree.setStatus("n1", .exporting)
+        tree.finishCancelled()
+        tree.setStatus("n1", ExportStatusTree.terminalStatus(for: ExportError.pdfGenerationTimeout, cancelRequested: false))
+        XCTAssertEqual(tree.status(of: "n1"), .cancelled)
+        XCTAssertEqual(tree.runStatus, .cancelled)
+    }
+
+    // MARK: - Warnings
+
+    func test_failedAttachment_turnsSuccessIntoWarning() {
+        let tree = makeTree()
+        tree.setStatus("n1", .exporting)
+        tree.recordAttachmentFailures(2, for: "n1")
+        tree.setStatus("n1", .succeeded)
+        XCTAssertEqual(tree.status(of: "n1"), .warning)
+        XCTAssertEqual(tree.failedAttachmentCount(for: "n1"), 2)
+        XCTAssertEqual(tree.counts(for: folderA)[.warning], 1)
+        XCTAssertEqual(tree.counts(for: folderA)[.succeeded], 0)
+        XCTAssertTrue(tree.hasProblems(folderA))
+        XCTAssertTrue(tree.hasProblems(account))
+        XCTAssertFalse(tree.hasProblems(folderB))
+    }
+
+    func test_warningMessage_afterSuccess_turnsIntoWarning() {
+        let tree = makeTree()
+        tree.setStatus("n1", .succeeded)
+        tree.addMessage("info line", for: "n1")
+        XCTAssertEqual(tree.status(of: "n1"), .succeeded)
+        tree.addMessage("size warning", for: "n1", isWarning: true)
+        XCTAssertEqual(tree.status(of: "n1"), .warning)
+        XCTAssertEqual(tree.counts(for: account)[.warning], 1)
+        XCTAssertEqual(tree.counts(for: account)[.succeeded], 0)
+        XCTAssertEqual(tree.messages(for: "n1"), ["info line", "size warning"])
+    }
+
+    func test_failedNote_withAttachmentFailure_staysFailed() {
+        let tree = makeTree()
+        tree.recordAttachmentFailures(1, for: "n1")
+        tree.setStatus("n1", .failed)
+        XCTAssertEqual(tree.status(of: "n1"), .failed)
+    }
+
+    // MARK: - Cancellation Mapping
+
+    func test_terminalStatus_mapsCancellationToCancelled() {
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: CancellationError(), cancelRequested: false), .cancelled)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: ExportError.pdfGenerationTimeout, cancelRequested: false), .failed)
+    }
+
+    func test_terminalStatus_unrelatedErrorAfterCancel_isFailed() {
+        // A real failure that lands just after Cancel is still a failure.
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: ExportError.pdfGenerationTimeout, cancelRequested: true), .failed)
+        let diskFull = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: diskFull, cancelRequested: true), .failed)
+    }
+
+    func test_terminalStatus_cancelledDomainErrorAfterCancel_isCancelled() {
+        let userCancelled = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        let urlCancelled = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: userCancelled, cancelRequested: true), .cancelled)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: urlCancelled, cancelRequested: true), .cancelled)
+        XCTAssertEqual(ExportStatusTree.terminalStatus(for: userCancelled, cancelRequested: false), .failed)
+    }
+
+    // MARK: - Log Filter
+
+    func test_errorsOnlyFilter_keepsWarningWithVariationSelector() {
+        // The ENEX oversize line, as the log writes it: U+26A0 U+FE0E.
+        let enexLine = "[12:00:00] \u{26A0}\u{FE0E} 'x' is 30 MB, over Evernote's 25 MB per-note limit"
+        XCTAssertFalse(enexLine.contains("\u{26A0}"), "Character-level contains misses the warning")
+        XCTAssertTrue(ExportLogLine.isErrorOrWarning(enexLine))
+        XCTAssertTrue(ExportLogLine.isErrorOrWarning("[12:00:00] \u{2717} Failed to export note - x"))
+        XCTAssertFalse(ExportLogLine.isErrorOrWarning("[12:00:00] \u{2713} Exported note: x"))
+        XCTAssertFalse(ExportLogLine.isErrorOrWarning("[12:00:00] Cancelled export of note 'x'"))
+    }
+
+    func test_warningLine_getsMarkerOnce() {
+        let marked = ExportLogLine.warning("Could not set timestamps on a.png: denied")
+        XCTAssertTrue(marked.hasPrefix(ExportLogLine.warningMarker + " "))
+        XCTAssertTrue(ExportLogLine.isErrorOrWarning(marked))
+        XCTAssertEqual(ExportLogLine.warning(marked), marked)
+        let failure = "\u{2717} Failed to export attachment - a.png"
+        XCTAssertEqual(ExportLogLine.warning(failure), failure)
+    }
+
+    // MARK: - Run Outcome
+
+    func test_singleFileWriteFailure_failsProcessedNotes() {
+        let tree = makeTree()
+        tree.setStatus("n1", .processed)
+        tree.setStatus("n2", .processed)
+        tree.setStatus("n3", .failed)
+        tree.finishFailed("disk full")
+
+        XCTAssertEqual(tree.runStatus, .failed("disk full"))
+        XCTAssertEqual(tree.status(of: "n1"), .failed)
+        XCTAssertEqual(tree.status(of: "n2"), .failed)
+        XCTAssertEqual(tree.status(of: "n3"), .failed)
+        // Never attempted, so not a failure of its own.
+        XCTAssertEqual(tree.status(of: "n4"), .cancelled)
+    }
+
+    func test_finishCompleted_resolvesProcessedNotes() {
+        let tree = makeTree()
+        tree.setStatus("n1", .processed)
+        tree.recordAttachmentFailures(1, for: "n2")
+        tree.setStatus("n2", .processed)
+        tree.finishCompleted()
+        XCTAssertEqual(tree.runStatus, .completed)
+        XCTAssertEqual(tree.status(of: "n1"), .succeeded)
+        XCTAssertEqual(tree.status(of: "n2"), .warning)
+    }
+
+    func test_upToDateSync_reportsHeaderWithoutRows() {
+        let tree = ExportStatusTree(publishInterval: 0)
+        tree.reset()
+        tree.finishUpToDate(unchangedCount: 12)
+        XCTAssertEqual(tree.headerSummary, "12 unchanged notes not re-exported")
+        XCTAssertEqual(tree.runStatus, .completed)
+        XCTAssertTrue(tree.rootIds.isEmpty)
+        XCTAssertNil(ExportStatusTree.unchangedSummary(0))
+        XCTAssertEqual(ExportStatusTree.unchangedSummary(1), "1 unchanged note not re-exported")
+    }
+
+    func test_reset_clearsEverything() {
+        let tree = makeTree()
+        tree.setStatus("n1", .failed)
+        tree.addMessage("boom", for: "n1")
+        tree.setHeaderSummary("header")
+        tree.finishFailed("x")
+        tree.reset()
+
+        XCTAssertTrue(tree.rootIds.isEmpty)
+        XCTAssertNil(tree.node("n1"))
+        XCTAssertNil(tree.status(of: "n1"))
+        XCTAssertTrue(tree.messages(for: "n1").isEmpty)
+        XCTAssertNil(tree.headerSummary)
+        XCTAssertEqual(tree.runStatus, .running)
+        XCTAssertEqual(tree.overallCounts.total, 0)
+    }
+
+    func test_messagesForUnknownItems_areDropped() {
+        let tree = makeTree()
+        tree.addMessage("stray", for: "nope")
+        XCTAssertTrue(tree.messages(for: "nope").isEmpty)
+    }
+
+    // MARK: - Publishing
+
+    func test_manyMutations_publishOnce() {
+        let tree = ExportStatusTree(publishInterval: 0.1)
+        let entries: [Entry] = (0..<1000).map {
+            (noteId: "n\($0)", title: "Note \($0)", folderName: "F", accountName: "Acct")
+        }
+        var publishes = 0
+        let cancellable = tree.objectWillChange.sink { publishes += 1 }
+        defer { cancellable.cancel() }
+
+        tree.build(entries: entries)
+        for entry in entries {
+            tree.setStatus(entry.noteId, .exporting)
+            tree.setStatus(entry.noteId, .succeeded)
+        }
+        XCTAssertEqual(publishes, 0, "Nothing is published synchronously")
+
+        let settled = expectation(description: "coalesced publish")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+        XCTAssertEqual(publishes, 1)
+    }
+
+    // MARK: - Scale
+
+    func test_largeExport_buildAndFinishStayLinear() {
+        // 10k notes over 200 folders, three levels deep. A quadratic slip in
+        // build or setStatus shows up here as a timeout-sized measurement.
+        let entries: [Entry] = (0..<10_000).map { index in
+            let folder = index % 200
+            return (noteId: "note-\(index)", title: "Note \(index)",
+                    folderName: "Top\(folder % 10)/Mid\(folder % 40)/Leaf\(folder)", accountName: "Acct")
+        }
+        measure {
+            let tree = ExportStatusTree(publishInterval: 0)
+            tree.reset()
+            tree.build(entries: entries)
+            for entry in entries {
+                tree.setStatus(entry.noteId, .exporting)
+                tree.setStatus(entry.noteId, .succeeded)
+            }
+            XCTAssertEqual(tree.overallCounts[.succeeded], 10_000)
+        }
+    }
 }

@@ -92,13 +92,17 @@ class AppleNotesExporterState: ObservableObject {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.managed, .fullScreenDisallowsTiling]
 
-        // Create content view with close handler
-        let contentView = ExportLogView(onClose: {
-            window.close()
+        // Create content view with close handler. The window is captured
+        // weakly: its hosting view holds this closure, so a strong capture
+        // would keep the window alive after it closes.
+        let contentView = ExportLogView(onClose: { [weak window] in
+            window?.close()
         })
         .environmentObject(exportViewModel)
+        .environmentObject(exportViewModel.statusTree)
 
         window.contentView = NSHostingView(rootView: contentView)
+        EscKeyMonitor.install(on: window)
         window.center()
         window.makeKeyAndOrderFront(nil)
 

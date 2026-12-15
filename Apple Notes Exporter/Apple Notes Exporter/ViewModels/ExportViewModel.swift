@@ -88,6 +88,11 @@ class ExportViewModel: ObservableObject {
     @Published var exportLog: [String] = []
     @Published var configurations: ExportConfigurations
 
+    /// Per-note status for the Export Log window's tree view. Kept out of
+    /// this object's own published state so a view that shows the tree does
+    /// not redraw on every log line.
+    let statusTree: ExportStatusTree
+
     // MARK: - Statistics Tracking
 
     private var failedNotesCount: Int = 0
@@ -132,6 +137,7 @@ class ExportViewModel: ObservableObject {
     init(repository: NotesRepository = DatabaseNotesRepository()) {
         self.repository = repository
         self.configurations = ExportConfigurations.load()
+        self.statusTree = ExportStatusTree()
     }
 
     // MARK: - Configuration Management
@@ -163,6 +169,7 @@ class ExportViewModel: ObservableObject {
         // Reset state and clear log for new export
         shouldCancel = false
         exportLog = []
+        statusTree.reset()
         failedNotesCount = 0
         failedAttachmentsCount = 0
         lastExportArtifactURL = nil
@@ -342,6 +349,7 @@ class ExportViewModel: ObservableObject {
                     log(removed.isEmpty
                         ? "✓ All notes are up to date, nothing to export"
                         : "✓ All present notes are up to date; pruned \(removed.count) deleted note(s)")
+                    statusTree.finishUpToDate(unchangedCount: notes.count)
                     exportState = .completed(ExportStatistics(
                         successfulNotes: 0,
                         failedNotes: 0,
@@ -383,6 +391,10 @@ class ExportViewModel: ObservableObject {
 
             // Flatten notes with their folder paths for concurrent export
             let notesWithPaths = flattenExportHierarchy(hierarchy, outputRoot: outputURL)
+            statusTree.build(from: notesWithPaths)
+            if isSync {
+                statusTree.setHeaderSummary(ExportStatusTree.unchangedSummary(notes.count - notesToExport.count))
+            }
 
             // Pre-allocate filenames so applenotes:note/UUID internal links can be
             // rewritten to actual relative file paths during rendering.
@@ -427,7 +439,10 @@ class ExportViewModel: ObservableObject {
 
             // Check if export was cancelled before marking as completed
             guard !shouldCancel else {
-                // State already set to .cancelled in exportNotesConcurrently
+                // State already set to .cancelled in exportNotesConcurrently.
+                // Settled only now, after the task group has drained, so the
+                // in-flight notes have already reported.
+                statusTree.finishCancelled()
                 return
             }
 
@@ -482,6 +497,7 @@ class ExportViewModel: ObservableObject {
                 failedAttachments: failedAttachmentsCount,
                 completionDate: Date()
             ))
+            statusTree.finishCompleted()
             Logger.noteExport.info("Export completed: \(successfulNotes) successful, \(self.failedNotesCount) failed notes, \(self.failedAttachmentsCount) failed attachments")
 
         } catch {
@@ -489,6 +505,7 @@ class ExportViewModel: ObservableObject {
                 try? FileManager.default.removeItem(at: outputURL)
             }
             exportState = .error(error.localizedDescription)
+            statusTree.finishFailed(error.localizedDescription)
             Logger.noteExport.error("Export failed: \(error.localizedDescription)")
         }
     }
@@ -614,6 +631,7 @@ class ExportViewModel: ObservableObject {
                 message: "Processing note \(index + 1) of \(totalNotes)..."
             ))
 
+            statusTree.setStatus(note.id, .exporting)
             do {
                 // Export attachments if needed (into the output root directory)
                 var attachmentPaths: [String: String] = [:]
@@ -631,7 +649,10 @@ class ExportViewModel: ObservableObject {
                     )
                     attachmentPaths = attachments.paths
                     failedAttachmentsCount += attachments.failures
-                    for event in attachments.events { log(event.message) }
+                    statusTree.recordAttachmentFailures(attachments.failures, for: note.id)
+                    for event in attachments.events {
+                        log(event.message, item: note.id, isWarning: event.severity == .warning)
+                    }
                 }
 
                 // Generate content for this note
@@ -645,10 +666,13 @@ class ExportViewModel: ObservableObject {
                     concatenating: true
                 )
                 contentParts.append(content)
-                log("✓ Processed note: \(note.title)")
+                log("✓ Processed note: \(note.title)", item: note.id)
+                // Nothing is on disk until the combined file is written.
+                statusTree.setStatus(note.id, .processed)
             } catch {
                 failedNotesCount += 1
-                log("✗ Failed to process note '\(note.title)': \(error.localizedDescription)")
+                log("✗ Failed to process note '\(note.title)': \(error.localizedDescription)", item: note.id)
+                statusTree.setStatus(note.id, .failed)
                 Logger.noteExport.error("Failed to process note for concatenation: \(note.title) - \(error.localizedDescription)")
             }
         }
@@ -694,6 +718,7 @@ class ExportViewModel: ObservableObject {
         }
 
         log("✓ Exported concatenated file: \(fileURL.lastPathComponent)")
+        statusTree.resolveProcessed(as: .succeeded)
     }
 
     /// Export a single note concurrently (non-throwing wrapper for TaskGroup)
@@ -709,6 +734,7 @@ class ExportViewModel: ObservableObject {
         folderName: String? = nil,
         accountName: String? = nil
     ) async {
+        statusTree.setStatus(note.id, .exporting)
         do {
             try await exportNoteSafely(
                 note,
@@ -723,7 +749,18 @@ class ExportViewModel: ObservableObject {
                 accountName: accountName
             )
             _ = await tracker.noteCompleted()
+            statusTree.setStatus(note.id, .succeeded)
         } catch {
+            // A note interrupted by a cancel is not a failed note: it is not
+            // counted as failed and gets no red log line, so the tree, the
+            // log and the statistics agree. The tree never downgrades a final
+            // status, so this also cannot undo a cancel that was settled first.
+            let terminal = ExportStatusTree.terminalStatus(for: error, cancelRequested: shouldCancel)
+            statusTree.setStatus(note.id, terminal)
+            if terminal == .cancelled {
+                log("Cancelled export of note '\(note.title)'", item: note.id)
+                return
+            }
             await tracker.noteFailed()
 
             // Build detailed error message for user logs
@@ -744,7 +781,7 @@ class ExportViewModel: ObservableObject {
             }
 
             let detailedMessage = "✗ Failed to export note - " + errorDetails.joined(separator: ", ")
-            log(detailedMessage)
+            log(detailedMessage, item: note.id)
             Logger.noteExport.error("Failed to export note: \(errorDetails.joined(separator: ", "))")
         }
     }
@@ -820,9 +857,12 @@ class ExportViewModel: ObservableObject {
                 tracker: tracker
             )
             attachmentPaths = attachments.paths
+            statusTree.recordAttachmentFailures(attachments.failures, for: note.id)
             // Drained here, back on the main actor, so these lines still
             // precede the note's own "✓ Exported" line as they always did.
-            for event in attachments.events { log(event.message) }
+            for event in attachments.events {
+                log(event.message, item: note.id, isWarning: event.severity == .warning)
+            }
         }
 
         // Vector handwriting: redraw the note's paper canvas as real paths.
@@ -839,10 +879,10 @@ class ExportViewModel: ObservableObject {
         // otherwise a note it had already written would fall through to the
         // DOCX/ODT/EPUB branch and be overwritten.
         if let vectorPages {
-            log("✓ Exported Vector PDF: \(note.title) (\(vectorPages) page\(vectorPages == 1 ? "" : "s"), vector)")
+            log("✓ Exported Vector PDF: \(note.title) (\(vectorPages) page\(vectorPages == 1 ? "" : "s"), vector)", item: note.id)
         } else if format == .pdf || format == .pdfVector {
             if format == .pdfVector {
-                log("• No handwriting in \(note.title); exporting as a regular PDF")
+                log("• No handwriting in \(note.title); exporting as a regular PDF", item: note.id)
             }
             // Check for cancellation before expensive PDF generation
             try Task.checkCancellation()
@@ -891,23 +931,23 @@ class ExportViewModel: ObservableObject {
                 group.cancelAll()
             }
 
-            log("✓ Exported PDF: \(note.title)")
+            log("✓ Exported PDF: \(note.title)", item: note.id)
         } else if format.isBinaryFormat {
             // Binary ZIP-based formats (DOCX, ODT, EPUB)
             try Task.checkCancellation()
             let data = try await generateBinaryContent(for: note, format: format, attachmentPaths: attachmentPaths, exportDirectory: directory)
             try data.write(to: fileURL)
-            log("✓ Exported \(format.rawValue): \(note.title)")
+            log("✓ Exported \(format.rawValue): \(note.title)", item: note.id)
         } else {
             // Generate content based on format
             let content = try await generateContent(for: note, format: format, attachmentPaths: attachmentPaths, exportDirectory: directory, folderName: folderName, accountName: accountName)
 
             // Write to file
             try content.write(to: fileURL, atomically: true, encoding: .utf8)
-            log("✓ Exported note: \(note.title)")
+            log("✓ Exported note: \(note.title)", item: note.id)
             if format == .enex,
                let warning = ENEXLimits.oversizeWarning(title: note.title, byteCount: content.utf8.count) {
-                log("⚠︎ \(warning)")
+                log(warning, item: note.id, isWarning: true)
             }
         }
 
@@ -991,6 +1031,17 @@ class ExportViewModel: ObservableObject {
         logLock.lock()
         defer { logLock.unlock() }
         exportLog.append("[\(timestamp)] \(message)")
+    }
+
+    /// Log a line that belongs to one note, and keep it with that note in the
+    /// status tree so its detail popover can show it.
+    ///
+    /// A warning line gets the warning marker if it has none, so the Errors
+    /// Only filter keeps it (attachment timestamp warnings arrive unmarked).
+    private func log(_ message: String, item noteId: String, isWarning: Bool = false) {
+        let line = isWarning ? ExportLogLine.warning(message) : message
+        log(line)
+        statusTree.addMessage(line, for: noteId, isWarning: isWarning)
     }
 
     // MARK: - Content Generation
