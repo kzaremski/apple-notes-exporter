@@ -91,7 +91,7 @@ enum MCPToolHandlers {
                         "description": .string("Note id, as returned by list_notes.")]),
                     "format": .object([
                         "type": .string("string"),
-                        "description": .string("Rendering for the note body (default: markdown). Packaged formats are not available here because they are binary."),
+                        "description": .string("Rendering for the note body (default: markdown). Packaged formats are not available here because they are binary. anytype front matter carries only the dates here, since no folder or account is passed."),
                         // Derived: a format added later appears here without
                         // anyone remembering to edit a second list.
                         "enum": .array(ExportFormat.allCases
@@ -106,7 +106,7 @@ enum MCPToolHandlers {
         ),
         Tool(
             name: "export_notes",
-            description: "Export notes to files. Supports 18 formats including html, pdf, markdown, docx, epub, json. PDF uses headless WebKit.",
+            description: "Export notes to files. Supports \(ExportFormat.allCases.count) formats including html, pdf, markdown, docx, epub, json, anytype. PDF uses headless WebKit.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -154,13 +154,24 @@ enum MCPToolHandlers {
                     ]),
                     "font_size": .object(["type": .string("number"),
                         "description": .string("Font size in points (default: 14).")]),
+                    "docx_font": .object([
+                        "type": .string("string"),
+                        "description": .string("Body font for docx output (default: calibri). Unknown values are rejected."),
+                        "enum": .array(DOCXConfiguration.FontFamily.allCases.map { .string($0.cliToken) })
+                    ]),
+                    "docx_font_size": .object([
+                        "type": .string("number"),
+                        "description": .string("Body font size in points for docx output (default: 11). Headings scale with it."),
+                        "minimum": .double(DOCXConfiguration.sizeRange.lowerBound),
+                        "maximum": .double(DOCXConfiguration.sizeRange.upperBound)
+                    ]),
                     "date_format": .object([
                         "type": .string("string"),
                         "description": .string("Date format for the filename prefix. Only used with add_date_prefix."),
                         "enum": .array([.string("iso"), .string("us"), .string("eu")])
                     ]),
                     "concatenate": .object(["type": .string("boolean"),
-                        "description": .string("Join every note into a single file. 'output' may name that file, or a directory to receive \"Exported Notes.<ext>\". Not available for the packaged formats (pdf, docx, odt, epub), and not compatible with incremental.")]),
+                        "description": .string("Join every note into a single file. 'output' may name that file, or a directory to receive \"Exported Notes.<ext>\". Not available for \(ExportFormat.allCases.filter { !$0.supportsConcatenation }.map(\.cliToken).joined(separator: ", ")), and not compatible with incremental.")]),
                     "tar": .object(["type": .string("boolean"),
                         "description": .string("Deliver the export as one .tar. Same as zip but uncompressed; file dates are preserved either way.")]),
                     "zip": .object(["type": .string("boolean"),
@@ -339,7 +350,7 @@ enum MCPToolHandlers {
         }
         guard let formatStr = args["format"]?.stringValue,
               let exportFormat = ExportFormat(cliString: formatStr) else {
-            return errorText("Missing or invalid 'format'. Valid values: html, pdf, markdown, rtf, txt, tex, json, jsonl, xml, csv, opml, org, rst, adoc, docx, odt, epub, enex.")
+            return errorText("Missing or invalid 'format'. Valid values: \(ExportFormat.advertisedTokens).")
         }
 
         let outputURL = URL(fileURLWithPath: (outputStr as NSString).expandingTildeInPath).standardizedFileURL
@@ -373,8 +384,25 @@ enum MCPToolHandlers {
                 return errorText("'output' ends in .\(ext) but the format is \(exportFormat.rawValue). Name it .\(exportFormat.fileExtension), or pass a directory to get \(concatenatedFileBaseName).\(exportFormat.fileExtension) inside it.")
             }
         }
-        if (args["concatenate"]?.boolValue ?? false) && !exportFormat.supportsConcatenation {
-            return errorText("'concatenate' is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure, so there is nothing to join.")
+        if (args["concatenate"]?.boolValue ?? false), let reason = exportFormat.concatenationUnavailableReason {
+            return errorText("'concatenate' is not available for \(exportFormat.cliToken): \(reason)")
+        }
+
+        // DOCX typography. Unlike font_family, which silently falls through on
+        // an unknown value, these are rejected the same way the CLI rejects
+        // them, and before anything is written to disk.
+        var docxConfig = DOCXConfiguration.defaultConfiguration
+        let docxFontArg = args["docx_font"]
+        let docxSizeArg = args["docx_font_size"]
+        if let docxFontArg, docxFontArg.stringValue == nil {
+            return errorText("'docx_font' must be a string. Valid fonts: \(DOCXConfiguration.FontFamily.advertisedTokens).")
+        }
+        let docxSize = docxSizeArg.flatMap { $0.doubleValue ?? $0.intValue.map(Double.init) }
+        if docxSizeArg != nil && docxSize == nil {
+            return errorText("'docx_font_size' must be a number.")
+        }
+        if let message = docxConfig.apply(font: docxFontArg?.stringValue, size: docxSize) {
+            return errorText(message)
         }
 
         // With zip the export is staged in a folder beside the archive and the
@@ -439,6 +467,8 @@ enum MCPToolHandlers {
                 linkEmbeddedImages: configs.html.linkEmbeddedImages
             )
         }
+
+        configs.docx = docxConfig
 
         if let htmlIndexes = args["html_indexes"]?.boolValue {
             configs.html.writeFolderIndexes = htmlIndexes
@@ -552,7 +582,7 @@ enum MCPToolHandlers {
         }
         let formatStr = args["format"]?.stringValue ?? "markdown"
         guard let format = ExportFormat(cliString: formatStr) else {
-            return errorText("Invalid 'format'. Valid values: markdown, html, txt, tex, rtf, json, jsonl, xml, csv, opml, org, rst, adoc, enex.")
+            return errorText("Invalid 'format'. Valid values: \(ExportFormat.allCases.filter { !$0.isBinaryFormat }.map(\.cliToken).joined(separator: ", ")).")
         }
         guard !format.isBinaryFormat else {
             return errorText("'\(formatStr)' is a packaged binary format and cannot be returned as text. Use export_notes to write one to disk.")

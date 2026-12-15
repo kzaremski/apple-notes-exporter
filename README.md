@@ -51,7 +51,7 @@ Many choose to do all of their note taking and planning through Apple Notes beca
 * **MD** - Markdown format. Useful for moving to other Markdown-based apps like Obsidian. Images included inline via base64 embed syntax.
 * **RTF** - Rich text format. Opens in WordPad (Windows) or TextEdit (macOS). **Configurable:** font family and font size.
 * **TXT** - Plain text, no formatting or images.
-* **DOCX** - Microsoft Word format for Office and Google Docs.
+* **DOCX** - Microsoft Word format for Office and Google Docs. Bold, italic, headings and lists are kept; text colors are not yet exported. **Configurable:** body font (Calibri, Aptos, Arial, Helvetica, Times New Roman, Georgia, Cambria, Courier New) and size (8 to 72 pt, default Calibri 11 pt); headings scale with the body size. CLI: `--docx-font` and `--docx-font-size`; MCP: `docx_font` and `docx_font_size`. Shortcuts exports always use Calibri 11 pt. Word substitutes a font that is not installed.
 * **ODT** - OpenDocument text for LibreOffice and other open-source editors.
 * **EPUB** - E-book format for Kindle, Apple Books, and other e-readers. Archives follow the EPUB 3 OCF layout (uncompressed `mimetype` first) so Apple Books can open them.
 
@@ -69,6 +69,15 @@ Many choose to do all of their note taking and planning through Apple Notes beca
 
 ### Interchange formats
 * **ENEX** - Evernote export format for import into Evernote, Joplin, and similar apps. Attachments travel inside the file as `<resource>` elements referenced by `<en-media>` - images, and also PDFs, audio and any other file the note links to - so nothing depends on a sibling file surviving the import, and note content stays within Evernote's 5 MB `EDAM_NOTE_CONTENT_LEN_MAX`. Output validates against `enml2.dtd` and `evernote-export3.dtd`.
+* **Anytype** - Markdown shaped for [Anytype](https://anytype.io)'s Markdown importer, one `.md` file per note (CLI: `--format anytype`). Export to a folder, ZIP or TAR, then point Anytype's Markdown import at the exported folder. Each note opens with YAML front matter that the importer turns into properties, followed by a `# Title` heading that becomes the object's name:
+  * `created` and `modified` - the note's dates, as ISO 8601 UTC timestamps.
+  * `tags` - one tag per folder level, so `Work/Projects` gives the tags `Work` and `Projects`.
+  * `folder` - the full folder path, joined with ` › `.
+  * `account` - the account the note belongs to.
+
+  Folder and account values are the sanitized names used for the export folders (`\ / : * ? " < > |` become `_`), the same as in JSON, XML and CSV. Images are linked as files rather than embedded, because Anytype drops base64 images on import. A leading emoji in a title becomes the object's icon. Single File is not available: Anytype creates one object per file. MCP `get_note` with `format: anytype` carries only the dates, since it has no folder context.
+
+  Incremental sync does not notice a change of format, because both Markdown and Anytype write `.md`. Syncing Anytype into a folder that already holds a Markdown sync skips every unchanged note and leaves plain Markdown behind, with no front matter. Use a fresh folder, or `--reset-sync`.
 
 Attachments are always saved in a folder corresponding to the name/title of the note that they are associated with.
 
@@ -125,9 +134,11 @@ needs, applied once rather than per note: JSON becomes one array, CSV gets a
 single header row, and ENEX becomes one `<en-export>` containing every `<note>`
 with its attachments embedded, so the result is one importable file.
 
-Available for the 14 text formats. The four packaged formats (PDF, DOCX, ODT,
-EPUB) are containers with their own internal structure, so there is nothing to
-join; the option is disabled for them in the app and refused by the CLI.
+Available for 14 text formats. The packaged formats (PDF, Vector PDF, DOCX,
+ODT, EPUB) are containers with their own internal structure, so there is
+nothing to join. Anytype is text, but its importer creates one object per file,
+so a joined file would arrive as a single object. The option is disabled for
+these in the app and refused by the CLI, the MCP server and Shortcuts.
 
 ### Which options apply where
 
@@ -204,7 +215,7 @@ Built with Swift ArgumentParser. JSON output on stdout for piping into other too
 
 Five actions are available in the Shortcuts app under "Apple Notes Exporter":
 
-* **Export Notes** - Every export option the CLI has, 23 of them: format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes, filename date prefix, and font family and size.
+* **Export Notes** - Every CLI export option except the DOCX typography flags (`--docx-font`, `--docx-font-size`): format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes, filename date prefix, and font family and size.
 * **List Notes** - Notes matching the same filters, for feeding into the rest of a shortcut.
 * **List Accounts** - Returns a list of available note accounts.
 * **List Folders** - Returns a list of folders, optionally filtered by account.
@@ -254,6 +265,8 @@ notes-export export --output ~/backups/notes --format markdown --incremental --r
 # Inspect manifest state without touching the database
 notes-export sync-status --output ~/backups/notes
 ```
+
+Incremental sync skips notes by modification date only, so changing the format or the export options (for example DOCX font or size) does not re-export unchanged notes. Use `--reset-sync` after such a change.
 
 The GUI also exposes incremental sync as a toggle in the export options, and hides it when the destination cannot support it. Incremental sync needs per-note files in a folder, so it is not available with the ZIP, TAR or Single File destinations (see [Output Destinations](#output-destinations)).
 

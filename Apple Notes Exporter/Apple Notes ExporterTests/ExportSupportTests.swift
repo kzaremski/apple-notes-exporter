@@ -662,6 +662,80 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(Set(keys).count, 3, "case-only title differences must not share a file: \(map)")
     }
 
+    func test_buildInternalLinkPathMap_reservesNamesOfUnchangedManifestEntries() throws {
+        // Regression: names were reserved only among this run's notes, so in
+        // sync mode a new note titled like an unchanged, already exported one
+        // was handed the same filename and overwrote that note's file.
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account/Folder")
+        let manifest = SyncManifest(lastSync: Date(), notes: [
+            "old": SyncManifest.SyncedNoteEntry(
+                modificationDate: Date(), exportedPath: "Account/Folder/title.md", attachmentPaths: []
+            )
+        ])
+        let newNote = NotesNote(
+            id: "new", title: "Title", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+
+        let map = buildInternalLinkPathMap(
+            allNotes: [newNote],
+            notesWithPaths: [(note: newNote, folderURL: folder)],
+            outputRoot: root,
+            format: .markdown,
+            addDatePrefix: false,
+            dateFormat: "yyyy-MM-dd",
+            existingManifest: manifest
+        )
+
+        XCTAssertEqual(map["old"], "Account/Folder/title.md")
+        XCTAssertEqual(map["new"], "Account/Folder/Title (2).md")
+    }
+
+    func test_buildInternalLinkPathMap_reexportedNoteKeepsItsRecordedPath() throws {
+        // A changed note is written back to its manifest path, even after a
+        // rename, so links to it must resolve there and not to a new name.
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account/Folder")
+        let manifest = SyncManifest(lastSync: Date(), notes: [
+            "x": SyncManifest.SyncedNoteEntry(
+                modificationDate: Date(), exportedPath: "Account/Folder/Old Title.md", attachmentPaths: []
+            )
+        ])
+        var renamed = NotesNote(
+            id: "x", title: "New Title", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+        renamed.identifier = "AAAAAAAA-0000-0000-0000-000000000001"
+        var unchanged = NotesNote(
+            id: "y", title: "Other", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+        unchanged.identifier = "AAAAAAAA-0000-0000-0000-000000000002"
+        var withUnchanged = manifest
+        withUnchanged.notes["y"] = SyncManifest.SyncedNoteEntry(
+            modificationDate: Date(), exportedPath: "Account/Folder/Other.md", attachmentPaths: []
+        )
+
+        let map = buildInternalLinkPathMap(
+            allNotes: [renamed, unchanged],
+            notesWithPaths: [(note: renamed, folderURL: folder)],
+            outputRoot: root,
+            format: .markdown,
+            addDatePrefix: false,
+            dateFormat: "yyyy-MM-dd",
+            existingManifest: withUnchanged
+        )
+
+        XCTAssertEqual(map["x"], "Account/Folder/Old Title.md")
+        XCTAssertEqual(map[renamed.identifier], "Account/Folder/Old Title.md")
+        XCTAssertEqual(map[unchanged.identifier], "Account/Folder/Other.md",
+                       "links by UUID to an unchanged note must resolve to its existing file")
+    }
+
     func test_exportFilenameKey_ignoresCaseAndUnicodeNormalization() {
         XCTAssertEqual(exportFilenameKey("Art.md"), exportFilenameKey("art.md"))
         XCTAssertEqual(exportFilenameKey("Caf\u{00E9}.md"), exportFilenameKey("Cafe\u{0301}.md"))
@@ -777,10 +851,13 @@ final class ExportSupportTests: XCTestCase {
         )
     }
 
-    func test_supportsConcatenation_excludesOnlyPackagedFormats() {
+    func test_supportsConcatenation_excludesPackagedFormatsAndAnytype() {
         let blocked = ExportFormat.allCases.filter { !$0.supportsConcatenation }
-        XCTAssertEqual(Set(blocked), Set([.pdf, .pdfVector, .docx, .odt, .epub]))
+        XCTAssertEqual(Set(blocked), Set([.pdf, .pdfVector, .docx, .odt, .epub, .anytype]))
         XCTAssertEqual(ExportFormat.allCases.filter(\.supportsConcatenation).count, 14)
+        for format in blocked {
+            XCTAssertNotNil(format.concatenationUnavailableReason, format.rawValue)
+        }
     }
 
     // MARK: - ENEX / ENML
@@ -1042,6 +1119,173 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(present, ["a", "b"])
     }
 
+    func test_prune_isSkippedWhenTheLibraryReadComesBackEmpty() {
+        // An empty read is far likelier to be a failed or truncated one than a
+        // library with every note deleted, and trusting it would delete every
+        // exported file. The selection alone must not stand in for the library.
+        XCTAssertNil(prunePresentNoteIds(libraryNoteIds: [], selectedNoteIds: ["a"]))
+    }
+
+    // MARK: - Selection refresh
+
+    private func refreshNote(
+        _ id: String, title: String = "T", modified: TimeInterval = 0,
+        folder: String = "f", account: String = "a", deleted: Bool = false
+    ) -> NotesNote {
+        var note = NotesNote(
+            id: id, title: title, plaintext: "", htmlBody: nil,
+            creationDate: Date(timeIntervalSince1970: 0),
+            modificationDate: Date(timeIntervalSince1970: modified),
+            folderId: folder, accountId: account, attachments: []
+        )
+        note.isDeleted = deleted
+        return note
+    }
+
+    func test_refreshSelection_dropsMissingAndUsesFreshRows() {
+        let stale = [refreshNote("1", title: "Old", modified: 1), refreshNote("2")]
+        let library = [refreshNote("1", title: "New", modified: 2), refreshNote("3")]
+
+        let result = refreshSelection(stale, from: library)
+
+        XCTAssertEqual(result.map(\.id), ["1"], "a note gone from Apple Notes must leave the selection")
+        XCTAssertEqual(result.first?.title, "New")
+        XCTAssertEqual(result.first?.modificationDate, Date(timeIntervalSince1970: 2),
+                       "a stale modification date makes sync think nothing changed")
+        XCTAssertFalse(result.contains { $0.id == "3" }, "without a scope, unselected notes stay out")
+    }
+
+    func test_refreshSelection_dropsNotesTrashedSinceSelectionButKeepsChosenDeletedOnes() {
+        let stale = [refreshNote("1"), refreshNote("2", deleted: true)]
+        let library = [refreshNote("1", deleted: true), refreshNote("2", deleted: true)]
+
+        let result = refreshSelection(stale, from: library)
+
+        // "1" was live when picked and has since been trashed; "2" was picked
+        // from Recently Deleted on purpose.
+        XCTAssertEqual(result.map(\.id), ["2"])
+    }
+
+    func test_refreshSelection_includeDeletedKeepsTrashedAndAdmitsDeletedNewNotes() {
+        let stale = [refreshNote("1")]
+        let library = [
+            refreshNote("1", deleted: true),
+            refreshNote("new-deleted", deleted: true),
+            refreshNote("new-live")
+        ]
+        let scope = NewNoteSelectionScope(knownNoteIds: ["1"], folderIds: [], accountIds: ["a"])
+
+        let off = Set(refreshSelection(stale, from: library, newNoteScope: scope).map(\.id))
+        let on = Set(refreshSelection(stale, from: library, newNoteScope: scope, includeDeleted: true).map(\.id))
+
+        XCTAssertEqual(off, ["new-live"], "without the toggle, trashed notes leave the export")
+        XCTAssertEqual(on, ["1", "new-deleted", "new-live"],
+                       "with the toggle, trashed notes are exported, as the CLI's --include-deleted does")
+    }
+
+    func test_refreshSelection_addsNewNotesOnlyUnderWholesaleSelections() {
+        let folders = [
+            NotesFolder(id: "parent", name: "Parent", parentId: nil, accountId: "a"),
+            NotesFolder(id: "child", name: "Child", parentId: "parent", accountId: "a"),
+            NotesFolder(id: "other", name: "Other", parentId: nil, accountId: "a")
+        ]
+        let stale = [refreshNote("1", folder: "child")]
+        let library = [
+            refreshNote("1", folder: "child"),
+            refreshNote("new-in-child", folder: "child"),
+            refreshNote("new-in-other", folder: "other"),
+            refreshNote("new-in-b", folder: "x", account: "b"),
+            refreshNote("new-but-deleted", folder: "child", deleted: true),
+            refreshNote("known-unselected", folder: "child")
+        ]
+        let scope = NewNoteSelectionScope(
+            knownNoteIds: ["1", "known-unselected"], folderIds: ["parent"], accountIds: ["b"]
+        )
+
+        let result = Set(refreshSelection(stale, from: library, newNoteScope: scope, folders: folders).map(\.id))
+
+        XCTAssertEqual(result, ["1", "new-in-child", "new-in-b"],
+                       "new notes join only under a wholly selected folder (or ancestor) or account")
+    }
+
+    func test_refreshSelection_survivesACyclicFolderChain() {
+        let folders = [
+            NotesFolder(id: "x", name: "X", parentId: "y", accountId: "a"),
+            NotesFolder(id: "y", name: "Y", parentId: "x", accountId: "a")
+        ]
+        let scope = NewNoteSelectionScope(knownNoteIds: [], folderIds: ["z"], accountIds: [])
+        let result = refreshSelection([], from: [refreshNote("n", folder: "x")], newNoteScope: scope, folders: folders)
+        XCTAssertTrue(result.isEmpty)
+    }
+
+    // MARK: - Prune failures
+
+    private func syncEntry(_ path: String, attachments: [String] = []) -> SyncManifest.SyncedNoteEntry {
+        SyncManifest.SyncedNoteEntry(
+            modificationDate: Date(timeIntervalSince1970: 0), exportedPath: path, attachmentPaths: attachments
+        )
+    }
+
+    /// Make `dir` refuse deletions of its children, undone at teardown so the
+    /// temporary directory can still be cleaned up.
+    private func makeUndeletable(_ dir: URL) throws {
+        // Root ignores directory permissions, so the setup would prove nothing.
+        guard getuid() != 0 else { throw XCTSkip("permissions are not enforced for root") }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+    }
+
+    func test_deleteExportedNoteFiles_missingFileIsSuccess() throws {
+        let root = try makeTempDirectory()
+        let failed = deleteExportedNoteFiles(outputRoot: root, entry: syncEntry("Account/Gone.md", attachments: ["Account/gone.png"]))
+        XCTAssertEqual(failed, [], "a file that is already gone has nothing left to delete")
+    }
+
+    func test_deleteExportedNoteFiles_reportsUndeletableFile() throws {
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: folder.appendingPathComponent("Stuck.md"))
+        try makeUndeletable(folder)
+
+        let failed = deleteExportedNoteFiles(outputRoot: root, entry: syncEntry("Account/Stuck.md"))
+
+        XCTAssertEqual(failed, ["Account/Stuck.md"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Stuck.md").path))
+    }
+
+    func test_syncManifestTracker_restoreKeepsEntryAndOmitsFromHistory() async throws {
+        let root = try makeTempDirectory()
+        let stuckFolder = root.appendingPathComponent("Stuck")
+        let freeFolder = root.appendingPathComponent("Free")
+        for dir in [stuckFolder, freeFolder] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("x".utf8).write(to: stuckFolder.appendingPathComponent("A.md"))
+        try Data("x".utf8).write(to: freeFolder.appendingPathComponent("B.md"))
+        try makeUndeletable(stuckFolder)
+
+        let tracker = SyncManifestTracker(manifest: SyncManifest(
+            lastSync: Date(timeIntervalSince1970: 0),
+            notes: ["a": syncEntry("Stuck/A.md"), "b": syncEntry("Free/B.md"), "c": syncEntry("Free/C.md")]
+        ))
+
+        let outcome = await pruneDeletedExports(tracker: tracker, presentNoteIds: ["c"], outputRoot: root)
+        await tracker.finishRun(pruned: outcome.removed)
+        let manifest = await tracker.getManifest()
+
+        XCTAssertEqual(outcome.removed.map(\.noteId), ["b"])
+        XCTAssertEqual(outcome.failed.map { $0.note.noteId }, ["a"])
+        XCTAssertEqual(outcome.failed.first?.paths, ["Stuck/A.md"])
+        XCTAssertNotNil(manifest.notes["a"], "an entry whose file is still on disk must be kept for a retry")
+        XCTAssertNil(manifest.notes["b"])
+        XCTAssertNotNil(manifest.notes["c"])
+        XCTAssertEqual(manifest.history.last?.deleted.map(\.noteId), ["b"],
+                       "history must not claim a file was removed when it was not")
+    }
+
     // MARK: - Export destination
 
     func test_destination_cannotBeBothZipAndTar() {
@@ -1107,6 +1351,52 @@ final class ExportSupportTests: XCTestCase {
         let decoded = try JSONDecoder().decode(ExportConfigurations.self, from: data)
 
         XCTAssertEqual(decoded.destination, configs.destination)
+    }
+
+    // MARK: - DOCX typography (#48)
+
+    func test_legacyConfigurationsWithoutDOCX_decodeToTheDefault() throws {
+        // Settings saved before #48 have no "docx" key.
+        let legacy = """
+        {"html":\(try encoded(ExportConfigurations.default.html)),
+         "pdf":\(try encoded(ExportConfigurations.default.pdf)),
+         "latex":\(try encoded(ExportConfigurations.default.latex)),
+         "rtf":\(try encoded(ExportConfigurations.default.rtf))}
+        """
+        let decoded = try JSONDecoder().decode(
+            ExportConfigurations.self, from: Data(legacy.utf8))
+
+        XCTAssertEqual(decoded.docx, .defaultConfiguration)
+        XCTAssertEqual(decoded.docx.fontFamily, .calibri)
+        XCTAssertEqual(decoded.docx.fontSizePoints, 11)
+    }
+
+    func test_docxConfiguration_persistsThroughJSONEncoder() throws {
+        // Goes through the hand-written encode(to:), so a missing encode
+        // line would silently reset the GUI choice on every launch.
+        var configs = ExportConfigurations.default
+        configs.docx = DOCXConfiguration(fontFamily: .arial, fontSizePoints: 9)
+
+        let data = try JSONEncoder().encode(configs)
+        let decoded = try JSONDecoder().decode(ExportConfigurations.self, from: data)
+
+        XCTAssertEqual(decoded.docx, configs.docx)
+    }
+
+    func test_docxFontFamily_roundTripsThroughItsCLIToken() {
+        for family in DOCXConfiguration.FontFamily.allCases {
+            XCTAssertEqual(DOCXConfiguration.FontFamily(token: family.cliToken), family)
+            XCTAssertEqual(DOCXConfiguration.FontFamily(token: family.wordFontName), family)
+        }
+        XCTAssertNil(DOCXConfiguration.FontFamily(token: "comic-sans"))
+        XCTAssertNil(DOCXConfiguration.FontFamily(token: ""))
+    }
+
+    func test_docxClampedSize_staysInRange() {
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 4).clampedSize, 8)
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 100).clampedSize, 72)
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 10.5).clampedSize, 10.5)
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: .nan).clampedSize, 11)
     }
 
     private func encoded<T: Encodable>(_ value: T) throws -> String {
@@ -1186,6 +1476,11 @@ final class ExportSupportTests: XCTestCase {
         let markdown = htmlConfiguration(for: .markdown, base: base)
         XCTAssertFalse(markdown.embedImagesInline)
         XCTAssertTrue(markdown.linkEmbeddedImages)
+
+        // Anytype drops base64 images on import, so it links them as well.
+        let anytype = htmlConfiguration(for: .anytype, base: base)
+        XCTAssertFalse(anytype.embedImagesInline)
+        XCTAssertTrue(anytype.linkEmbeddedImages)
     }
 
     func test_htmlConfiguration_plainTextCarriesNoImagesAtAll() {
@@ -1203,7 +1498,7 @@ final class ExportSupportTests: XCTestCase {
         base.embedImagesInline = true
         base.linkEmbeddedImages = true
 
-        for format in ExportFormat.allCases where format != .txt && format != .markdown {
+        for format in ExportFormat.allCases where ![.txt, .markdown, .anytype].contains(format) {
             let config = htmlConfiguration(for: format, base: base)
             XCTAssertEqual(config.embedImagesInline, base.embedImagesInline, format.rawValue)
             XCTAssertEqual(config.linkEmbeddedImages, base.linkEmbeddedImages, format.rawValue)

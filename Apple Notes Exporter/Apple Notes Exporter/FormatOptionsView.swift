@@ -47,6 +47,8 @@ struct FormatOptionsView: View {
                             PDFVectorOptionsView(config: $exportViewModel.configurations.pdfVector)
                         case .rtf:
                             RTFOptionsView(config: $exportViewModel.configurations.rtf)
+                        case .docx:
+                            DOCXOptionsView(config: $exportViewModel.configurations.docx)
                         default:
                             Text("No configuration options available for this format.")
                                 .foregroundColor(.secondary)
@@ -473,6 +475,58 @@ struct RTFOptionsView: View {
                 Stepper("", value: $config.fontSizePoints, in: 8...72, step: 1)
                 Text("pt")
             }
+        }
+    }
+}
+
+// MARK: - DOCX Options
+
+struct DOCXOptionsView: View {
+    @Binding var config: DOCXConfiguration
+
+    /// Commits on end of editing (Return or focus loss), not per keystroke,
+    /// so typing "12" or "10.5" is not clamped halfway through. Shows 11 as
+    /// "11" and 10.5 as "10.5"; out-of-range or non-numeric input is rejected.
+    private static let sizeFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = 1
+        formatter.minimum = NSNumber(value: DOCXConfiguration.sizeRange.lowerBound)
+        formatter.maximum = NSNumber(value: DOCXConfiguration.sizeRange.upperBound)
+        return formatter
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Text("Font Settings")
+                .font(.headline)
+
+            HStack {
+                Text("Font Family:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.fontFamily) {
+                    ForEach(DOCXConfiguration.FontFamily.allCases, id: \.self) { family in
+                        Text(family.displayName).tag(family)
+                    }
+                }
+                .frame(width: 180)
+            }
+
+            HStack {
+                Text("Font Size:")
+                    .frame(width: 120, alignment: .leading)
+                TextField("", value: $config.fontSizePoints, formatter: Self.sizeFormatter)
+                    .frame(width: 60)
+                Stepper("", value: $config.fontSizePoints, in: DOCXConfiguration.sizeRange, step: 1)
+                Text("pt")
+            }
+
+            Text("Headings scale with the body size. Bold, italic, headings and lists are kept. Text colors are not yet exported. Word substitutes fonts that are not installed.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

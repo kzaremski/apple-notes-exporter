@@ -92,13 +92,17 @@ class AppleNotesExporterState: ObservableObject {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.managed, .fullScreenDisallowsTiling]
 
-        // Create content view with close handler
-        let contentView = ExportLogView(onClose: {
-            window.close()
+        // Create content view with close handler. The window is captured
+        // weakly: its hosting view holds this closure, so a strong capture
+        // would keep the window alive after it closes.
+        let contentView = ExportLogView(onClose: { [weak window] in
+            window?.close()
         })
         .environmentObject(exportViewModel)
+        .environmentObject(exportViewModel.statusTree)
 
         window.contentView = NSHostingView(rootView: contentView)
+        EscKeyMonitor.install(on: window)
         window.center()
         window.makeKeyAndOrderFront(nil)
 
@@ -230,10 +234,13 @@ struct Apple_Notes_ExporterApp: App {
             CommandGroup(after: .newItem) {
                 let canInteract = sharedState.licenseAccepted && !sharedState.exporting
 
-                // Format selection shortcuts follow the 3-row grid in the UI.
-                // Row 1 (rich docs):   Cmd+1-6
-                // Row 2 (data):        Cmd+Opt+1-6
-                // Row 3 (outline/bin): Cmd+Ctrl+1-6
+                // Format selection shortcuts, grouped by kind rather than by
+                // grid position (the grid grows as formats are added).
+                // Rich docs:        Cmd+1-6
+                // Data:             Cmd+Opt+1-6
+                // Outline/binary:   Cmd+Ctrl+1-6
+                // Formats added later (Anytype) have a menu item but no
+                // shortcut.
 
                 // Row 1: HTML, PDF, TEX, MD, RTF, TXT
                 Button("HTML") { UserDefaults.standard.set("HTML", forKey: "outputFormat") }
@@ -244,6 +251,8 @@ struct Apple_Notes_ExporterApp: App {
                     .keyboardShortcut("3", modifiers: [.command]).disabled(!canInteract)
                 Button("Markdown (MD)") { UserDefaults.standard.set("MD", forKey: "outputFormat") }
                     .keyboardShortcut("4", modifiers: [.command]).disabled(!canInteract)
+                Button("Anytype") { UserDefaults.standard.set(ExportFormat.anytype.rawValue, forKey: "outputFormat") }
+                    .disabled(!canInteract)
                 Button("Rich Text (RTF)") { UserDefaults.standard.set("RTF", forKey: "outputFormat") }
                     .keyboardShortcut("5", modifiers: [.command]).disabled(!canInteract)
                 Button("Plain Text (TXT)") { UserDefaults.standard.set("TXT", forKey: "outputFormat") }

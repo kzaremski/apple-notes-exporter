@@ -72,6 +72,11 @@ enum ExportState: Equatable {
     }
 }
 
+/// The library refresh before an export read no notes at all while the
+/// selection was not empty. Handled like a failed read: the loaded selection is
+/// exported as is and nothing is pruned.
+private struct EmptyLibraryReadError: Error {}
+
 // MARK: - Export ViewModel
 
 @MainActor
@@ -82,6 +87,11 @@ class ExportViewModel: ObservableObject {
     @Published var shouldCancel: Bool = false
     @Published var exportLog: [String] = []
     @Published var configurations: ExportConfigurations
+
+    /// Per-note status for the Export Log window's tree view. Kept out of
+    /// this object's own published state so a view that shows the tree does
+    /// not redraw on every log line.
+    let statusTree: ExportStatusTree
 
     // MARK: - Statistics Tracking
 
@@ -127,6 +137,7 @@ class ExportViewModel: ObservableObject {
     init(repository: NotesRepository = DatabaseNotesRepository()) {
         self.repository = repository
         self.configurations = ExportConfigurations.load()
+        self.statusTree = ExportStatusTree()
     }
 
     // MARK: - Configuration Management
@@ -151,11 +162,14 @@ class ExportViewModel: ObservableObject {
         _ notes: [NotesNote],
         toDirectory destinationURL: URL,
         format: ExportFormat,
-        includeAttachments: Bool = true
+        includeAttachments: Bool = true,
+        newNoteScope: NewNoteSelectionScope? = nil
     ) async {
+        var notes = notes
         // Reset state and clear log for new export
         shouldCancel = false
         exportLog = []
+        statusTree.reset()
         failedNotesCount = 0
         failedAttachmentsCount = 0
         lastExportArtifactURL = nil
@@ -202,6 +216,13 @@ class ExportViewModel: ObservableObject {
             }
             // Incremental sync: load existing manifest and filter to new/changed notes
             let isSync = configurations.incrementalSync
+
+            // The selection was made against the snapshot the GUI loaded, which
+            // may be long out of date. Re-read NoteStore once and resolve the
+            // selection against it, so edits, deletions and (for a wholesale
+            // selection) new notes since launch are all seen. The same read
+            // supplies the library that pruning is judged against.
+            repository.invalidateCache()
             // Pruning must be judged against the whole library, not this run's
             // selection, or exporting a subset would delete the files of every
             // note the user did not happen to select this time.
@@ -210,16 +231,73 @@ class ExportViewModel: ObservableObject {
             // would say "the library contains nothing", and every previously
             // exported note would be pruned from disk as deleted.
             var libraryNoteIds: Set<String>?
-            if isSync {
-                do {
-                    libraryNoteIds = Set(try await repository.fetchNotes(includeDeleted: false).map(\.id))
-                } catch {
-                    libraryNoteIds = nil
-                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
-                    Logger.noteExport.warning(
-                        "Library read failed during incremental sync; skipping prune: \(error.localizedDescription, privacy: .public)"
-                    )
+            // Folders read alongside the library, reused by sync path healing
+            // below so both see the same snapshot.
+            var refreshedFolders: [NotesFolder]?
+            do {
+                // Deleted rows are fetched too, so a note the user deliberately
+                // selected from Recently Deleted still resolves. They are left
+                // out of the library that pruning compares against.
+                var library = try await repository.fetchNotes(includeDeleted: true)
+                // The live NoteStore can come back empty on the first read
+                // (TCC / WAL), as NotesViewModel.loadNotes also works around.
+                // Retry before trusting an empty read against a non-empty
+                // selection.
+                if library.isEmpty && !notes.isEmpty {
+                    for attempt in 1...3 {
+                        repository.invalidateCache()
+                        try await Task.sleep(nanoseconds: 400_000_000)
+                        Logger.noteExport.info("Retrying NoteStore read before export (attempt \(attempt + 1))")
+                        library = try await repository.fetchNotes(includeDeleted: true)
+                        if !library.isEmpty { break }
+                    }
                 }
+                if library.isEmpty && !notes.isEmpty {
+                    // Still empty: far likelier a failed read than a library
+                    // whose every selected note was deleted. Export the loaded
+                    // selection and leave libraryNoteIds nil so nothing is pruned.
+                    throw EmptyLibraryReadError()
+                }
+                if newNoteScope != nil {
+                    do {
+                        refreshedFolders = try await repository.fetchFolders()
+                    } catch {
+                        // Without the parent chain, a new note is matched only
+                        // against its own folder, not a selected ancestor.
+                        log("⚠︎ Could not read folders; notes created in subfolders since the library was loaded may be left out.")
+                        Logger.noteExport.warning(
+                            "Folder read failed during selection refresh: \(error.localizedDescription, privacy: .public)"
+                        )
+                    }
+                }
+                let refreshed = refreshSelection(
+                    notes, from: library, newNoteScope: newNoteScope, folders: refreshedFolders ?? []
+                )
+                let refreshedIds = Set(refreshed.map(\.id))
+                let originalIds = Set(notes.map(\.id))
+                let dropped = originalIds.subtracting(refreshedIds).count
+                let added = refreshedIds.subtracting(originalIds).count
+                if dropped > 0 {
+                    log("Skipping \(dropped) selected note(s) deleted from Apple Notes since the library was loaded")
+                }
+                if added > 0 {
+                    log("Including \(added) note(s) created since the library was loaded")
+                }
+                notes = refreshed
+                if isSync {
+                    libraryNoteIds = Set(library.filter { !$0.isDeleted }.map(\.id))
+                }
+            } catch {
+                libraryNoteIds = nil
+                if error is EmptyLibraryReadError {
+                    log("⚠︎ The library read came back empty; exporting the notes as loaded"
+                        + (isSync ? " and skipping pruning this run." : "."))
+                } else if isSync {
+                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
+                }
+                Logger.noteExport.warning(
+                    "Library refresh failed; exporting the loaded selection and skipping prune: \(error.localizedDescription, privacy: .public)"
+                )
             }
             let existingManifest = isSync ? SyncManifest.load(from: outputURL) : nil
             let syncTracker: SyncManifestTracker?
@@ -232,7 +310,12 @@ class ExportViewModel: ObservableObject {
                 // "Unknown Folder" and then overwrote them there forever; the
                 // same applies to a note moved between folders in Apple Notes.
                 let accounts = try await repository.fetchAccounts()
-                let folders = try await repository.fetchFolders()
+                let folders: [NotesFolder]
+                if let refreshedFolders {
+                    folders = refreshedFolders
+                } else {
+                    folders = try await repository.fetchFolders()
+                }
                 var accountLookup: [String: String] = [:]
                 for account in accounts { accountLookup[account.id] = account.name }
                 var folderLookup: [String: NotesFolder] = [:]
@@ -263,7 +346,10 @@ class ExportViewModel: ObservableObject {
                     await syncTracker!.finishRun(pruned: removed)
                     let updatedManifest = await syncTracker!.getManifest()
                     try updatedManifest.save(to: outputURL)
-                    log("✓ All notes are up to date, nothing to export")
+                    log(removed.isEmpty
+                        ? "✓ All notes are up to date, nothing to export"
+                        : "✓ All present notes are up to date; pruned \(removed.count) deleted note(s)")
+                    statusTree.finishUpToDate(unchangedCount: notes.count)
                     exportState = .completed(ExportStatistics(
                         successfulNotes: 0,
                         failedNotes: 0,
@@ -305,6 +391,10 @@ class ExportViewModel: ObservableObject {
 
             // Flatten notes with their folder paths for concurrent export
             let notesWithPaths = flattenExportHierarchy(hierarchy, outputRoot: outputURL)
+            statusTree.build(from: notesWithPaths)
+            if isSync {
+                statusTree.setHeaderSummary(ExportStatusTree.unchangedSummary(notes.count - notesToExport.count))
+            }
 
             // Pre-allocate filenames so applenotes:note/UUID internal links can be
             // rewritten to actual relative file paths during rendering.
@@ -316,7 +406,7 @@ class ExportViewModel: ObservableObject {
                 format: format,
                 addDatePrefix: configurations.addDateToFilename,
                 dateFormat: configurations.filenameDateFormat.rawValue,
-                existingManifest: existingManifest
+                existingManifest: activeManifest
             )
             defer { self.internalLinkMap = [:] }
 
@@ -349,14 +439,24 @@ class ExportViewModel: ObservableObject {
 
             // Check if export was cancelled before marking as completed
             guard !shouldCancel else {
-                // State already set to .cancelled in exportNotesConcurrently
+                // State already set to .cancelled in exportNotesConcurrently.
+                // Settled only now, after the task group has drained, so the
+                // in-flight notes have already reported.
+                statusTree.finishCancelled()
                 return
             }
 
             // Set folder timestamps based on their notes. Single File writes no
             // folder tree, and stamping paths that were never created throws.
+            // A volume that refuses dates (some network shares) must not fail
+            // an export whose files were all written.
             if singleFileURL == nil {
-                try await setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                do {
+                    try setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                } catch {
+                    log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
+                    Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
 
             // Prune deleted notes from manifest, remove their files, then save.
@@ -397,6 +497,7 @@ class ExportViewModel: ObservableObject {
                 failedAttachments: failedAttachmentsCount,
                 completionDate: Date()
             ))
+            statusTree.finishCompleted()
             Logger.noteExport.info("Export completed: \(successfulNotes) successful, \(self.failedNotesCount) failed notes, \(self.failedAttachmentsCount) failed attachments")
 
         } catch {
@@ -404,6 +505,7 @@ class ExportViewModel: ObservableObject {
                 try? FileManager.default.removeItem(at: outputURL)
             }
             exportState = .error(error.localizedDescription)
+            statusTree.finishFailed(error.localizedDescription)
             Logger.noteExport.error("Export failed: \(error.localizedDescription)")
         }
     }
@@ -529,6 +631,7 @@ class ExportViewModel: ObservableObject {
                 message: "Processing note \(index + 1) of \(totalNotes)..."
             ))
 
+            statusTree.setStatus(note.id, .exporting)
             do {
                 // Export attachments if needed (into the output root directory)
                 var attachmentPaths: [String: String] = [:]
@@ -546,7 +649,10 @@ class ExportViewModel: ObservableObject {
                     )
                     attachmentPaths = attachments.paths
                     failedAttachmentsCount += attachments.failures
-                    for event in attachments.events { log(event.message) }
+                    statusTree.recordAttachmentFailures(attachments.failures, for: note.id)
+                    for event in attachments.events {
+                        log(event.message, item: note.id, isWarning: event.severity == .warning)
+                    }
                 }
 
                 // Generate content for this note
@@ -560,10 +666,13 @@ class ExportViewModel: ObservableObject {
                     concatenating: true
                 )
                 contentParts.append(content)
-                log("✓ Processed note: \(note.title)")
+                log("✓ Processed note: \(note.title)", item: note.id)
+                // Nothing is on disk until the combined file is written.
+                statusTree.setStatus(note.id, .processed)
             } catch {
                 failedNotesCount += 1
-                log("✗ Failed to process note '\(note.title)': \(error.localizedDescription)")
+                log("✗ Failed to process note '\(note.title)': \(error.localizedDescription)", item: note.id)
+                statusTree.setStatus(note.id, .failed)
                 Logger.noteExport.error("Failed to process note for concatenation: \(note.title) - \(error.localizedDescription)")
             }
         }
@@ -609,6 +718,7 @@ class ExportViewModel: ObservableObject {
         }
 
         log("✓ Exported concatenated file: \(fileURL.lastPathComponent)")
+        statusTree.resolveProcessed(as: .succeeded)
     }
 
     /// Export a single note concurrently (non-throwing wrapper for TaskGroup)
@@ -624,6 +734,7 @@ class ExportViewModel: ObservableObject {
         folderName: String? = nil,
         accountName: String? = nil
     ) async {
+        statusTree.setStatus(note.id, .exporting)
         do {
             try await exportNoteSafely(
                 note,
@@ -638,7 +749,18 @@ class ExportViewModel: ObservableObject {
                 accountName: accountName
             )
             _ = await tracker.noteCompleted()
+            statusTree.setStatus(note.id, .succeeded)
         } catch {
+            // A note interrupted by a cancel is not a failed note: it is not
+            // counted as failed and gets no red log line, so the tree, the
+            // log and the statistics agree. The tree never downgrades a final
+            // status, so this also cannot undo a cancel that was settled first.
+            let terminal = ExportStatusTree.terminalStatus(for: error, cancelRequested: shouldCancel)
+            statusTree.setStatus(note.id, terminal)
+            if terminal == .cancelled {
+                log("Cancelled export of note '\(note.title)'", item: note.id)
+                return
+            }
             await tracker.noteFailed()
 
             // Build detailed error message for user logs
@@ -659,7 +781,7 @@ class ExportViewModel: ObservableObject {
             }
 
             let detailedMessage = "✗ Failed to export note - " + errorDetails.joined(separator: ", ")
-            log(detailedMessage)
+            log(detailedMessage, item: note.id)
             Logger.noteExport.error("Failed to export note: \(errorDetails.joined(separator: ", "))")
         }
     }
@@ -735,9 +857,12 @@ class ExportViewModel: ObservableObject {
                 tracker: tracker
             )
             attachmentPaths = attachments.paths
+            statusTree.recordAttachmentFailures(attachments.failures, for: note.id)
             // Drained here, back on the main actor, so these lines still
             // precede the note's own "✓ Exported" line as they always did.
-            for event in attachments.events { log(event.message) }
+            for event in attachments.events {
+                log(event.message, item: note.id, isWarning: event.severity == .warning)
+            }
         }
 
         // Vector handwriting: redraw the note's paper canvas as real paths.
@@ -754,10 +879,10 @@ class ExportViewModel: ObservableObject {
         // otherwise a note it had already written would fall through to the
         // DOCX/ODT/EPUB branch and be overwritten.
         if let vectorPages {
-            log("✓ Exported Vector PDF: \(note.title) (\(vectorPages) page\(vectorPages == 1 ? "" : "s"), vector)")
+            log("✓ Exported Vector PDF: \(note.title) (\(vectorPages) page\(vectorPages == 1 ? "" : "s"), vector)", item: note.id)
         } else if format == .pdf || format == .pdfVector {
             if format == .pdfVector {
-                log("• No handwriting in \(note.title); exporting as a regular PDF")
+                log("• No handwriting in \(note.title); exporting as a regular PDF", item: note.id)
             }
             // Check for cancellation before expensive PDF generation
             try Task.checkCancellation()
@@ -806,28 +931,34 @@ class ExportViewModel: ObservableObject {
                 group.cancelAll()
             }
 
-            log("✓ Exported PDF: \(note.title)")
+            log("✓ Exported PDF: \(note.title)", item: note.id)
         } else if format.isBinaryFormat {
             // Binary ZIP-based formats (DOCX, ODT, EPUB)
             try Task.checkCancellation()
             let data = try await generateBinaryContent(for: note, format: format, attachmentPaths: attachmentPaths, exportDirectory: directory)
             try data.write(to: fileURL)
-            log("✓ Exported \(format.rawValue): \(note.title)")
+            log("✓ Exported \(format.rawValue): \(note.title)", item: note.id)
         } else {
             // Generate content based on format
             let content = try await generateContent(for: note, format: format, attachmentPaths: attachmentPaths, exportDirectory: directory, folderName: folderName, accountName: accountName)
 
             // Write to file
             try content.write(to: fileURL, atomically: true, encoding: .utf8)
-            log("✓ Exported note: \(note.title)")
+            log("✓ Exported note: \(note.title)", item: note.id)
             if format == .enex,
                let warning = ENEXLimits.oversizeWarning(title: note.title, byteCount: content.utf8.count) {
-                log("⚠︎ \(warning)")
+                log(warning, item: note.id, isWarning: true)
             }
         }
 
-        // Set file timestamps to match note's creation and modification dates
-        try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        // Set file timestamps to match note's creation and modification dates.
+        // The note itself was written, so a volume that refuses dates (some
+        // network shares) is worth a warning, not a failed note.
+        do {
+            try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        } catch {
+            log("⚠︎ Could not set file dates for \(note.title): \(error.localizedDescription)")
+        }
 
         // Record in sync manifest if tracking
         if let syncTracker = syncTracker, let rootURL = outputRootURL {
@@ -874,14 +1005,24 @@ class ExportViewModel: ObservableObject {
         guard let presentIds = prunePresentNoteIds(
             libraryNoteIds: libraryNoteIds,
             selectedNoteIds: selected.map(\.id)
-        ) else { return [] }
+        ) else {
+            if libraryNoteIds?.isEmpty == true {
+                log("⚠︎ The library read came back empty; deleted notes will not be pruned this run.")
+            }
+            return []
+        }
 
-        let removed = await tracker.pruneDeleted(presentNoteIds: presentIds)
-        for pruned in removed {
-            deleteExportedNoteFiles(outputRoot: outputRoot, entry: pruned.entry)
+        let outcome = await pruneDeletedExports(
+            tracker: tracker, presentNoteIds: presentIds, outputRoot: outputRoot
+        )
+        for pruned in outcome.removed {
             log("✓ Pruned deleted note: \(pruned.entry.exportedPath)")
         }
-        return removed
+        for failure in outcome.failed {
+            log("⚠︎ Could not remove \(failure.paths.joined(separator: ", ")); will retry on the next sync")
+            Logger.noteExport.warning("Prune failed for \(failure.paths.count) file(s)")
+        }
+        return outcome.removed
     }
 
     /// Add a log entry (thread-safe)
@@ -890,6 +1031,17 @@ class ExportViewModel: ObservableObject {
         logLock.lock()
         defer { logLock.unlock() }
         exportLog.append("[\(timestamp)] \(message)")
+    }
+
+    /// Log a line that belongs to one note, and keep it with that note in the
+    /// status tree so its detail popover can show it.
+    ///
+    /// A warning line gets the warning marker if it has none, so the Errors
+    /// Only filter keeps it (attachment timestamp warnings arrive unmarked).
+    private func log(_ message: String, item noteId: String, isWarning: Bool = false) {
+        let line = isWarning ? ExportLogLine.warning(message) : message
+        log(line)
+        statusTree.addMessage(line, for: noteId, isWarning: isWarning)
     }
 
     // MARK: - Content Generation
@@ -962,7 +1114,7 @@ class ExportViewModel: ObservableObject {
 
         switch format {
         case .docx:
-            return noteWithHTML.toDOCX()
+            return noteWithHTML.toDOCX(configuration: configurations.docx)
         case .odt:
             return noteWithHTML.toODT()
         case .epub:

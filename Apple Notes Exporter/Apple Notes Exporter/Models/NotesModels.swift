@@ -370,8 +370,17 @@ struct NotesHierarchy {
         let folder: NotesFolder
         let subfolders: [FolderNode]
         let notes: [NotesNote]
+        /// Every folder merged into this node. Same-named sibling folders (for
+        /// example several CloudKit "Notes" folders) share one node, and
+        /// `folder` is only the first of them.
+        var mergedFolderIds: [String] = []
 
         var id: String { folder.id }
+
+        /// `folder.id` plus the ids of every folder merged into this node.
+        var allFolderIds: Set<String> {
+            Set(mergedFolderIds).union([folder.id])
+        }
 
         /// Count all notes recursively
         var totalNoteCount: Int {
@@ -499,7 +508,8 @@ struct NotesHierarchy {
                     folderNodes[index] = FolderNode(
                         folder: node.folder,
                         subfolders: node.subfolders,
-                        notes: (node.notes + unfiled).sorted { sortNotes($0, $1, by: sortBy) }
+                        notes: (node.notes + unfiled).sorted { sortNotes($0, $1, by: sortBy) },
+                        mergedFolderIds: node.mergedFolderIds
                     )
                 } else {
                     let placeholder = NotesFolder(
@@ -591,7 +601,12 @@ struct NotesHierarchy {
                 sortNotes(note1, note2, by: sortBy)
             }
 
-        return FolderNode(folder: representativeFolder, subfolders: subfolders, notes: folderNotes)
+        return FolderNode(
+            folder: representativeFolder,
+            subfolders: subfolders,
+            notes: folderNotes,
+            mergedFolderIds: folders.map(\.id)
+        )
     }
 
     /// Sort two folders based on the given sort option
@@ -701,6 +716,9 @@ enum ExportFormat: String, CaseIterable {
     case pdfVector = "PDFVECTOR"
     case tex = "TEX"
     case markdown = "MD"
+    /// Markdown with YAML front matter that Anytype's importer turns into
+    /// properties. Declared right after Markdown so its tile sits beside it.
+    case anytype = "ANYTYPE"
     case rtf = "RTF"
     case txt = "TXT"
     case json = "JSON"
@@ -716,16 +734,34 @@ enum ExportFormat: String, CaseIterable {
     case epub = "EPUB"
     case enex = "ENEX"
 
+    /// Exhaustive on purpose: two formats write an extension that is not
+    /// their lowercased raw value, and a new one must state which it does.
     var fileExtension: String {
-        // Vector PDF is a way of producing a PDF, so must not write ".pdfvector".
-        if self == .pdfVector { return "pdf" }
-        return rawValue.lowercased()
+        switch self {
+        case .pdfVector:
+            // Vector PDF is a way of producing a PDF, so must not write ".pdfvector".
+            return "pdf"
+        case .anytype:
+            // Anytype's Markdown importer reads plain .md files.
+            return "md"
+        case .html, .pdf, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml,
+             .csv, .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+            return rawValue.lowercased()
+        }
     }
 
-    /// What the user sees. Every other format's raw value already reads as a
-    /// name; "PDFVECTOR" does not.
+    /// What the user sees. Most raw values already read as a name;
+    /// "PDFVECTOR" and "ANYTYPE" do not.
     var displayName: String {
-        self == .pdfVector ? "Vector PDF" : rawValue
+        switch self {
+        case .pdfVector:
+            return "Vector PDF"
+        case .anytype:
+            return "Anytype"
+        case .html, .pdf, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml,
+             .csv, .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+            return rawValue
+        }
     }
 
     /// The token this format is advertised by on the command line and in the
@@ -744,6 +780,9 @@ enum ExportFormat: String, CaseIterable {
             // Cannot be `fileExtension`: that is "pdf", which already names
             // another format, so the token has to be spelled out.
             return "pdf-vector"
+        case .anytype:
+            // Its extension is "md", which already names Markdown.
+            return "anytype"
         case .html, .pdf, .rtf, .txt, .tex, .json, .jsonl, .xml, .csv,
              .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
             return fileExtension
@@ -766,6 +805,7 @@ enum ExportFormat: String, CaseIterable {
         case .pdf:      return "Portable document format for sharing and printing."
         case .pdfVector:   return "Handwriting as sharp vector art, split across pages."
         case .markdown: return "Markdown format for documentation, wikis, and Obsidian, etc."
+        case .anytype:  return "Markdown with properties, ready to import into Anytype."
         case .txt:      return "Plain text format compatible with any editor."
         case .rtf:      return "Rich text format for word processors."
         case .tex:      return "For typesetting within LaTeX software."
@@ -794,6 +834,7 @@ enum ExportFormat: String, CaseIterable {
         case .pdfVector:   return "scribble.variable"
         case .tex:      return "function"
         case .markdown: return "number"
+        case .anytype:  return "square.stack.3d.up"
         case .rtf:      return "doc.text"
         case .txt:      return "text.alignleft"
         case .json:     return "curlybraces"
@@ -815,32 +856,50 @@ enum ExportFormat: String, CaseIterable {
     /// written out twice, three lines apart, in the view.
     var hasOptionsSheet: Bool {
         switch self {
-        case .html, .pdf, .pdfVector, .tex, .rtf:
+        case .html, .pdf, .pdfVector, .tex, .rtf, .docx:
             return true
-        case .markdown, .txt, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+        case .markdown, .anytype, .txt, .json, .jsonl, .xml, .csv,
+             .opml, .org, .rst, .adoc, .odt, .epub, .enex:
             return false
         }
     }
 
     /// Whether every note can be joined into one file.
     ///
-    /// The packaged formats (PDF, DOCX, ODT, EPUB) are containers with their
-    /// own internal structure, so there is nothing meaningful to concatenate.
     /// Single source of truth for the GUI selector and the CLI flag, which
     /// previously disagreed: the GUI allowed only MD and TXT while the CLI
     /// accepted any format and would happily write a DOCX into a text file.
-    var supportsConcatenation: Bool { !isBinaryFormat }
+    /// Derived from `concatenationUnavailableReason`, so every format that
+    /// cannot be joined has a reason to show for it.
+    var supportsConcatenation: Bool { concatenationUnavailableReason == nil }
+
+    /// Why Single File is not available for this format, or nil when it is.
+    /// Worded to follow "... is not available for <format>: ".
+    ///
+    /// Exhaustive on purpose: producing text is not enough to be joinable.
+    /// Anytype output is text, but its importer creates one object per file,
+    /// so a joined file would import as a single object holding every note.
+    var concatenationUnavailableReason: String? {
+        switch self {
+        case .pdf, .pdfVector, .docx, .odt, .epub:
+            // Containers with their own internal structure.
+            return "it is a packaged format with its own internal structure, so there is nothing to join."
+        case .anytype:
+            return "Anytype imports one object per file, so each note has to stay in its own file."
+        case .html, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml, .csv,
+             .opml, .org, .rst, .adoc, .enex:
+            return nil
+        }
+    }
 
     /// Whether this format produces binary (Data) output instead of text (String)
     /// Exhaustive on purpose. Under a `default:` a newly added packaged format
-    /// would silently be treated as text and written with `String.write(to:)`,
-    /// and `supportsConcatenation` above would silently call it joinable.
+    /// would silently be treated as text and written with `String.write(to:)`.
     var isBinaryFormat: Bool {
         switch self {
         case .pdf, .pdfVector, .docx, .odt, .epub:
             return true
-        case .html, .txt, .markdown, .rtf, .tex, .json, .jsonl, .xml, .csv,
+        case .html, .txt, .markdown, .anytype, .rtf, .tex, .json, .jsonl, .xml, .csv,
              .opml, .org, .rst, .adoc, .enex:
             return false
         }

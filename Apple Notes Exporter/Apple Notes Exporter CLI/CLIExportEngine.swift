@@ -122,12 +122,10 @@ actor CLIExportEngine {
                 // Prune against every note in the library, not just this
                 // run's selection: a narrower --folder must not make previously
                 // exported notes look deleted and take their files with it.
-                let presentIds = allKnownNoteIds.map { $0.union(notes.map(\.id)) } ?? Set(notes.map(\.id))
-                let removed = await syncTracker!.pruneDeleted(presentNoteIds: presentIds)
-                for pruned in removed {
-                    deleteExportedNoteFiles(outputRoot: outputURL, entry: pruned.entry)
-                    if verbose { CLIOutput.writeStderr("Deleted (no longer in Notes): \(pruned.entry.exportedPath)") }
-                }
+                let removed = await pruneDeletedNotes(
+                    tracker: syncTracker!, selected: notes, allKnownNoteIds: allKnownNoteIds,
+                    outputURL: outputURL, verbose: verbose
+                )
                 if verbose {
                     let msg = removed.isEmpty
                         ? "All notes are up to date, nothing to export."
@@ -182,7 +180,7 @@ actor CLIExportEngine {
             format: format,
             addDatePrefix: configurations.addDateToFilename,
             dateFormat: configurations.filenameDateFormat.rawValue,
-            existingManifest: existingManifest
+            existingManifest: activeManifest
         )
         defer { self.internalLinkMap = [:] }
 
@@ -211,20 +209,24 @@ actor CLIExportEngine {
         // Set folder timestamps. Concatenating creates no tree (see above), and
         // stamping a directory that was never created throws, which would fail
         // the run after the file had already been written successfully.
+        // A volume that refuses dates (some network shares) must not fail a
+        // run whose files were all written.
         if !configurations.concatenateOutput {
-            try await setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+            do {
+                try setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+            } catch {
+                CLIOutput.writeStderr("Warning: could not set folder dates: \(error.localizedDescription)")
+            }
         }
 
         // Prune deleted notes from the manifest, remove their files, then save.
         if let syncTracker = syncTracker {
             // See above: "present" means present in Apple Notes, not present
             // in this run's filtered selection.
-            let presentIds = allKnownNoteIds.map { $0.union(notes.map(\.id)) } ?? Set(notes.map(\.id))
-            let removed = await syncTracker.pruneDeleted(presentNoteIds: presentIds)
-            for pruned in removed {
-                deleteExportedNoteFiles(outputRoot: outputURL, entry: pruned.entry)
-                if verbose { CLIOutput.writeStderr("Deleted (no longer in Notes): \(pruned.entry.exportedPath)") }
-            }
+            let removed = await pruneDeletedNotes(
+                tracker: syncTracker, selected: notes, allKnownNoteIds: allKnownNoteIds,
+                outputURL: outputURL, verbose: verbose
+            )
             await syncTracker.finishRun(pruned: removed)
             let finalManifest = await syncTracker.getManifest()
             try finalManifest.save(to: outputURL)
@@ -247,6 +249,50 @@ actor CLIExportEngine {
             format: format.fileExtension,
             durationSeconds: duration
         )
+    }
+
+    // MARK: - Pruning
+
+    /// Drop notes that have left Apple Notes from the manifest and delete their
+    /// files, returning the ones actually removed.
+    ///
+    /// "Present" means present in Apple Notes, not in this run's selection: a
+    /// narrower --folder must not make previously exported notes look deleted
+    /// and take their files with it. An empty library read skips pruning, as
+    /// it does in the app, because it is far likelier to be a failed read than
+    /// a library with every note deleted.
+    private func pruneDeletedNotes(
+        tracker: SyncManifestTracker,
+        selected notes: [NotesNote],
+        allKnownNoteIds: Set<String>?,
+        outputURL: URL,
+        verbose: Bool
+    ) async -> [SyncManifest.PrunedNote] {
+        let selectedIds = notes.map(\.id)
+        let presentIds: Set<String>?
+        if let allKnownNoteIds {
+            presentIds = prunePresentNoteIds(libraryNoteIds: allKnownNoteIds, selectedNoteIds: selectedIds)
+        } else {
+            presentIds = Set(selectedIds)
+        }
+        guard let presentIds, !presentIds.isEmpty else {
+            CLIOutput.writeStderr("Warning: the library read came back empty; deleted notes will not be pruned this run.")
+            return []
+        }
+
+        let outcome = await pruneDeletedExports(tracker: tracker, presentNoteIds: presentIds, outputRoot: outputURL)
+        if verbose {
+            for pruned in outcome.removed {
+                CLIOutput.writeStderr("Deleted (no longer in Notes): \(pruned.entry.exportedPath)")
+            }
+        }
+        // Not gated on --verbose: files the user expects gone are still there.
+        for failure in outcome.failed {
+            CLIOutput.writeStderr(
+                "Warning: could not remove \(failure.paths.joined(separator: ", ")); will retry on the next sync."
+            )
+        }
+        return outcome.removed
     }
 
     // MARK: - Concurrent Export
@@ -519,7 +565,12 @@ actor CLIExportEngine {
                 CLIOutput.writeStderr("Warning: \(warning)")
             }
         }
-        try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        // The note was written, so refused dates are a warning, not a failure.
+        do {
+            try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        } catch {
+            CLIOutput.writeStderr("Warning: could not set file dates for '\(note.title)': \(error.localizedDescription)")
+        }
 
         if let syncTracker = syncTracker, let rootURL = outputRootURL {
             let relativePath = fileURL.path.replacingOccurrences(of: rootURL.path + "/", with: "")
@@ -586,7 +637,7 @@ actor CLIExportEngine {
         )
         let enrichedNote = noteWithHTML(note, html: html)
         switch format {
-        case .docx: return enrichedNote.toDOCX()
+        case .docx: return enrichedNote.toDOCX(configuration: configurations.docx)
         case .odt:  return enrichedNote.toODT()
         case .epub: return enrichedNote.toEPUB()
         default:    throw CLIError.unsupportedFormat(format)

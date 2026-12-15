@@ -36,7 +36,7 @@ struct ExportCommand: AsyncParsableCommand {
           Documents:  html, pdf, pdf-vector, markdown, rtf, txt, tex, docx, odt, epub
           Data:       json, jsonl, xml, csv
           Outlines:   opml, org, rst, adoc
-          Interchange: enex
+          Interchange: enex, anytype
         PDF uses headless WebKit and may take a few seconds per note.
         PDF-VECTOR redraws Apple Pencil handwriting as vector art instead of
         the low-resolution image Notes keeps for it, splitting the canvas
@@ -44,10 +44,13 @@ struct ExportCommand: AsyncParsableCommand {
         --page-size and --landscape set the paper; --split sets how much
         canvas each page carries, e.g. --split ipad-11-portrait for one
         11-inch iPad screen per page.
+        DOCX uses its own --docx-font and --docx-font-size (Calibri 11pt by
+        default); headings scale with the body size.
 
         Incremental sync (--incremental) writes a sync manifest to the
         output directory so subsequent runs only re-export changed notes.
-        Use --reset-sync to force a full re-export.
+        Use --reset-sync to force a full re-export, for example after changing
+        fonts, since unchanged notes are otherwise skipped.
 
         --zip and --tar deliver the same export as one archive. Pass --output
         ending in .zip or .tar to name it, or a directory to get
@@ -139,6 +142,14 @@ struct ExportCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Lay pdf-vector pages out on their side.")
     var landscape: Bool = false
 
+    // DOCX typography. Separate from --font-family/--font-size, whose 14pt
+    // default would otherwise move DOCX off its 11pt body.
+    @Option(name: .long, help: "Body font for docx: \(DOCXConfiguration.FontFamily.advertisedTokens). Default: calibri.")
+    var docxFont: String?
+
+    @Option(name: .long, help: "Body font size in points for docx, 8 to 72; headings scale with it. Default: 11.")
+    var docxFontSize: Double?
+
     @Option(name: .long, help: "How pdf-vector splits a canvas across pages: \(PDFVectorConfiguration.SplitToken.advertisedTokens). fit-page (the default) fills each sheet; the ipad ones put one iPad screen of canvas on each page.")
     var split: String?
 
@@ -155,9 +166,9 @@ struct ExportCommand: AsyncParsableCommand {
             throw ExitCode(2)
         }
 
-        if concatenate && !exportFormat.supportsConcatenation {
+        if concatenate, let reason = exportFormat.concatenationUnavailableReason {
             CLIOutput.writeError(.incompatibleOptions(
-                "--concatenate is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure, so there is nothing to join."
+                "--concatenate is not available for \(exportFormat.cliToken): \(reason)"
             ))
             throw ExitCode(2)
         }
@@ -283,6 +294,11 @@ struct ExportCommand: AsyncParsableCommand {
                 throw ExitCode(2)
             }
             configs.pdfVector.apply(token)
+        }
+
+        if let message = configs.docx.apply(font: docxFont, size: docxFontSize) {
+            CLIOutput.writeError(.incompatibleOptions(message))
+            throw ExitCode(2)
         }
 
         let engine = CLIExportEngine(databasePath: dbOptions.resolvedDB, configurations: configs)
