@@ -329,7 +329,8 @@ enum MCPToolHandlers {
 
         let includeContent = args["include_content"]?.boolValue ?? false
         let accountLookup = Swift.Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.name) })
-        let folderLookup  = Swift.Dictionary(uniqueKeysWithValues: folders.map  { ($0.id, $0.name) })
+        var folderLookup: [String: NotesFolder] = [:]
+        for folder in folders { folderLookup[folder.id] = folder }
 
         struct NoteDTO: Encodable {
             let id: String
@@ -351,7 +352,7 @@ enum MCPToolHandlers {
         let dtos = filtered.map {
             NoteDTO(
                 id: $0.id, title: $0.title,
-                folderId: $0.folderId, folderName: folderLookup[$0.folderId] ?? "",
+                folderId: $0.folderId, folderName: listedFolderName(for: $0, folderLookup: folderLookup) ?? "",
                 accountId: $0.accountId, accountName: accountLookup[$0.accountId] ?? "",
                 creationDate: $0.creationDate, modificationDate: $0.modificationDate,
                 attachmentCount: $0.attachments.count,
