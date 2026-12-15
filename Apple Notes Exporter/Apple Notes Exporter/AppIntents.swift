@@ -309,12 +309,21 @@ struct ExportNotesIntent: AppIntent {
         let folders = try await engine.fetchFolders()
         let allNotes = try await engine.fetchNotes(includeDeleted: wantsTrash)
 
+        let hiddenFolders = folderTokens.isEmpty
+            ? []
+            : ((try? await engine.fetchFolderVisibility())?.hiddenFolders ?? [])
         let unmatched = unmatchedFolderFilters(
-            filters: folderTokens, folders: folders, matchContains: folderContains
+            filters: folderTokens, folders: folders, matchContains: folderContains,
+            hiddenFolders: hiddenFolders
         )
         if !unmatched.isEmpty {
             let names = folders.map(\.name).sorted().joined(separator: ", ")
             return .result(value: "No folder matches \(unmatched.joined(separator: ", ")). Available folders: \(names)")
+        }
+        let hiddenRequested = hiddenFolderFilters(
+            filters: folderTokens, folders: folders, hiddenFolders: hiddenFolders, matchContains: folderContains)
+        if !hiddenRequested.isEmpty && !wantsTrash {
+            return .result(value: hiddenFolderFilterMessage(hiddenRequested, remedy: "Turn on Include Recently Deleted"))
         }
 
         var filtered = applyNoteSelection(
@@ -324,7 +333,8 @@ struct ExportNotesIntent: AppIntent {
             matchContains: folderContains,
             includeSubfolders: includeSubfolders,
             includeDeleted: wantsTrash,
-            noteIds: noteIDs ?? []
+            noteIds: noteIDs ?? [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountName = accountFilter, !accountName.isEmpty {
@@ -503,11 +513,20 @@ struct ListNotesIntent: AppIntent {
         let folders = try await repo.fetchFolders()
         let allNotes = try await repo.fetchNotes(includeDeleted: wantsTrash)
 
+        let hiddenFolders = folderTokens.isEmpty
+            ? []
+            : ((try? await repo.fetchFolderVisibility())?.hiddenFolders ?? [])
         let unmatched = unmatchedFolderFilters(
-            filters: folderTokens, folders: folders, matchContains: folderContains
+            filters: folderTokens, folders: folders, matchContains: folderContains,
+            hiddenFolders: hiddenFolders
         )
         if !unmatched.isEmpty {
             return .result(value: ["No folder matches \(unmatched.joined(separator: ", "))."])
+        }
+        let hiddenRequested = hiddenFolderFilters(
+            filters: folderTokens, folders: folders, hiddenFolders: hiddenFolders, matchContains: folderContains)
+        if !hiddenRequested.isEmpty && !wantsTrash {
+            return .result(value: [hiddenFolderFilterMessage(hiddenRequested, remedy: "Turn on Include Recently Deleted")])
         }
 
         var filtered = applyNoteSelection(
@@ -517,7 +536,8 @@ struct ListNotesIntent: AppIntent {
             matchContains: folderContains,
             includeSubfolders: includeSubfolders,
             includeDeleted: wantsTrash,
-            noteIds: []
+            noteIds: [],
+            hiddenFolders: hiddenFolders
         )
         if let accountName = accountFilter, !accountName.isEmpty {
             let ids = Set(accounts.filter { $0.name.localizedCaseInsensitiveContains(accountName) }.map { $0.id })
