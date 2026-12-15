@@ -109,6 +109,14 @@
 		TT000000000000000003DRPT /* DOCXRoundtripTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TT000000000000000002DRPF /* DOCXRoundtripTests.swift */; };
 		TT000000000000000005MEPT /* MarkdownExportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TT000000000000000004MEPF /* MarkdownExportTests.swift */; };
 		PVT0000000000000001TEST /* PaperVectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PVT0000000000000001TFR /* PaperVectorTests.swift */; };
+		A0E2FBCE628946059A6F073F /* ExportStatusTree.swift in Sources */ = {isa = PBXBuildFile; fileRef = 414ADE5262A9A3A1109EFA9A /* ExportStatusTree.swift */; };
+		7D38DB5DEA6BE0E32F5CD03A /* ExportStatusTreeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DF16D8DA02039F74600D730 /* ExportStatusTreeView.swift */; };
+		5853D8011982101855463EF2 /* NoteStoreFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF4199546827C70F5FAB917 /* NoteStoreFixture.swift */; };
+		950F0939D9D23E5E950C64DA /* StubNoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BC27B33D54C33C878CBDA7A /* StubNoteTests.swift */; };
+		B89103A40FF74EB2C810DF63 /* FolderVisibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05C150193B5BE9D5319345D6 /* FolderVisibilityTests.swift */; };
+		7DFCF7848B49F6555240875A /* NoteHTMLColorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 197E4897C4735BBD3CDFE011 /* NoteHTMLColorTests.swift */; };
+		B57A6A9F9EC7457B4DEA09F1 /* AnytypeExportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B44E8C86A68393438ADC3DF /* AnytypeExportTests.swift */; };
+		002E00FDB692C8DA1941C007 /* ExportStatusTreeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F0D74320243A22DD09B57F1 /* ExportStatusTreeTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXBuildRule section */
@@ -238,6 +246,14 @@
 		XC000000000000000002DBUG /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Config/Debug.xcconfig; sourceTree = "<group>"; };
 		XC000000000000000003RLSE /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Config/Release.xcconfig; sourceTree = "<group>"; };
 		XC000000000000000004VERS /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Version.xcconfig; path = Config/Version.xcconfig; sourceTree = "<group>"; };
+		414ADE5262A9A3A1109EFA9A /* ExportStatusTree.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ExportStatusTree.swift; path = Models/ExportStatusTree.swift; sourceTree = "<group>"; };
+		5DF16D8DA02039F74600D730 /* ExportStatusTreeView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ExportStatusTreeView.swift; sourceTree = "<group>"; };
+		ACF4199546827C70F5FAB917 /* NoteStoreFixture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteStoreFixture.swift; sourceTree = "<group>"; };
+		0BC27B33D54C33C878CBDA7A /* StubNoteTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = StubNoteTests.swift; sourceTree = "<group>"; };
+		05C150193B5BE9D5319345D6 /* FolderVisibilityTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FolderVisibilityTests.swift; sourceTree = "<group>"; };
+		197E4897C4735BBD3CDFE011 /* NoteHTMLColorTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoteHTMLColorTests.swift; sourceTree = "<group>"; };
+		6B44E8C86A68393438ADC3DF /* AnytypeExportTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AnytypeExportTests.swift; sourceTree = "<group>"; };
+		8F0D74320243A22DD09B57F1 /* ExportStatusTreeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ExportStatusTreeTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -360,6 +376,7 @@
 				27C38E5382C319F20E10CA04 /* Repository */,
 				9E354112F2D9F31877DBB428 /* Models */,
 				17B94ED64713116D6A12BAFA /* ExportLogView.swift */,
+				5DF16D8DA02039F74600D730 /* ExportStatusTreeView.swift */,
 				A703BDEDC79C3484E6F80575 /* TableParser.swift */,
 				F873000AF0346FE18B1971CF /* FormatOptionsView.swift */,
 				BBBB000000000001HTMLGEN /* NoteHTMLGenerator.swift */,
@@ -391,6 +408,12 @@
 				TT000000000000000002DRPF /* DOCXRoundtripTests.swift */,
 				TT000000000000000004MEPF /* MarkdownExportTests.swift */,
 				PVT0000000000000001TFR /* PaperVectorTests.swift */,
+				ACF4199546827C70F5FAB917 /* NoteStoreFixture.swift */,
+				0BC27B33D54C33C878CBDA7A /* StubNoteTests.swift */,
+				05C150193B5BE9D5319345D6 /* FolderVisibilityTests.swift */,
+				197E4897C4735BBD3CDFE011 /* NoteHTMLColorTests.swift */,
+				6B44E8C86A68393438ADC3DF /* AnytypeExportTests.swift */,
+				8F0D74320243A22DD09B57F1 /* ExportStatusTreeTests.swift */,
 			);
 			path = "Apple Notes ExporterTests";
 			sourceTree = "<group>";
@@ -439,6 +462,7 @@
 				D1A3F7B2E4C9D8A6F5B0E234 /* SyncManifest.swift */,
 				PV00000000000000000001FR /* PaperVector.swift */,
 				PV00000000000000000002FR /* PaperVectorPDF.swift */,
+				414ADE5262A9A3A1109EFA9A /* ExportStatusTree.swift */,
 			);
 			name = Models;
 			sourceTree = "<group>";
@@ -705,6 +729,8 @@
 				MS0000000000000000APPBF /* MCPSetupView.swift in Sources */,
 				AI0000000000000000APPBF /* AppIntents.swift in Sources */,
 				BBBB000000000002HTMLGEN /* NoteHTMLGenerator.swift in Sources */,
+				A0E2FBCE628946059A6F073F /* ExportStatusTree.swift in Sources */,
+				7D38DB5DEA6BE0E32F5CD03A /* ExportStatusTreeView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -718,6 +744,12 @@
 				TT000000000000000003DRPT /* DOCXRoundtripTests.swift in Sources */,
 				TT000000000000000005MEPT /* MarkdownExportTests.swift in Sources */,
 				PVT0000000000000001TEST /* PaperVectorTests.swift in Sources */,
+				5853D8011982101855463EF2 /* NoteStoreFixture.swift in Sources */,
+				950F0939D9D23E5E950C64DA /* StubNoteTests.swift in Sources */,
+				B89103A40FF74EB2C810DF63 /* FolderVisibilityTests.swift in Sources */,
+				7DFCF7848B49F6555240875A /* NoteHTMLColorTests.swift in Sources */,
+				B57A6A9F9EC7457B4DEA09F1 /* AnytypeExportTests.swift in Sources */,
+				002E00FDB692C8DA1941C007 /* ExportStatusTreeTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

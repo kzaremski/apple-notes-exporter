@@ -140,6 +140,94 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertTrue(ctStr.contains("docProps/app.xml"))
     }
 
+    // MARK: - DOCX typography (#48)
+
+    /// styles.xml exactly as it was written before typography became
+    /// configurable. The default configuration must keep producing it.
+    private static let legacyStylesXML = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:docDefaults>
+    <w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault>
+    <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+    </w:docDefaults>
+    <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
+    <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="240" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr></w:style>
+    <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="200" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr></w:style>
+    <w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="160" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>
+    <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style>
+    </w:styles>
+    """
+
+    private func docx(_ family: DOCXConfiguration.FontFamily, _ size: Double) -> DOCXConfiguration {
+        DOCXConfiguration(fontFamily: family, fontSizePoints: size)
+    }
+
+    func test_docx_default_styles_byte_identical() throws {
+        XCTAssertEqual(DOCXStyles.stylesXML(for: .defaultConfiguration), Self.legacyStylesXML)
+
+        // And through the full writer, with and without the explicit argument.
+        let note = sampleNote(html: "<p>Hi.</p>")
+        for data in [note.toDOCX(), note.toDOCX(configuration: .defaultConfiguration)] {
+            let styles = try XCTUnwrap(readZIPEntry(data, named: "word/styles.xml"))
+            XCTAssertEqual(String(data: styles, encoding: .utf8), Self.legacyStylesXML)
+        }
+    }
+
+    func test_docx_custom_font_and_size() {
+        let styles = DOCXStyles.stylesXML(for: docx(.arial, 9))
+        XCTAssertTrue(styles.contains(#"<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>"#), styles)
+        XCTAssertTrue(styles.contains(#"<w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/>"#))
+        // eastAsia stays out so CJK runs keep Word's own fallback font.
+        XCTAssertFalse(styles.contains("eastAsia"))
+        XCTAssertFalse(styles.contains("Calibri"))
+
+        let multiWord = DOCXStyles.stylesXML(for: docx(.timesNewRoman, 12))
+        XCTAssertTrue(multiWord.contains(#"w:ascii="Times New Roman""#))
+    }
+
+    func test_docx_headings_scale_with_body() {
+        func headingSizes(_ config: DOCXConfiguration) -> [Int] {
+            [48, 36, 28].map { DOCXStyles.headingHalfPoints(base: $0, for: config) }
+        }
+        XCTAssertEqual(headingSizes(docx(.calibri, 11)), [48, 36, 28])
+        // round(48*9/11)=39, round(36*9/11)=29, round(28*9/11)=23
+        XCTAssertEqual(headingSizes(docx(.calibri, 9)), [39, 29, 23])
+        for size in headingSizes(docx(.calibri, 9)) { XCTAssertGreaterThan(size, 18) }
+        // At the floor the smallest heading is still larger than the body.
+        for size in headingSizes(docx(.calibri, 8)) { XCTAssertGreaterThan(size, 16) }
+
+        let styles = DOCXStyles.stylesXML(for: docx(.calibri, 9))
+        XCTAssertTrue(styles.contains(#"<w:sz w:val="39"/><w:szCs w:val="39"/>"#))
+        XCTAssertTrue(styles.contains(#"<w:sz w:val="29"/><w:szCs w:val="29"/>"#))
+        XCTAssertTrue(styles.contains(#"<w:sz w:val="23"/><w:szCs w:val="23"/>"#))
+    }
+
+    func test_docx_half_points_and_clamp() {
+        XCTAssertEqual(DOCXStyles.bodyHalfPoints(for: docx(.calibri, 10.5)), 21)
+        XCTAssertEqual(DOCXStyles.bodyHalfPoints(for: docx(.calibri, 4)), 16)
+        XCTAssertEqual(DOCXStyles.bodyHalfPoints(for: docx(.calibri, 100)), 144)
+        XCTAssertEqual(DOCXStyles.bodyHalfPoints(for: docx(.calibri, .infinity)), 22)
+    }
+
+    func test_docx_custom_config_keeps_structure() throws {
+        let note = sampleNote(html: "<h1>Title</h1><p><b>Bold</b> text</p><ul><li>Item</li></ul>")
+        let data = note.toDOCX(configuration: docx(.georgia, 9))
+
+        let document = try XCTUnwrap(readZIPEntry(data, named: "word/document.xml"))
+        let docStr = String(data: document, encoding: .utf8) ?? ""
+        XCTAssertTrue(docStr.contains("<w:body>"))
+        XCTAssertTrue(docStr.contains(#"<w:pStyle w:val="Heading1"/>"#), docStr)
+        XCTAssertTrue(docStr.contains("<w:b/>"), docStr)
+        XCTAssertTrue(docStr.contains("Item"), docStr)
+
+        let styles = try XCTUnwrap(readZIPEntry(data, named: "word/styles.xml"))
+        let stylesStr = String(data: styles, encoding: .utf8) ?? ""
+        XCTAssertTrue(stylesStr.contains(#"w:ascii="Georgia""#))
+        XCTAssertTrue(stylesStr.contains(#"<w:sz w:val="18"/>"#))
+        XCTAssertTrue(stylesStr.contains("w:styleId=\"Normal\""))
+    }
+
     func test_docx_zip_timestamps_not_epoch_zero() throws {
         let note = sampleNote(html: "<p>Hi.</p>")
         let data = note.toDOCX()
@@ -377,6 +465,20 @@ final class DOCXRoundtripTests: XCTestCase {
         let s = String(data: opf, encoding: .utf8) ?? ""
         XCTAssertTrue(s.contains("<dc:identifier id=\"uid\">urn:ane:note:test-note-id</dc:identifier>"))
         XCTAssertFalse(s.contains("urn:uuid:test-note-id"))
+    }
+
+    func test_epub_chapter_keeps_color_spans_and_parses() throws {
+        // The markup NoteHTMLGenerator emits for colored and highlighted text
+        // (#47): innermost spans with double-quoted style attributes.
+        let html = "<html><body><b><span style=\"color: #FF0000\">red</span>"
+            + "<span style=\"color: #00796B; background-color: rgba(0, 199, 190, 0.18)\">mint</span></b>"
+            + "<br><span style=\"color: rgba(0, 0, 255, 0.50)\">a &amp; b</span></body></html>"
+        let note = sampleNote(html: html)
+        let chapter = try XCTUnwrap(readZIPEntry(note.toEPUB(), named: "OEBPS/chapter1.xhtml"))
+        let s = String(data: chapter, encoding: .utf8) ?? ""
+        XCTAssertTrue(s.contains("<span style=\"color: #FF0000\">red</span>"))
+        XCTAssertTrue(s.contains("background-color: rgba(0, 199, 190, 0.18)"))
+        XCTAssertTrue(XMLParser(data: chapter).parse(), "chapter XHTML with color spans should be well-formed")
     }
 
     func test_epub_chapter_closes_void_tags_and_numeric_nbsp() throws {

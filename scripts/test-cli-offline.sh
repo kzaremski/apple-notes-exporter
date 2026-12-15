@@ -124,4 +124,24 @@ if grep -q "definitely-not-notestore" "$TMP/tilde-stderr.txt" && grep -q "~/" "$
 fi
 pass "export --db expands tilde before open"
 
+"$CLI" export --help 2>&1 | grep -q "docx-font" || fail "export --help mentions docx-font"
+"$CLI" export --help 2>&1 | grep -q "docx-font-size" || fail "export --help mentions docx-font-size"
+pass "export --docx-font help"
+
+# Invalid DOCX typography is rejected with exit 2 before the database is
+# opened, so a missing NoteStore does not mask the validation error.
+for bad in "--docx-font comic-sans" "--docx-font-size 5" "--docx-font-size 100"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$CLI" export --output "$TMP/docx-bad" --format docx $bad \
+    --db "$TMP/missing/NoteStore.sqlite" >"$TMP/docx-stdout.txt" 2>"$TMP/docx-stderr.txt"
+  drc=$?
+  set -e
+  if [ "$drc" -ne 2 ]; then
+    fail "export $bad should exit 2 (rc=$drc)"
+  fi
+  grep -qi "docx" "$TMP/docx-stderr.txt" || fail "export $bad should explain the DOCX error"
+done
+pass "export rejects invalid --docx-font / --docx-font-size"
+
 echo "✅ Offline CLI checks passed"

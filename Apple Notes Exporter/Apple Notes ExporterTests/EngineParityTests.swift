@@ -295,6 +295,348 @@ final class EngineParityTests: XCTestCase {
         )
     }
 
+    // MARK: - In-session freshness (GUI)
+
+    /// Apply SQL to an existing fixture database, standing in for the user
+    /// editing their library in Apple Notes while the app stays open.
+    private func runSQLite(_ sql: String, on db: String) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [db]
+        let stdin = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        stdin.fileHandleForWriting.write(Data(sql.utf8))
+        stdin.fileHandleForWriting.closeFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw XCTSkip("could not modify the fixture database with /usr/bin/sqlite3")
+        }
+    }
+
+    private func assertNoExportError(_ viewModel: ExportViewModel, file: StaticString = #filePath, line: UInt = #line) {
+        if case .error(let message) = viewModel.exportState {
+            XCTFail("export failed: \(message)", file: file, line: line)
+        }
+    }
+
+    func test_appSync_seesLibraryChangesWithinOneSession() async throws {
+        // Regression: the app read NoteStore once per launch. A second sync in
+        // the same session kept the deleted note's file and wrote the edited
+        // note's old body, because both the selection and the library it was
+        // judged against came from the launch-time snapshot.
+        let db = try makeFixtureDatabase()
+        let output = try makeOutputDirectory()
+        let repository = DatabaseNotesRepository(databasePath: db)
+        let viewModel = ExportViewModel(repository: repository)
+        var configs = ExportConfigurations.default
+        configs.incrementalSync = true
+        viewModel.configurations = configs
+
+        // The GUI's selection, loaded once and reused for the whole session.
+        let selection = try await repository.fetchNotes(includeDeleted: false)
+        await viewModel.exportNotes(selection, toDirectory: output, format: .markdown, includeAttachments: true)
+        assertNoExportError(viewModel)
+        let before = filesUnder(output)
+        XCTAssertTrue(before.keys.contains { $0.hasSuffix("Second Note & Friends.md") }, "\(before.keys.sorted())")
+
+        try runSQLite("""
+        DELETE FROM ZNOTE WHERE Z_PK = 2;
+        UPDATE ZNOTEBODY SET ZCONTENT = 'Edited after the first sync.' WHERE Z_PK = 1;
+        UPDATE ZNOTE SET ZMODIFICATIONDATE = 728600000 WHERE Z_PK = 1;
+        """, on: db)
+
+        await viewModel.exportNotes(selection, toDirectory: output, format: .markdown, includeAttachments: true)
+        assertNoExportError(viewModel)
+        let after = filesUnder(output)
+
+        XCTAssertFalse(after.keys.contains { $0.hasSuffix("Second Note & Friends.md") },
+                       "a note deleted in Apple Notes must be pruned: \(after.keys.sorted())")
+        let edited = after.first { $0.key.hasSuffix("First Note.md") }?.value ?? ""
+        XCTAssertTrue(edited.contains("Edited after the first sync."), "edit was not picked up:\n\(edited)")
+        XCTAssertTrue(after.keys.contains { $0.hasSuffix("Work Note.md") }, "an untouched note must stay")
+    }
+
+    func test_notesViewModelReload_seesChangesMadeSinceLaunch() async throws {
+        let db = try makeFixtureDatabase()
+        let viewModel = NotesViewModel(repository: DatabaseNotesRepository(databasePath: db))
+        await viewModel.loadNotes()
+        XCTAssertEqual(viewModel.allNotes.count, 3)
+
+        try runSQLite("DELETE FROM ZNOTE WHERE Z_PK = 2;", on: db)
+        await viewModel.reload()
+
+        XCTAssertEqual(viewModel.allNotes.count, 2, "reload must re-read NoteStore, not the launch snapshot")
+    }
+
+    /// Load the library the way the GUI does, add a note to the Work folder
+    /// behind its back, then export the GUI's selection from the same session.
+    private func exportAfterNoteCreatedSinceLoad(
+        adjustSelection: (NotesViewModel) -> Void
+    ) async throws -> [String: String] {
+        let db = try makeFixtureDatabase()
+        let output = try makeOutputDirectory()
+        let repository = DatabaseNotesRepository(databasePath: db)
+        let notesViewModel = NotesViewModel(repository: repository)
+        await notesViewModel.loadNotes()
+        adjustSelection(notesViewModel)
+        let selection = notesViewModel.selectedNotes
+        let scope = notesViewModel.newNoteSelectionScope
+
+        try runSQLite("""
+        INSERT INTO ZNOTEBODY VALUES (4, 'Created after the library loaded.');
+        INSERT INTO ZNOTE VALUES (4, 727012800, 728559000, 'Late Note', 4, 2);
+        """, on: db)
+
+        let exportViewModel = ExportViewModel(repository: repository)
+        exportViewModel.configurations = ExportConfigurations.default
+        await exportViewModel.exportNotes(
+            selection, toDirectory: output, format: .markdown,
+            includeAttachments: true, newNoteScope: scope
+        )
+        assertNoExportError(exportViewModel)
+        return filesUnder(output)
+    }
+
+    func test_appExport_includesNotesCreatedSinceLoadWhenEverythingWasSelected() async throws {
+        let files = try await exportAfterNoteCreatedSinceLoad { _ in }
+        XCTAssertTrue(files.keys.contains { $0.hasSuffix("Late Note.md") },
+                      "a wholesale selection must pick up new notes: \(files.keys.sorted())")
+    }
+
+    func test_appExport_leavesNewNotesOutOfAHandPickedSelection() async throws {
+        let files = try await exportAfterNoteCreatedSinceLoad { viewModel in
+            // Deselecting the folder's only note turns it into a hand-picked
+            // selection, so the folder no longer counts as selected wholesale.
+            if let work = viewModel.allNotes.first(where: { $0.title == "Work Note" }) {
+                viewModel.toggleNote(work.id)
+            }
+        }
+        XCTAssertFalse(files.keys.contains { $0.hasSuffix("Late Note.md") }, "\(files.keys.sorted())")
+        XCTAssertFalse(files.keys.contains { $0.hasSuffix("Work Note.md") }, "\(files.keys.sorted())")
+    }
+
+    func test_appExport_newNoteInADuplicateSameNamedFolderJoinsAWholeFolderSelection() async throws {
+        // Same-named sibling folders (common with CloudKit) share one tree
+        // node that shows only the first folder's id. A note created after
+        // load in the second "Work" must still count as inside the selected
+        // folder.
+        let db = try makeFixtureDatabase()
+        try runSQLite("INSERT INTO ZSTORE VALUES (3, 'Work', 1);", on: db)
+        let output = try makeOutputDirectory()
+        let repository = DatabaseNotesRepository(databasePath: db)
+        let notesViewModel = NotesViewModel(repository: repository)
+        await notesViewModel.loadNotes()
+        // Deselect a note outside Work so the account is not selected
+        // wholesale and only the folder rule can admit the new note.
+        if let first = notesViewModel.allNotes.first(where: { $0.title == "First Note" }) {
+            notesViewModel.toggleNote(first.id)
+        }
+        let selection = notesViewModel.selectedNotes
+        let scope = notesViewModel.newNoteSelectionScope
+        XCTAssertTrue(scope.accountIds.isEmpty, "the account must not be wholly selected for this test")
+
+        try runSQLite("""
+        INSERT INTO ZNOTEBODY VALUES (4, 'Created in the duplicate Work folder.');
+        INSERT INTO ZNOTE VALUES (4, 727012800, 728559000, 'Late Note', 4, 3);
+        """, on: db)
+
+        let exportViewModel = ExportViewModel(repository: repository)
+        exportViewModel.configurations = ExportConfigurations.default
+        await exportViewModel.exportNotes(
+            selection, toDirectory: output, format: .markdown,
+            includeAttachments: true, newNoteScope: scope
+        )
+        assertNoExportError(exportViewModel)
+        let files = filesUnder(output)
+        XCTAssertTrue(files.keys.contains { $0.hasSuffix("Late Note.md") }, "\(files.keys.sorted())")
+        XCTAssertFalse(files.keys.contains { $0.hasSuffix("First Note.md") }, "\(files.keys.sorted())")
+    }
+
+    /// Forwards to a real repository, except that the note fetches for which
+    /// `isEmptyRead` returns true (by 1-based call number) come back empty,
+    /// standing in for a NoteStore read that returns nothing (TCC / WAL).
+    private final class EmptyNotesReadRepository: NotesRepository {
+        let base: DatabaseNotesRepository
+        let isEmptyRead: (Int) -> Bool
+        private(set) var noteFetches = 0
+
+        init(base: DatabaseNotesRepository, isEmptyRead: @escaping (Int) -> Bool) {
+            self.base = base
+            self.isEmptyRead = isEmptyRead
+        }
+
+        func fetchNotes(includeDeleted: Bool) async throws -> [NotesNote] {
+            noteFetches += 1
+            if isEmptyRead(noteFetches) { return [] }
+            return try await base.fetchNotes(includeDeleted: includeDeleted)
+        }
+        func fetchAccounts() async throws -> [NotesAccount] { try await base.fetchAccounts() }
+        func fetchFolders() async throws -> [NotesFolder] { try await base.fetchFolders() }
+        func fetchAttachment(id: String) async throws -> Data { try await base.fetchAttachment(id: id) }
+        func fetchAttachmentFilename(id: String) async -> String? { await base.fetchAttachmentFilename(id: id) }
+        func fetchGalleryChildren(galleryId: String, accountId: String?) async throws -> [GalleryChild] {
+            try await base.fetchGalleryChildren(galleryId: galleryId, accountId: accountId)
+        }
+        func generateHTML(forNoteId noteId: String) async throws -> String {
+            try await base.generateHTML(forNoteId: noteId)
+        }
+        func processAttachmentHTML(
+            _ html: String, attachments: [NotesAttachment], attachmentPaths: [String: String],
+            exportDirectory: String?, embedImages: Bool, linkEmbeddedImages: Bool
+        ) async -> String {
+            await base.processAttachmentHTML(
+                html, attachments: attachments, attachmentPaths: attachmentPaths,
+                exportDirectory: exportDirectory, embedImages: embedImages, linkEmbeddedImages: linkEmbeddedImages
+            )
+        }
+        func fetchHierarchy(sortBy: NoteSortOption, foldersOnTop: Bool) async throws -> NotesHierarchy {
+            try await base.fetchHierarchy(sortBy: sortBy, foldersOnTop: foldersOnTop)
+        }
+        func invalidateCache() { base.invalidateCache() }
+    }
+
+    func test_appSync_emptyLibraryReadAtExportExportsTheSelectionAndPrunesNothing() async throws {
+        // Regression: the pre-export refresh trusted an empty read, dropped
+        // every selected note, and reported the sync as up to date.
+        let db = try makeFixtureDatabase()
+        let output = try makeOutputDirectory()
+        let base = DatabaseNotesRepository(databasePath: db)
+        var configs = ExportConfigurations.default
+        configs.incrementalSync = true
+
+        let selection = try await base.fetchNotes(includeDeleted: false)
+        let first = ExportViewModel(repository: base)
+        first.configurations = configs
+        await first.exportNotes(selection, toDirectory: output, format: .markdown, includeAttachments: true)
+        assertNoExportError(first)
+        let before = filesUnder(output)
+
+        // Edit one note so the sync has something to write.
+        try runSQLite("""
+        UPDATE ZNOTEBODY SET ZCONTENT = 'Edited before the empty read.' WHERE Z_PK = 1;
+        UPDATE ZNOTE SET ZMODIFICATIONDATE = 728600000 WHERE Z_PK = 1;
+        """, on: db)
+        base.invalidateCache()
+        let edited = try await base.fetchNotes(includeDeleted: false)
+
+        let flaky = EmptyNotesReadRepository(base: base, isEmptyRead: { _ in true })
+        let second = ExportViewModel(repository: flaky)
+        second.configurations = configs
+        await second.exportNotes(edited, toDirectory: output, format: .markdown, includeAttachments: true)
+        assertNoExportError(second)
+        let after = filesUnder(output)
+
+        XCTAssertGreaterThan(flaky.noteFetches, 1, "an empty read must be retried before it is trusted")
+        XCTAssertEqual(Set(after.keys), Set(before.keys), "an empty read must not prune anything")
+        let firstNote = after.first { $0.key.hasSuffix("First Note.md") }?.value ?? ""
+        XCTAssertTrue(firstNote.contains("Edited before the empty read."),
+                      "the loaded selection must still be exported:\n\(firstNote)")
+    }
+
+    func test_appExport_emptyFirstReadAtExportIsRetried() async throws {
+        let db = try makeFixtureDatabase()
+        let output = try makeOutputDirectory()
+        let base = DatabaseNotesRepository(databasePath: db)
+        let selection = try await base.fetchNotes(includeDeleted: false)
+        try runSQLite("DELETE FROM ZNOTE WHERE Z_PK = 2;", on: db)
+
+        // Only the first fetch comes back empty. The retry sees the real
+        // library, so the note deleted since load is still dropped.
+        let flaky = EmptyNotesReadRepository(base: base, isEmptyRead: { $0 == 1 })
+        let viewModel = ExportViewModel(repository: flaky)
+        viewModel.configurations = ExportConfigurations.default
+        await viewModel.exportNotes(selection, toDirectory: output, format: .markdown, includeAttachments: true)
+        assertNoExportError(viewModel)
+        let files = filesUnder(output)
+
+        XCTAssertEqual(flaky.noteFetches, 2)
+        XCTAssertTrue(files.keys.contains { $0.hasSuffix("First Note.md") }, "\(files.keys.sorted())")
+        XCTAssertFalse(files.keys.contains { $0.hasSuffix("Second Note & Friends.md") }, "\(files.keys.sorted())")
+    }
+
+    func test_sync_newNoteWithAnExportedTitleDoesNotOverwriteIt() async throws {
+        // Regression: in sync mode a new note titled like an unchanged,
+        // already exported note took that note's filename and overwrote it.
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+        let sync = { (c: inout ExportConfigurations) in c.incrementalSync = true }
+
+        try await exportViaApp(format: .markdown, db: db, to: appOut, configure: sync)
+        try await exportViaCLI(format: .markdown, db: db, to: cliOut, configure: sync)
+
+        try runSQLite("""
+        INSERT INTO ZNOTEBODY VALUES (4, 'A newer note that reuses the title.');
+        INSERT INTO ZNOTE VALUES (4, 727012800, 728600000, 'First Note', 4, 1);
+        """, on: db)
+
+        try await exportViaApp(format: .markdown, db: db, to: appOut, configure: sync)
+        try await exportViaCLI(format: .markdown, db: db, to: cliOut, configure: sync)
+
+        for (engine, output) in [("app", appOut), ("cli", cliOut)] {
+            let files = filesUnder(output)
+            let originals = files.filter { $0.key.hasSuffix("/First Note.md") }
+            let copies = files.filter { $0.key.hasSuffix("/First Note (2).md") }
+            XCTAssertEqual(originals.count, 1, "\(engine): \(files.keys.sorted())")
+            XCTAssertEqual(copies.count, 1, "\(engine): \(files.keys.sorted())")
+            XCTAssertTrue(originals.values.first?.contains("ampersand") ?? false,
+                          "\(engine): the original note's file was overwritten")
+            XCTAssertTrue(copies.values.first?.contains("reuses the title") ?? false, "\(engine)")
+        }
+    }
+
+    /// Both engines must hand the DOCX settings to the writer. The packaged
+    /// structure test above compares member names only, so it cannot see a
+    /// front end that forgets to pass the configuration.
+    func test_appAndCLIApplyTheSameDOCXTypography() async throws {
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+        let typography: (inout ExportConfigurations) -> Void = {
+            $0.docx = DOCXConfiguration(fontFamily: .arial, fontSizePoints: 9)
+        }
+
+        try await exportViaApp(format: .docx, db: db, to: appOut, configure: typography)
+        try await exportViaCLI(format: .docx, db: db, to: cliOut, configure: typography)
+
+        let appFiles = Set(filesUnder(appOut).keys).filter { $0.hasSuffix(".docx") }
+        let cliFiles = Set(filesUnder(cliOut).keys).filter { $0.hasSuffix(".docx") }
+        XCTAssertFalse(appFiles.isEmpty, "the app wrote no .docx files")
+        XCTAssertEqual(appFiles, cliFiles)
+
+        for relative in appFiles.sorted() {
+            let appStyles = try XCTUnwrap(
+                zipMember("word/styles.xml", at: appOut.appendingPathComponent(relative)),
+                "\(relative): app output has no word/styles.xml")
+            let cliStyles = try XCTUnwrap(
+                zipMember("word/styles.xml", at: cliOut.appendingPathComponent(relative)),
+                "\(relative): CLI output has no word/styles.xml")
+            XCTAssertEqual(appStyles, cliStyles, "\(relative): styles.xml differs between app and CLI")
+
+            let text = String(decoding: appStyles, as: UTF8.self)
+            XCTAssertTrue(text.contains(#"w:ascii="Arial""#), "\(relative): app ignored the DOCX font")
+            XCTAssertTrue(text.contains(#"<w:sz w:val="18"/>"#), "\(relative): app ignored the DOCX size")
+        }
+    }
+
+    /// One member of a zip container, or nil if it is missing.
+    private func zipMember(_ name: String, at url: URL) -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        process.arguments = ["-p", url.path, name]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, !data.isEmpty else { return nil }
+        return data
+    }
+
     /// The names of the files inside a zip container, or empty if it is not one.
     private func zipMembers(at url: URL) -> Set<String> {
         let process = Process()

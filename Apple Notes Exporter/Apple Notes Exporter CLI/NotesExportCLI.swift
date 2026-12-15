@@ -53,7 +53,7 @@ struct Main {
 struct NotesExportCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "notes-export",
-        abstract: "Bulk export Apple Notes to 18 formats, from the terminal.",
+        abstract: "Bulk export Apple Notes to \(ExportFormat.allCases.count) formats, from the terminal.",
         discussion: """
         Headless companion to the Apple Notes Exporter macOS app. Reads the
         local Notes database directly (no AppleScript, no UI), and supports

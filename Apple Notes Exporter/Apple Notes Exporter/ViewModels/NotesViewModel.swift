@@ -23,6 +23,9 @@ import OSLog
 
 // MARK: - Notes ViewModel
 
+/// UserDefaults key for `NotesViewModel.includeRecentlyDeleted`.
+let includeRecentlyDeletedDefaultsKey = "includeRecentlyDeleted"
+
 @MainActor
 class NotesViewModel: ObservableObject {
     // MARK: - Published Properties
@@ -34,6 +37,18 @@ class NotesViewModel: ObservableObject {
     // Sorting and display preferences
     @Published var sortOption: NoteSortOption = .dateModified
     @Published var foldersOnTop: Bool = true
+
+    /// Load Recently Deleted notes too (notes marked for deletion, and notes
+    /// in the Recently Deleted folder or another folder Notes does not show).
+    /// They appear under a "Recently Deleted" folder in each account and
+    /// export there. Off by default, like --include-deleted in the CLI.
+    /// Changing it takes effect on the next load.
+    @Published var includeRecentlyDeleted: Bool =
+        UserDefaults.standard.bool(forKey: includeRecentlyDeletedDefaultsKey) {
+        didSet {
+            UserDefaults.standard.set(includeRecentlyDeleted, forKey: includeRecentlyDeletedDefaultsKey)
+        }
+    }
 
     // Computed properties for UI
     var selectedCount: Int {
@@ -77,11 +92,12 @@ class NotesViewModel: ObservableObject {
     func loadNotes() async {
         loadingState = .loading(message: "Loading notes from database...")
 
+        let includeDeleted = includeRecentlyDeleted
         do {
             // Fetch raw data from repository
             async let accountsTask = repository.fetchAccounts()
             async let foldersTask = repository.fetchFolders()
-            async let notesTask = repository.fetchNotes()
+            async let notesTask = repository.fetchNotes(includeDeleted: includeDeleted)
 
             var (accounts, folders, notes) = try await (accountsTask, foldersTask, notesTask)
 
@@ -94,7 +110,7 @@ class NotesViewModel: ObservableObject {
                     Logger.noteQuery.info("Retrying NoteStore read (attempt \(attempt + 1))")
                     async let a = repository.fetchAccounts()
                     async let f = repository.fetchFolders()
-                    async let n = repository.fetchNotes()
+                    async let n = repository.fetchNotes(includeDeleted: includeDeleted)
                     (accounts, folders, notes) = try await (a, f, n)
                     if !accounts.isEmpty && !(notes.isEmpty && folders.isEmpty) { break }
                 }
@@ -150,7 +166,50 @@ class NotesViewModel: ObservableObject {
     /// Reload notes from database (useful after permissions granted)
     func reload() async {
         selectionState.clearAll()
+        // The repository keeps one NoteStore snapshot for its lifetime. Without
+        // dropping it, a reload re-reads that same old copy and never shows
+        // anything changed in Apple Notes since the app launched.
+        repository.invalidateCache()
         await loadNotes()
+    }
+
+    /// The parts of the current selection that were made wholesale (the whole
+    /// library, an account, or a folder), for an export to pick up notes
+    /// created after the library loaded. A folder counts only while every note
+    /// and subfolder under it is still selected, so deselecting one note turns
+    /// the folder back into a hand-picked set.
+    var newNoteSelectionScope: NewNoteSelectionScope {
+        var folderIds: Set<String> = []
+        var accountIds: Set<String> = []
+
+        func fullySelected(_ node: NotesHierarchy.FolderNode) -> Bool {
+            // Evaluate every child so nested fully selected folders are
+            // recorded even when a sibling is not.
+            let childResults = node.subfolders.map { fullySelected($0) }
+            let notesSelected = node.notes.allSatisfy { selectionState.isNoteSelected($0.id) }
+            let isEmpty = node.notes.isEmpty && node.subfolders.isEmpty
+            let selected = isEmpty
+                ? selectionState.isFolderSelected(node.folder.id, in: hierarchy)
+                : (notesSelected && !childResults.contains(false))
+            // Record every folder merged into this node, not just the one it
+            // displays, so a new note in any same-named duplicate is covered.
+            if selected { folderIds.formUnion(node.allFolderIds) }
+            return selected
+        }
+
+        for account in hierarchy.accounts {
+            let results = account.folders.map { fullySelected($0) }
+            if !results.isEmpty && !results.contains(false) {
+                accountIds.insert(account.account.id)
+            }
+        }
+
+        var known = Set(rawNotes.map(\.id))
+        known.formUnion(allNotes.map(\.id))
+        let knownAccountIds = Set(hierarchy.accounts.map(\.account.id))
+            .subtracting([NotesHierarchy.unknownAccountNodeId])
+        return NewNoteSelectionScope(knownNoteIds: known, folderIds: folderIds, accountIds: accountIds,
+                                     knownAccountIds: knownAccountIds)
     }
 
     // MARK: - Selection Management

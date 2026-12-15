@@ -38,13 +38,17 @@ enum MCPToolHandlers {
         ),
         Tool(
             name: "list_folders",
-            description: "List Apple Notes folders, optionally filtered by account.",
+            description: "List Apple Notes folders, optionally filtered by account. Folders Apple Notes does not show (deleted folders, folders inside one, folders of a deleted account, and the Recently Deleted folder) are left out unless include_hidden is set.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "account": .object([
                         "type": .string("string"),
                         "description": .string("Account name filter (partial match, case-insensitive).")
+                    ]),
+                    "include_hidden": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Also list folders Apple Notes does not show, with hidden and hiddenReasons for each folder.")
                     ])
                 ])
             ])
@@ -58,7 +62,7 @@ enum MCPToolHandlers {
                     "account": .object(["type": .string("string"),
                         "description": .string("Account name filter (partial match).")]),
                     "folder": .object(["type": .string("string"),
-                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders.")]),
+                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders. The id of a hidden folder (list_folders with include_hidden) needs include_deleted.")]),
                     "folder_contains": .object(["type": .string("boolean"),
                         "description": .string("Treat folder as a substring instead of an exact name.")]),
                     "no_subfolders": .object(["type": .string("boolean"),
@@ -91,7 +95,7 @@ enum MCPToolHandlers {
                         "description": .string("Note id, as returned by list_notes.")]),
                     "format": .object([
                         "type": .string("string"),
-                        "description": .string("Rendering for the note body (default: markdown). Packaged formats are not available here because they are binary."),
+                        "description": .string("Rendering for the note body (default: markdown). Packaged formats are not available here because they are binary. anytype front matter carries only the dates here, since no folder or account is passed."),
                         // Derived: a format added later appears here without
                         // anyone remembering to edit a second list.
                         "enum": .array(ExportFormat.allCases
@@ -106,7 +110,7 @@ enum MCPToolHandlers {
         ),
         Tool(
             name: "export_notes",
-            description: "Export notes to files. Supports 18 formats including html, pdf, markdown, docx, epub, json. PDF uses headless WebKit.",
+            description: "Export notes to files. Supports \(ExportFormat.allCases.count) formats including html, pdf, markdown, docx, epub, json, anytype. PDF uses headless WebKit.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -122,7 +126,7 @@ enum MCPToolHandlers {
                     "account": .object(["type": .string("string"),
                         "description": .string("Account name filter (partial match).")]),
                     "folder": .object(["type": .string("string"),
-                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders.")]),
+                        "description": .string("Folder name (exact, case-insensitive) or id. Comma-separate several. Includes subfolders. The id of a hidden folder (list_folders with include_hidden) needs include_deleted.")]),
                     "folder_contains": .object(["type": .string("boolean"),
                         "description": .string("Treat folder as a substring instead of an exact name.")]),
                     "no_subfolders": .object(["type": .string("boolean"),
@@ -154,13 +158,24 @@ enum MCPToolHandlers {
                     ]),
                     "font_size": .object(["type": .string("number"),
                         "description": .string("Font size in points (default: 14).")]),
+                    "docx_font": .object([
+                        "type": .string("string"),
+                        "description": .string("Body font for docx output (default: calibri). Unknown values are rejected."),
+                        "enum": .array(DOCXConfiguration.FontFamily.allCases.map { .string($0.cliToken) })
+                    ]),
+                    "docx_font_size": .object([
+                        "type": .string("number"),
+                        "description": .string("Body font size in points for docx output (default: 11). Headings scale with it."),
+                        "minimum": .double(DOCXConfiguration.sizeRange.lowerBound),
+                        "maximum": .double(DOCXConfiguration.sizeRange.upperBound)
+                    ]),
                     "date_format": .object([
                         "type": .string("string"),
                         "description": .string("Date format for the filename prefix. Only used with add_date_prefix."),
                         "enum": .array([.string("iso"), .string("us"), .string("eu")])
                     ]),
                     "concatenate": .object(["type": .string("boolean"),
-                        "description": .string("Join every note into a single file. 'output' may name that file, or a directory to receive \"Exported Notes.<ext>\". Not available for the packaged formats (pdf, docx, odt, epub), and not compatible with incremental.")]),
+                        "description": .string("Join every note into a single file. 'output' may name that file, or a directory to receive \"Exported Notes.<ext>\". Not available for \(ExportFormat.allCases.filter { !$0.supportsConcatenation }.map(\.cliToken).joined(separator: ", ")), and not compatible with incremental.")]),
                     "tar": .object(["type": .string("boolean"),
                         "description": .string("Deliver the export as one .tar. Same as zip but uncompressed; file dates are preserved either way.")]),
                     "zip": .object(["type": .string("boolean"),
@@ -228,14 +243,22 @@ enum MCPToolHandlers {
 
     private static func handleListFolders(args: [String: Value]) async throws -> CallTool.Result {
         let engine = CLIExportEngine()
+        let includeHidden = args["include_hidden"]?.boolValue ?? false
         async let allAccounts = engine.fetchAccounts()
-        async let allFolders  = engine.fetchFolders()
-        let (accounts, folders) = try await (allAccounts, allFolders)
+        let accounts = try await allAccounts
+        // Same sources as list-folders: the shown folders, or with
+        // include_hidden every folder with the reasons it is hidden.
+        let records: [FolderVisibilityRecord]
+        if includeHidden {
+            records = try await engine.fetchFolderVisibility().records
+        } else {
+            records = try await engine.fetchFolders().map { FolderVisibilityRecord(folder: $0) }
+        }
 
-        var filtered = folders
+        var filtered = records
         if let accountFilter = args["account"]?.stringValue?.lowercased() {
             let matchingIds = accounts.filter { $0.name.lowercased().contains(accountFilter) }.map { $0.id }
-            filtered = filtered.filter { matchingIds.contains($0.accountId) }
+            filtered = filtered.filter { matchingIds.contains($0.folder.accountId) }
         }
 
         struct FolderDTO: Encodable {
@@ -244,13 +267,20 @@ enum MCPToolHandlers {
             let parentId: String?
             let accountId: String
             let accountName: String
+            // Only present with include_hidden, so the default response keeps
+            // its existing shape.
+            let hidden: Bool?
+            let hiddenReasons: [String]?
         }
         struct Response: Encodable { let folders: [FolderDTO]; let count: Int }
         
         let accountLookup = Swift.Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.name) })
-        let dtos = filtered.map {
-            FolderDTO(id: $0.id, name: $0.name, parentId: $0.parentId,
-                      accountId: $0.accountId, accountName: accountLookup[$0.accountId] ?? "")
+        let dtos = filtered.map { record -> FolderDTO in
+            let folder = record.folder
+            return FolderDTO(id: folder.id, name: folder.name, parentId: folder.parentId,
+                             accountId: folder.accountId, accountName: accountLookup[folder.accountId] ?? "",
+                             hidden: includeHidden ? record.isHidden : nil,
+                             hiddenReasons: includeHidden ? record.hiddenReason.names : nil)
         }
         return jsonText(Response(folders: dtos, count: dtos.count))
     }
@@ -266,14 +296,24 @@ enum MCPToolHandlers {
         async let allNotes    = engine.fetchNotes(includeDeleted: includeDeleted || parseListArgument(folderFilter).contains { isRecentlyDeletedFolderName($0) })
         let (accounts, folders, notes) = try await (allAccounts, allFolders, allNotes)
 
+        let folderTokens = folderFilter.map { [$0] } ?? []
+        let matchContains = args["folder_contains"]?.boolValue ?? false
+        let hiddenFolders: [NotesFolder]
+        switch await resolveFolderFilters(folderTokens, folders: folders, matchContains: matchContains,
+                                          includeDeleted: includeDeleted, engine: engine) {
+        case .failure(let error): return errorText(error.message)
+        case .success(let hidden): hiddenFolders = hidden
+        }
+
         var filtered = applyNoteSelection(
             notes: notes,
             folders: folders,
-            folderFilters: folderFilter.map { [$0] } ?? [],
-            matchContains: args["folder_contains"]?.boolValue ?? false,
+            folderFilters: folderTokens,
+            matchContains: matchContains,
             includeSubfolders: !(args["no_subfolders"]?.boolValue ?? false),
             includeDeleted: includeDeleted,
-            noteIds: []
+            noteIds: [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountFilter = args["account"]?.stringValue?.lowercased() {
@@ -299,7 +339,8 @@ enum MCPToolHandlers {
 
         let includeContent = args["include_content"]?.boolValue ?? false
         let accountLookup = Swift.Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.name) })
-        let folderLookup  = Swift.Dictionary(uniqueKeysWithValues: folders.map  { ($0.id, $0.name) })
+        var folderLookup: [String: NotesFolder] = [:]
+        for folder in folders { folderLookup[folder.id] = folder }
 
         struct NoteDTO: Encodable {
             let id: String
@@ -321,7 +362,7 @@ enum MCPToolHandlers {
         let dtos = filtered.map {
             NoteDTO(
                 id: $0.id, title: $0.title,
-                folderId: $0.folderId, folderName: folderLookup[$0.folderId] ?? "",
+                folderId: $0.folderId, folderName: listedFolderName(for: $0, folderLookup: folderLookup) ?? "",
                 accountId: $0.accountId, accountName: accountLookup[$0.accountId] ?? "",
                 creationDate: $0.creationDate, modificationDate: $0.modificationDate,
                 attachmentCount: $0.attachments.count,
@@ -329,6 +370,39 @@ enum MCPToolHandlers {
             )
         }
         return jsonText(Response(notes: dtos, count: dtos.count))
+    }
+
+    // MARK: - Folder filters
+
+    struct FolderFilterError: Error { let message: String }
+
+    /// Check a folder filter the way the CLI does: a filter matching no folder
+    /// fails instead of widening to the whole library, and the id of a hidden
+    /// folder is accepted only with include_deleted. On success, returns the
+    /// hidden folders the selection may use.
+    private static func resolveFolderFilters(
+        _ tokens: [String],
+        folders: [NotesFolder],
+        matchContains: Bool,
+        includeDeleted: Bool,
+        engine: CLIExportEngine
+    ) async -> Swift.Result<[NotesFolder], FolderFilterError> {
+        guard !parseListArgument(tokens).isEmpty else { return .success([]) }
+        let hiddenFolders = (try? await engine.fetchFolderVisibility())?.hiddenFolders ?? []
+        let unmatched = unmatchedFolderFilters(
+            filters: tokens, folders: folders, matchContains: matchContains, hiddenFolders: hiddenFolders)
+        if !unmatched.isEmpty {
+            let missing = unmatched.map { "'\($0)'" }.joined(separator: ", ")
+            return .failure(FolderFilterError(message:
+                "No folder matches \(missing). 'folder' takes an exact folder name or id; set folder_contains for a substring match, or call list_folders to see what is available."))
+        }
+        let wantsTrash = parseListArgument(tokens).contains { isRecentlyDeletedFolderName($0) }
+        let hidden = hiddenFolderFilters(
+            filters: tokens, folders: folders, hiddenFolders: hiddenFolders, matchContains: matchContains)
+        if !hidden.isEmpty && !includeDeleted && !wantsTrash {
+            return .failure(FolderFilterError(message: hiddenFolderFilterMessage(hidden, remedy: "Set include_deleted")))
+        }
+        return .success(hiddenFolders)
     }
 
     // MARK: - export_notes
@@ -339,7 +413,7 @@ enum MCPToolHandlers {
         }
         guard let formatStr = args["format"]?.stringValue,
               let exportFormat = ExportFormat(cliString: formatStr) else {
-            return errorText("Missing or invalid 'format'. Valid values: html, pdf, markdown, rtf, txt, tex, json, jsonl, xml, csv, opml, org, rst, adoc, docx, odt, epub, enex.")
+            return errorText("Missing or invalid 'format'. Valid values: \(ExportFormat.advertisedTokens).")
         }
 
         let outputURL = URL(fileURLWithPath: (outputStr as NSString).expandingTildeInPath).standardizedFileURL
@@ -373,8 +447,25 @@ enum MCPToolHandlers {
                 return errorText("'output' ends in .\(ext) but the format is \(exportFormat.rawValue). Name it .\(exportFormat.fileExtension), or pass a directory to get \(concatenatedFileBaseName).\(exportFormat.fileExtension) inside it.")
             }
         }
-        if (args["concatenate"]?.boolValue ?? false) && !exportFormat.supportsConcatenation {
-            return errorText("'concatenate' is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure, so there is nothing to join.")
+        if (args["concatenate"]?.boolValue ?? false), let reason = exportFormat.concatenationUnavailableReason {
+            return errorText("'concatenate' is not available for \(exportFormat.cliToken): \(reason)")
+        }
+
+        // DOCX typography. Unlike font_family, which silently falls through on
+        // an unknown value, these are rejected the same way the CLI rejects
+        // them, and before anything is written to disk.
+        var docxConfig = DOCXConfiguration.defaultConfiguration
+        let docxFontArg = args["docx_font"]
+        let docxSizeArg = args["docx_font_size"]
+        if let docxFontArg, docxFontArg.stringValue == nil {
+            return errorText("'docx_font' must be a string. Valid fonts: \(DOCXConfiguration.FontFamily.advertisedTokens).")
+        }
+        let docxSize = docxSizeArg.flatMap { $0.doubleValue ?? $0.intValue.map(Double.init) }
+        if docxSizeArg != nil && docxSize == nil {
+            return errorText("'docx_font_size' must be a number.")
+        }
+        if let message = docxConfig.apply(font: docxFontArg?.stringValue, size: docxSize) {
+            return errorText(message)
         }
 
         // With zip the export is staged in a folder beside the archive and the
@@ -440,6 +531,8 @@ enum MCPToolHandlers {
             )
         }
 
+        configs.docx = docxConfig
+
         if let htmlIndexes = args["html_indexes"]?.boolValue {
             configs.html.writeFolderIndexes = htmlIndexes
         }
@@ -463,14 +556,25 @@ enum MCPToolHandlers {
             return errorText("Cannot read the Notes database. Grant Full Disk Access to the process running this MCP server in System Settings → Privacy & Security → Full Disk Access.")
         }
 
+        let folderTokens = args["folder"]?.stringValue.map { [$0] } ?? []
+        let matchContains = args["folder_contains"]?.boolValue ?? false
+        let includeDeleted = args["include_deleted"]?.boolValue ?? false
+        let hiddenFolders: [NotesFolder]
+        switch await resolveFolderFilters(folderTokens, folders: folders, matchContains: matchContains,
+                                          includeDeleted: includeDeleted, engine: engine) {
+        case .failure(let error): return errorText(error.message)
+        case .success(let hidden): hiddenFolders = hidden
+        }
+
         var filtered = applyNoteSelection(
             notes: allNotes,
             folders: folders,
-            folderFilters: args["folder"]?.stringValue.map { [$0] } ?? [],
-            matchContains: args["folder_contains"]?.boolValue ?? false,
+            folderFilters: folderTokens,
+            matchContains: matchContains,
             includeSubfolders: !(args["no_subfolders"]?.boolValue ?? false),
-            includeDeleted: args["include_deleted"]?.boolValue ?? false,
-            noteIds: args["notes"]?.stringValue.map { [$0] } ?? []
+            includeDeleted: includeDeleted,
+            noteIds: args["notes"]?.stringValue.map { [$0] } ?? [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountFilter = args["account"]?.stringValue?.lowercased() {
@@ -494,13 +598,14 @@ enum MCPToolHandlers {
                 let skipped: Int
                 let failed: Int
                 let failedAttachments: Int
+                let pruned: Int
                 let outputDirectory: String
                 let format: String
                 let durationSeconds: Double
                 let message: String
             }
             return jsonText(EmptyResult(
-                success: true, exported: 0, skipped: 0, failed: 0, failedAttachments: 0,
+                success: true, exported: 0, skipped: 0, failed: 0, failedAttachments: 0, pruned: 0,
                 outputDirectory: outputURL.path, format: exportFormat.fileExtension,
                 durationSeconds: 0.0, message: "No notes matched the specified criteria."
             ))
@@ -531,6 +636,7 @@ enum MCPToolHandlers {
                 skipped: result.skipped,
                 failed: result.failed,
                 failedAttachments: result.failedAttachments,
+                pruned: result.pruned,
                 outputDirectory: archiveURL.path,
                 format: result.format,
                 durationSeconds: result.durationSeconds
@@ -552,7 +658,7 @@ enum MCPToolHandlers {
         }
         let formatStr = args["format"]?.stringValue ?? "markdown"
         guard let format = ExportFormat(cliString: formatStr) else {
-            return errorText("Invalid 'format'. Valid values: markdown, html, txt, tex, rtf, json, jsonl, xml, csv, opml, org, rst, adoc, enex.")
+            return errorText("Invalid 'format'. Valid values: \(ExportFormat.allCases.filter { !$0.isBinaryFormat }.map(\.cliToken).joined(separator: ", ")).")
         }
         guard !format.isBinaryFormat else {
             return errorText("'\(formatStr)' is a packaged binary format and cannot be returned as text. Use export_notes to write one to disk.")

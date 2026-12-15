@@ -76,6 +76,7 @@ extension ExportFormat {
         switch cliString.lowercased() {
         case "html":                 self = .html
         case "md", "markdown":       self = .markdown
+        case "anytype":             self = .anytype
         case "rtf":                  self = .rtf
         case "txt", "text":          self = .txt
         case "tex", "latex":         self = .tex

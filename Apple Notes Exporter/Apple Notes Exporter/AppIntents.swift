@@ -32,6 +32,7 @@ enum ExportFormatOption: String, AppEnum {
     case pdfVector = "PDFVECTOR"
     case tex = "TEX"
     case markdown = "MD"
+    case anytype = "ANYTYPE"
     case rtf = "RTF"
     case txt = "TXT"
     case json = "JSON"
@@ -55,6 +56,7 @@ enum ExportFormatOption: String, AppEnum {
         .pdfVector: "Vector PDF",
         .tex: "LaTeX",
         .markdown: "Markdown",
+        .anytype: "Anytype",
         .rtf: "RTF",
         .txt: "Plain Text",
         .json: "JSON",
@@ -177,7 +179,7 @@ struct ExportNotesIntent: AppIntent {
     @Parameter(title: "Tar Archive", description: "Deliver the export as a single .tar. Cannot be combined with Incremental Sync.", default: false)
     var tarOutput: Bool
 
-    @Parameter(title: "Single File", description: "Join every note into one file. Not available for PDF, DOCX, ODT or EPUB.", default: false)
+    @Parameter(title: "Single File", description: "Join every note into one file. Not available for PDF, Vector PDF, DOCX, ODT, EPUB or Anytype.", default: false)
     var concatenate: Bool
 
     @Parameter(title: "Incremental Sync", description: "Only export notes that are new or changed since the last export to this folder.", default: false)
@@ -246,8 +248,8 @@ struct ExportNotesIntent: AppIntent {
         if archiveFormat != nil && incremental {
             return .result(value: "An archive cannot be combined with Incremental Sync: the sync manifest has to persist in a folder between runs.")
         }
-        if concatenate && !exportFormat.supportsConcatenation {
-            return .result(value: "Single File is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure.")
+        if concatenate, let reason = exportFormat.concatenationUnavailableReason {
+            return .result(value: "Single File is not available for \(exportFormat.displayName): \(reason)")
         }
 
         let destinationURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath).standardizedFileURL
@@ -307,12 +309,21 @@ struct ExportNotesIntent: AppIntent {
         let folders = try await engine.fetchFolders()
         let allNotes = try await engine.fetchNotes(includeDeleted: wantsTrash)
 
+        let hiddenFolders = folderTokens.isEmpty
+            ? []
+            : ((try? await engine.fetchFolderVisibility())?.hiddenFolders ?? [])
         let unmatched = unmatchedFolderFilters(
-            filters: folderTokens, folders: folders, matchContains: folderContains
+            filters: folderTokens, folders: folders, matchContains: folderContains,
+            hiddenFolders: hiddenFolders
         )
         if !unmatched.isEmpty {
             let names = folders.map(\.name).sorted().joined(separator: ", ")
             return .result(value: "No folder matches \(unmatched.joined(separator: ", ")). Available folders: \(names)")
+        }
+        let hiddenRequested = hiddenFolderFilters(
+            filters: folderTokens, folders: folders, hiddenFolders: hiddenFolders, matchContains: folderContains)
+        if !hiddenRequested.isEmpty && !wantsTrash {
+            return .result(value: hiddenFolderFilterMessage(hiddenRequested, remedy: "Turn on Include Recently Deleted"))
         }
 
         var filtered = applyNoteSelection(
@@ -322,7 +333,8 @@ struct ExportNotesIntent: AppIntent {
             matchContains: folderContains,
             includeSubfolders: includeSubfolders,
             includeDeleted: wantsTrash,
-            noteIds: noteIDs ?? []
+            noteIds: noteIDs ?? [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountName = accountFilter, !accountName.isEmpty {
@@ -371,6 +383,7 @@ struct ExportNotesIntent: AppIntent {
             var summary = "\(result.exported) notes exported as \(exportFormat.rawValue) to \(destination)."
             if result.skipped > 0 { summary += " \(result.skipped) unchanged." }
             if result.failed > 0 { summary += " \(result.failed) failed." }
+            if result.pruned > 0 { summary += " \(result.pruned) removed (no longer in Notes)." }
             return .result(value: summary)
         } catch {
             if archiveURL != nil { try? FileManager.default.removeItem(at: workingURL) }
@@ -500,11 +513,20 @@ struct ListNotesIntent: AppIntent {
         let folders = try await repo.fetchFolders()
         let allNotes = try await repo.fetchNotes(includeDeleted: wantsTrash)
 
+        let hiddenFolders = folderTokens.isEmpty
+            ? []
+            : ((try? await repo.fetchFolderVisibility())?.hiddenFolders ?? [])
         let unmatched = unmatchedFolderFilters(
-            filters: folderTokens, folders: folders, matchContains: folderContains
+            filters: folderTokens, folders: folders, matchContains: folderContains,
+            hiddenFolders: hiddenFolders
         )
         if !unmatched.isEmpty {
             return .result(value: ["No folder matches \(unmatched.joined(separator: ", "))."])
+        }
+        let hiddenRequested = hiddenFolderFilters(
+            filters: folderTokens, folders: folders, hiddenFolders: hiddenFolders, matchContains: folderContains)
+        if !hiddenRequested.isEmpty && !wantsTrash {
+            return .result(value: [hiddenFolderFilterMessage(hiddenRequested, remedy: "Turn on Include Recently Deleted")])
         }
 
         var filtered = applyNoteSelection(
@@ -514,7 +536,8 @@ struct ListNotesIntent: AppIntent {
             matchContains: folderContains,
             includeSubfolders: includeSubfolders,
             includeDeleted: wantsTrash,
-            noteIds: []
+            noteIds: [],
+            hiddenFolders: hiddenFolders
         )
         if let accountName = accountFilter, !accountName.isEmpty {
             let ids = Set(accounts.filter { $0.name.localizedCaseInsensitiveContains(accountName) }.map { $0.id })
