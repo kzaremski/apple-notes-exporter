@@ -1609,6 +1609,10 @@ static ane_note *_fetch_notes_impl(ane_db *db, sqlite3_stmt *stmt,
         }
 
         ane_note *n = &notes[*count];
+        /* realloc leaves the grown tail uninitialized; start every row from
+         * zero so fields a query does not set (identifier, deletion flags on
+         * legacy stores) read as NULL or 0. */
+        memset(n, 0, sizeof(*n));
         n->pk = sqlite3_column_int64(stmt, 0);
         n->title = _strdup_col(stmt, 1);
         n->creation_date = sqlite3_column_double(stmt, 2);
@@ -1678,6 +1682,10 @@ static ane_note *_fetch_legacy_notes(ane_db *db, size_t *count)
         }
 
         ane_note *n = &notes[*count];
+        /* realloc leaves the grown tail uninitialized; start every row from
+         * zero so fields a query does not set (identifier, deletion flags on
+         * legacy stores) read as NULL or 0. */
+        memset(n, 0, sizeof(*n));
         n->pk = sqlite3_column_int64(stmt, 0);
         /*
          * Legacy query column order:
@@ -1709,6 +1717,9 @@ static ane_note *_fetch_legacy_notes(ane_db *db, size_t *count)
         n->is_password_protected = 0;
         n->is_pinned = 0;
         n->is_legacy = 1;
+        n->identifier = NULL;
+        n->marked_for_deletion = 0;
+        n->in_hidden_folder = 0;
 
         /* Legacy columns: 5=ZFOLDER (ZSTORE.Z_PK), 6=ZACCOUNT */
         n->folder_pk = (sqlite3_column_type(stmt, 5) == SQLITE_NULL)
