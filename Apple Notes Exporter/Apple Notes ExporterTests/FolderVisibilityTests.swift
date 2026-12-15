@@ -393,4 +393,168 @@ final class FolderVisibilityTests: XCTestCase {
         )
         XCTAssertEqual(trashOnly.map(\.id), ["101"])
     }
+
+    // MARK: - GUI selection refresh
+
+    func test_refreshSelection_recentlyDeletedNodeCoversNewDeletedNotes() {
+        func note(_ id: String, folder: String, deleted: Bool) -> NotesNote {
+            var note = NotesNote(
+                id: id, title: id, plaintext: "", htmlBody: nil,
+                creationDate: Date(timeIntervalSinceReferenceDate: march15),
+                modificationDate: Date(timeIntervalSinceReferenceDate: june20),
+                folderId: folder, accountId: "1", attachments: []
+            )
+            note.isDeleted = deleted
+            return note
+        }
+        let library = [
+            note("new-trashed", folder: "15", deleted: true),
+            note("new-marked-in-work", folder: "11", deleted: true),
+            note("new-live-in-work", folder: "11", deleted: false),
+        ]
+
+        // Only the account's Recently Deleted node was selected wholesale.
+        let trashNode = NewNoteSelectionScope(
+            knownNoteIds: [], folderIds: [NotesHierarchy.recentlyDeletedNodeId(forAccount: "1")], accountIds: [])
+        XCTAssertEqual(
+            Set(refreshSelection([], from: library, newNoteScope: trashNode, includeDeleted: true).map(\.id)),
+            ["new-trashed", "new-marked-in-work"],
+            "a new deleted note belongs to the Recently Deleted node, wherever it is stored")
+        XCTAssertTrue(
+            refreshSelection([], from: library, newNoteScope: trashNode, includeDeleted: false).isEmpty,
+            "without Recently Deleted included, no deleted note joins")
+
+        // Only the Work folder was selected wholesale: the GUI never shows a
+        // deleted note there, so a new one does not join through it.
+        let work = NewNoteSelectionScope(knownNoteIds: [], folderIds: ["11"], accountIds: [])
+        XCTAssertEqual(
+            refreshSelection([], from: library, newNoteScope: work, includeDeleted: true).map(\.id),
+            ["new-live-in-work"])
+    }
+
+    // MARK: - GUI and CLI parity
+
+    /// A small library: one live note and one note in the trash folder.
+    private func makeTrashLibrary() throws -> String {
+        var fixture = NoteStoreFixture()
+        fixture.addColumn("ZFOLDERTYPE")
+        fixture.addAccount(pk: 1, name: "iCloud")
+        fixture.addFolder(pk: 10, title: "Notes", account: 1,
+                          identifier: "DefaultFolder-CloudKit", extra: ["ZFOLDERTYPE": .int(0)])
+        fixture.addFolder(pk: 11, title: "Work", account: 1, extra: ["ZFOLDERTYPE": .int(0)])
+        fixture.addFolder(pk: 15, title: "Recently Deleted", account: 1,
+                          identifier: "TrashFolder-CloudKit", extra: ["ZFOLDERTYPE": .int(1)])
+        fixture.addNote(pk: 100, title: "Live", creationDate: march15, modificationDate: june20,
+                        folder: 11, account: 1, body: .blob(NoteStoreFixture.opaqueBody))
+        fixture.addNote(pk: 101, title: "Trashed", creationDate: march15, modificationDate: june20,
+                        folder: 15, account: 1, body: .blob(NoteStoreFixture.opaqueBody))
+        return try fixture.build(for: self)
+    }
+
+    private func makeOutputDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ane-out-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    /// Exported note files under `root`, as paths relative to it. The sync
+    /// manifest and other non-note files are left out.
+    private func noteFiles(under root: URL) -> Set<String> {
+        let base = root.resolvingSymlinksInPath().path
+        var files: Set<String> = []
+        let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)
+        while let url = enumerator?.nextObject() as? URL {
+            guard url.pathExtension == "md" else { continue }
+            let resolved = url.resolvingSymlinksInPath().path
+            files.insert(resolved.hasPrefix(base + "/") ? String(resolved.dropFirst(base.count + 1)) : resolved)
+        }
+        return files
+    }
+
+    @MainActor
+    private func syncViaApp(db: String, to output: URL, includeDeleted: Bool) async throws {
+        let repository = DatabaseNotesRepository(databasePath: db)
+        let viewModel = ExportViewModel(repository: repository)
+        var configs = ExportConfigurations.default
+        configs.incrementalSync = true
+        viewModel.configurations = configs
+        // The GUI's selection: everything it loaded, with or without
+        // Recently Deleted.
+        let selection = try await repository.fetchNotes(includeDeleted: includeDeleted)
+        await viewModel.exportNotes(selection, toDirectory: output, format: .markdown,
+                                    includeAttachments: true, includeDeleted: includeDeleted)
+        if case .error(let message) = viewModel.exportState {
+            XCTFail("app export failed: \(message)")
+        }
+    }
+
+    private func syncViaCLI(db: String, to output: URL, includeDeleted: Bool) async throws {
+        var configs = ExportConfigurations.default
+        configs.incrementalSync = true
+        let engine = CLIExportEngine(databasePath: db, configurations: configs)
+        // As in ExportCommand: the pool and the selection both come from
+        // fetchNotes(includeDeleted:).
+        let notes = try await engine.fetchNotes(includeDeleted: includeDeleted)
+        _ = try await engine.exportNotes(
+            notes, toDirectory: output, format: .markdown,
+            includeAttachments: true, verbose: false,
+            allKnownNoteIds: Set(notes.map(\.id)),
+            progressHandler: { _, _ in }
+        )
+    }
+
+    @MainActor
+    func test_sync_trashNotes_appAndCLIExportThenPruneAlike() async throws {
+        let db = try makeTrashLibrary()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+
+        // With Recently Deleted included, the trash note exports under
+        // <Account>/Recently Deleted, never under its stored folder.
+        try await syncViaApp(db: db, to: appOut, includeDeleted: true)
+        try await syncViaCLI(db: db, to: cliOut, includeDeleted: true)
+        let appFirst = noteFiles(under: appOut)
+        XCTAssertEqual(appFirst, noteFiles(under: cliOut))
+        XCTAssertTrue(appFirst.contains("iCloud/Work/Live.md"), "\(appFirst.sorted())")
+        XCTAssertTrue(appFirst.contains("iCloud/Recently Deleted/Trashed.md"), "\(appFirst.sorted())")
+
+        // Without it, the next sync prunes the trash note on both surfaces.
+        try await syncViaApp(db: db, to: appOut, includeDeleted: false)
+        try await syncViaCLI(db: db, to: cliOut, includeDeleted: false)
+        let appSecond = noteFiles(under: appOut)
+        XCTAssertEqual(appSecond, noteFiles(under: cliOut))
+        XCTAssertEqual(appSecond, ["iCloud/Work/Live.md"])
+    }
+
+    @MainActor
+    func test_notesViewModel_includeRecentlyDeletedShowsTrashUnderRecentlyDeleted() async throws {
+        // The toggle persists to the standard defaults; put the user's value back.
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: includeRecentlyDeletedDefaultsKey)
+        addTeardownBlock {
+            if let saved = saved {
+                defaults.set(saved, forKey: includeRecentlyDeletedDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: includeRecentlyDeletedDefaultsKey)
+            }
+        }
+
+        let viewModel = NotesViewModel(repository: DatabaseNotesRepository(databasePath: try makeTrashLibrary()))
+        viewModel.includeRecentlyDeleted = false
+        await viewModel.loadNotes()
+        XCTAssertEqual(viewModel.allNotes.map(\.id), ["100"])
+        XCTAssertFalse(viewModel.hierarchy.accounts.flatMap(\.folders).contains { $0.folder.name == recentlyDeletedFolderName },
+                       "the trash folder must not reach the tree")
+
+        viewModel.includeRecentlyDeleted = true
+        await viewModel.reload()
+        XCTAssertEqual(Set(viewModel.selectedNotes.map(\.id)), ["100", "101"])
+        let account = try XCTUnwrap(viewModel.hierarchy.accounts.first)
+        let trashNode = try XCTUnwrap(account.folders.last)
+        XCTAssertEqual(trashNode.folder.id, NotesHierarchy.recentlyDeletedNodeId(forAccount: "1"))
+        XCTAssertEqual(trashNode.notes.map(\.id), ["101"])
+        XCTAssertTrue(viewModel.newNoteSelectionScope.folderIds.contains(trashNode.folder.id))
+    }
 }
