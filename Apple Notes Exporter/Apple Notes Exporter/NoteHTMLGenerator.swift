@@ -100,32 +100,41 @@ class NoteHTMLGenerator {
 
     // MARK: - HTML Generation (from protobuf Note)
 
-    /// Generates HTML from a protobuf Note
-    private func generateHTML(from note: Note) -> String {
+    /// Generates HTML from a protobuf Note. Internal rather than private so
+    /// unit tests can feed it hand-built protobuf notes.
+    func generateHTML(from note: Note) -> String {
         var html = "<html><body>"
 
         let text = note.noteText
         var currentPos = 0
 
-        // Condense consecutive attribute runs with the same style
-        var condensedRuns: [AttributeRun] = []
+        // Condense consecutive attribute runs with the same style. Color is
+        // deliberately not part of isSameStyle: splitting runs on color would
+        // repeat every b/i/u/s/a/h1/pre wrapper at each color boundary. Instead
+        // each condensed run carries its color segments, rendered as innermost
+        // spans inside the run's single set of wrappers.
+        var condensedRuns: [(run: AttributeRun, colors: [ColorSegment])] = []
         var i = 0
         while i < note.attributeRun.count {
             let currentRun = note.attributeRun[i]
             var combinedLength = currentRun.length
+            var colors: [ColorSegment] = []
+            Self.appendColorSegment(&colors, utf16Length: Int(currentRun.length), css: Self.inlineStyle(for: currentRun))
 
             while i + 1 < note.attributeRun.count && isSameStyle(currentRun, note.attributeRun[i + 1]) {
                 i += 1
-                combinedLength += note.attributeRun[i].length
+                let nextRun = note.attributeRun[i]
+                combinedLength += nextRun.length
+                Self.appendColorSegment(&colors, utf16Length: Int(nextRun.length), css: Self.inlineStyle(for: nextRun))
             }
 
             if combinedLength != currentRun.length {
                 var mergedRun = currentRun
                 mergedRun.clearLength()
                 mergedRun.length = combinedLength
-                condensedRuns.append(mergedRun)
+                condensedRuns.append((run: mergedRun, colors: colors))
             } else {
-                condensedRuns.append(currentRun)
+                condensedRuns.append((run: currentRun, colors: colors))
             }
 
             i += 1
@@ -136,7 +145,7 @@ class NoteHTMLGenerator {
         var currentListItemHTML = ""
         var inListItem = false
 
-        for (_, run) in condensedRuns.enumerated() {
+        for (run, colors) in condensedRuns {
             let length = Int(run.length)
             let utf16View = text.utf16
             let endPos = min(currentPos + length, utf16View.count)
@@ -226,7 +235,7 @@ class NoteHTMLGenerator {
             if isListItem {
                 // segment is raw plaintext from the note; escape it unless we're
                 // about to replace it with attachment HTML below.
-                var styledText = run.hasAttachmentInfo ? segment : segment.htmlEscaped
+                var styledText = run.hasAttachmentInfo ? segment : Self.renderColoredText(segment, colors: colors)
                 var openTags: [String] = []
                 var closeTags: [String] = []
 
@@ -294,7 +303,7 @@ class NoteHTMLGenerator {
                 if run.hasAttachmentInfo {
                     renderedSegment = processAttachmentRun(run: run)
                 } else {
-                    renderedSegment = segment.htmlEscaped
+                    renderedSegment = Self.renderColoredText(segment, colors: colors)
                 }
 
                 html += openTags.joined() + renderedSegment.replacingOccurrences(of: "\n", with: "<br>") + closeTags.joined()
@@ -389,6 +398,128 @@ class NoteHTMLGenerator {
         }
 
         return altText
+    }
+
+    // MARK: - Text Color and Highlights
+
+    /// A stretch of a condensed run's text, measured in UTF-16 code units
+    /// (the unit AttributeRun.length uses), and the inline CSS it carries.
+    struct ColorSegment: Equatable {
+        var utf16Length: Int
+        var css: String?
+    }
+
+    /// Channels at or below this (out of 255) on all of R, G and B count as
+    /// near-black, and at or above `nearWhiteThreshold` as near-white. Notes
+    /// stores explicit black or white on pasted text, and emitting it would
+    /// fight the export template (or a dark-mode reader), so both are treated
+    /// as "default color" and dropped. This is a heuristic.
+    static let nearBlackThreshold = 40
+    static let nearWhiteThreshold = 235
+
+    /// Light-mode palette for the Sequoia highlight styles (emphasis_style
+    /// 1 through 5: purple, pink, orange, mint, blue). These are this
+    /// project's own approximations chosen for legibility on a white page.
+    /// They are not verified against Apple's rendering. Backgrounds use
+    /// rgba() rather than 8-digit hex, which ENML and EPUB readers handle
+    /// less reliably.
+    static let emphasisPalette: [Int32: String] = [
+        1: "color: #7A3EB1; background-color: rgba(175, 82, 222, 0.18)",
+        2: "color: #C2185B; background-color: rgba(255, 45, 85, 0.15)",
+        3: "color: #B35900; background-color: rgba(255, 149, 0, 0.20)",
+        4: "color: #00796B; background-color: rgba(0, 199, 190, 0.18)",
+        5: "color: #1565C0; background-color: rgba(0, 122, 255, 0.15)",
+    ]
+
+    /// Inline CSS for a run's font color or highlight, or nil when the run
+    /// should render in the default color. A known emphasis style wins over
+    /// an explicit font color; an unknown one is ignored.
+    static func inlineStyle(for run: AttributeRun) -> String? {
+        if run.hasAttachmentInfo { return nil }
+        if run.hasEmphasisStyle, let emphasis = emphasisPalette[run.emphasisStyle] {
+            return emphasis
+        }
+        guard run.hasColor else { return nil }
+        return cssColor(run.color)
+    }
+
+    /// `color: #RRGGBB`, or `color: rgba(...)` for translucent colors. Nil for
+    /// non-finite channels, fully transparent colors and near-black or
+    /// near-white. Channels are clamped to 0...1.
+    static func cssColor(_ color: Color) -> String? {
+        func channel(_ value: Float) -> Int? {
+            guard value.isFinite else { return nil }
+            return Int((Double(min(max(value, 0), 1)) * 255).rounded())
+        }
+        guard let r = channel(color.red), let g = channel(color.green), let b = channel(color.blue) else {
+            return nil
+        }
+
+        // A missing alpha means opaque, not transparent.
+        var alpha = 1.0
+        if color.hasAlpha {
+            guard color.alpha.isFinite else { return nil }
+            alpha = Double(min(max(color.alpha, 0), 1))
+        }
+        if alpha <= 0.01 { return nil }
+
+        if max(r, g, b) <= nearBlackThreshold || min(r, g, b) >= nearWhiteThreshold {
+            return nil
+        }
+
+        if alpha < 0.99 {
+            // String(format:) without a locale always uses "." as the separator.
+            return "color: rgba(\(r), \(g), \(b), \(String(format: "%.2f", alpha)))"
+        }
+        return String(format: "color: #%02X%02X%02X", r, g, b)
+    }
+
+    /// Append a color segment, merging it into the previous one when the CSS
+    /// is identical. Comparing the quantized CSS strings absorbs float noise.
+    static func appendColorSegment(_ segments: inout [ColorSegment], utf16Length: Int, css: String?) {
+        let length = max(utf16Length, 0)
+        if var last = segments.last, last.css == css {
+            last.utf16Length += length
+            segments[segments.count - 1] = last
+        } else {
+            segments.append(ColorSegment(utf16Length: length, css: css))
+        }
+    }
+
+    /// HTML-escape a condensed run's text, wrapping each colored stretch in
+    /// `<span style="...">`. Spans never contain a newline: the "\n" stays
+    /// outside them, so the list-item split and the "\n" to `<br>` rewrite
+    /// downstream always see balanced markup. Text with no color comes back
+    /// exactly as `segment.htmlEscaped`.
+    static func renderColoredText(_ segment: String, colors: [ColorSegment]) -> String {
+        if colors.allSatisfy({ $0.css == nil }) { return segment.htmlEscaped }
+
+        let utf16 = segment.utf16
+        let total = utf16.count
+        var result = ""
+        var offset = 0
+        for (index, color) in colors.enumerated() {
+            guard offset < total else { break }
+            // The last segment takes whatever remains, so no text is dropped
+            // if the run lengths and the text disagree.
+            let end = index == colors.count - 1 ? total : min(offset + color.utf16Length, total)
+            let start = utf16.index(utf16.startIndex, offsetBy: offset)
+            let stop = utf16.index(utf16.startIndex, offsetBy: end)
+            // A boundary inside a surrogate pair cannot be decoded. Fall back
+            // to uncolored text rather than losing characters.
+            guard let piece = String(utf16[start..<stop]) else { return segment.htmlEscaped }
+            let escaped = piece.htmlEscaped
+            if let css = color.css {
+                result += escaped
+                    .components(separatedBy: "\n")
+                    .map { $0.isEmpty ? $0 : "<span style=\"\(css)\">\($0)</span>" }
+                    .joined(separator: "\n")
+            } else {
+                result += escaped
+            }
+            offset = end
+        }
+        return result
     }
 
     // MARK: - Helpers
