@@ -179,7 +179,7 @@ struct ExportNotesIntent: AppIntent {
     @Parameter(title: "Tar Archive", description: "Deliver the export as a single .tar. Cannot be combined with Incremental Sync.", default: false)
     var tarOutput: Bool
 
-    @Parameter(title: "Single File", description: "Join every note into one file. Not available for PDF, DOCX, ODT or EPUB.", default: false)
+    @Parameter(title: "Single File", description: "Join every note into one file. Not available for PDF, Vector PDF, DOCX, ODT, EPUB or Anytype.", default: false)
     var concatenate: Bool
 
     @Parameter(title: "Incremental Sync", description: "Only export notes that are new or changed since the last export to this folder.", default: false)
