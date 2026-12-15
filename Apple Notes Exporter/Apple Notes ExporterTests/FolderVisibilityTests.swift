@@ -286,22 +286,47 @@ final class FolderVisibilityTests: XCTestCase {
         async let accounts = repository.fetchAccounts()
         async let folders = repository.fetchFolders()
         async let notes = repository.fetchNotes(includeDeleted: true)
-        let hierarchy = NotesHierarchy.build(
-            accounts: try await accounts, folders: try await folders, notes: try await notes)
+        let allAccounts = try await accounts
+        let allFolders = try await folders
+        let allNotes = try await notes
+        let hierarchy = NotesHierarchy.build(accounts: allAccounts, folders: allFolders, notes: allNotes)
 
-        XCTAssertEqual(hierarchy.accounts.map(\.account.id), [String(PK.account)])
+        XCTAssertEqual(hierarchy.accounts.map(\.account.id),
+                       [String(PK.account), NotesHierarchy.unknownAccountNodeId])
         let account = try XCTUnwrap(hierarchy.accounts.first)
         let trashNode = try XCTUnwrap(account.folders.last)
         XCTAssertEqual(trashNode.folder.id, NotesHierarchy.recentlyDeletedNodeId(forAccount: account.account.id))
         XCTAssertEqual(trashNode.folder.name, recentlyDeletedFolderName)
-        // The deleted account is not listed, so its note joins the first account,
-        // the same rule unfiled notes follow.
         XCTAssertEqual(ids(trashNode.notes, \.id), [
-            PK.trashNote, PK.grandchildNote, PK.deletedAccountNote, PK.markedNoteInLiveFolder,
+            PK.trashNote, PK.grandchildNote, PK.markedNoteInLiveFolder,
         ])
         // No deleted note shows up anywhere else.
         let elsewhere = account.folders.dropLast().flatMap { collectNotes($0) }
         XCTAssertTrue(elsewhere.allSatisfy { !$0.isDeleted })
+
+        // The deleted account is not listed. Its note sits under an Unknown
+        // Account node, the same account directory the export writes it to.
+        let unknown = try XCTUnwrap(hierarchy.accounts.last)
+        XCTAssertEqual(unknown.account.name, unknownAccountName)
+        XCTAssertEqual(unknown.folders.map(\.folder.id),
+                       [NotesHierarchy.recentlyDeletedNodeId(forAccount: NotesHierarchy.unknownAccountNodeId)])
+        let orphan = try XCTUnwrap(unknown.folders.first?.notes.first)
+        XCTAssertEqual(unknown.folders.first?.notes.count, 1)
+        XCTAssertEqual(orphan.id, String(PK.deletedAccountNote))
+
+        var accountLookup: [String: String] = [:]
+        for item in allAccounts { accountLookup[item.id] = item.name }
+        var folderLookup: [String: NotesFolder] = [:]
+        for item in allFolders { folderLookup[item.id] = item }
+        XCTAssertEqual(
+            expectedExportDirectory(for: orphan, accountLookup: accountLookup, folderLookup: folderLookup),
+            "\(unknown.account.name)/\(recentlyDeletedFolderName)")
+    }
+
+    func test_hierarchy_withoutDeletedNotes_hasNoUnknownAccountNode() async throws {
+        let repository = DatabaseNotesRepository(databasePath: try makeLibrary())
+        let hierarchy = try await repository.fetchHierarchy(sortBy: .name, foldersOnTop: true)
+        XCTAssertFalse(hierarchy.accounts.contains { $0.account.id == NotesHierarchy.unknownAccountNodeId })
     }
 
     private func collectNotes(_ node: NotesHierarchy.FolderNode) -> [NotesNote] {
@@ -423,6 +448,28 @@ final class FolderVisibilityTests: XCTestCase {
         XCTAssertTrue(
             refreshSelection([], from: library, newNoteScope: trashNode, includeDeleted: false).isEmpty,
             "without Recently Deleted included, no deleted note joins")
+
+        // A new deleted note of an unlisted account is shown under the
+        // Unknown Account node, so that node covers it, not account 1's.
+        let orphan = NotesNote(
+            id: "new-orphan", title: "new-orphan", plaintext: "", htmlBody: nil,
+            creationDate: Date(timeIntervalSinceReferenceDate: march15),
+            modificationDate: Date(timeIntervalSinceReferenceDate: june20),
+            folderId: "17", accountId: "2", attachments: [], isDeleted: true
+        )
+        let unknownTrash = NewNoteSelectionScope(
+            knownNoteIds: [],
+            folderIds: [NotesHierarchy.recentlyDeletedNodeId(forAccount: NotesHierarchy.unknownAccountNodeId)],
+            accountIds: [], knownAccountIds: ["1"])
+        XCTAssertEqual(
+            refreshSelection([], from: library + [orphan], newNoteScope: unknownTrash, includeDeleted: true).map(\.id),
+            ["new-orphan"])
+        let accountOneTrash = NewNoteSelectionScope(
+            knownNoteIds: [], folderIds: [NotesHierarchy.recentlyDeletedNodeId(forAccount: "1")],
+            accountIds: [], knownAccountIds: ["1"])
+        XCTAssertEqual(
+            Set(refreshSelection([], from: library + [orphan], newNoteScope: accountOneTrash, includeDeleted: true).map(\.id)),
+            ["new-trashed", "new-marked-in-work"])
 
         // Only the Work folder was selected wholesale: the GUI never shows a
         // deleted note there, so a new one does not join through it.

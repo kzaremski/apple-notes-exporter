@@ -424,7 +424,9 @@ struct NotesHierarchy {
         // Recently Deleted notes (only present when the caller fetched them)
         // never go into a regular folder: their folder is hidden or they are
         // marked for deletion. Each account shows them in one trailing
-        // "Recently Deleted" node, where the exporter writes them too.
+        // "Recently Deleted" node, where the exporter writes them too. Those
+        // whose account is not listed (a deleted account) go under an
+        // "Unknown Account" node, matching the export's account directory.
         let deletedNotes = notes.filter(\.isDeleted)
         let notes = deletedNotes.isEmpty ? notes : notes.filter { !$0.isDeleted }
 
@@ -526,28 +528,62 @@ struct NotesHierarchy {
                 }
             }
 
-            let deletedInAccount = deletedNotes.filter { note in
-                note.accountId == account.id
-                    || (!accountIds.contains(note.accountId) && account.id == accounts.first?.id)
-            }
-            .sorted { sortNotes($0, $1, by: sortBy) }
+            let deletedInAccount = deletedNotes.filter { $0.accountId == account.id }
             if !deletedInAccount.isEmpty {
-                folderNodes.append(FolderNode(
-                    folder: NotesFolder(
-                        id: recentlyDeletedNodeId(forAccount: account.id),
-                        name: recentlyDeletedFolderName,
-                        parentId: nil,
-                        accountId: account.id
-                    ),
-                    subfolders: [],
-                    notes: deletedInAccount
-                ))
+                folderNodes.append(recentlyDeletedNode(
+                    accountId: account.id, notes: deletedInAccount, sortBy: sortBy))
             }
 
             return AccountNode(account: account, folders: folderNodes)
         }
 
-        return NotesHierarchy(accounts: accountNodes)
+        let orphanedDeleted = deletedNotes.filter { !accountIds.contains($0.accountId) }
+        guard !orphanedDeleted.isEmpty else {
+            return NotesHierarchy(accounts: accountNodes)
+        }
+        let unknownAccount = NotesAccount(
+            id: unknownAccountNodeId,
+            name: unknownAccountName,
+            identifier: "",
+            accountType: .local
+        )
+        let unknownNode = AccountNode(
+            account: unknownAccount,
+            folders: [recentlyDeletedNode(
+                accountId: unknownAccountNodeId, notes: orphanedDeleted, sortBy: sortBy)]
+        )
+        return NotesHierarchy(accounts: accountNodes + [unknownNode])
+    }
+
+    /// The trailing Recently Deleted node of an account.
+    private static func recentlyDeletedNode(
+        accountId: String,
+        notes: [NotesNote],
+        sortBy: NoteSortOption
+    ) -> FolderNode {
+        FolderNode(
+            folder: NotesFolder(
+                id: recentlyDeletedNodeId(forAccount: accountId),
+                name: recentlyDeletedFolderName,
+                parentId: nil,
+                accountId: accountId
+            ),
+            subfolders: [],
+            notes: notes.sorted { sortNotes($0, $1, by: sortBy) }
+        )
+    }
+
+    /// Id of the synthetic account node that holds Recently Deleted notes
+    /// whose account is not in the account list. Not a real account id.
+    static let unknownAccountNodeId = "unknown-account"
+
+    /// Account node a Recently Deleted note is shown under: its own account
+    /// when that is listed, otherwise the "Unknown Account" node. A nil
+    /// `knownAccountIds` means the account list is not known, and the note's
+    /// own account id is used as is.
+    static func deletedNoteAccountNodeId(forAccount accountId: String, knownAccountIds: Set<String>?) -> String {
+        guard let knownAccountIds, !knownAccountIds.contains(accountId) else { return accountId }
+        return unknownAccountNodeId
     }
 
     /// Id of the synthetic Recently Deleted node of an account. Not a real

@@ -206,7 +206,10 @@ class NotesViewModel: ObservableObject {
 
         var known = Set(rawNotes.map(\.id))
         known.formUnion(allNotes.map(\.id))
-        return NewNoteSelectionScope(knownNoteIds: known, folderIds: folderIds, accountIds: accountIds)
+        let knownAccountIds = Set(hierarchy.accounts.map(\.account.id))
+            .subtracting([NotesHierarchy.unknownAccountNodeId])
+        return NewNoteSelectionScope(knownNoteIds: known, folderIds: folderIds, accountIds: accountIds,
+                                     knownAccountIds: knownAccountIds)
     }
 
     // MARK: - Selection Management

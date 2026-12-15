@@ -807,7 +807,7 @@ actor CLIExportEngine {
         for folder in folders { folderLookup[folder.id] = folder }
 
         for note in notes {
-            let accountName = accountLookup[note.accountId] ?? "Unknown Account"
+            let accountName = accountLookup[note.accountId] ?? unknownAccountName
             let accountKey = sanitizeExportFilename(accountName)
             let folderPath = buildExportFolderPath(folderId: note.folderId, folderLookup: folderLookup, accountId: note.accountId, isDeleted: note.isDeleted)
 

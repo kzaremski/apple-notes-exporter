@@ -1259,7 +1259,7 @@ class ExportViewModel: ObservableObject {
         for folder in folders { folderLookup[folder.id] = folder }
 
         for note in notes {
-            let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? "Unknown Account")
+            let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? unknownAccountName)
             let folderPath = buildExportFolderPath(folderId: note.folderId, folderLookup: folderLookup, accountId: note.accountId, isDeleted: note.isDeleted)
             hierarchy[accountKey, default: [:]][folderPath, default: []].append(note)
         }

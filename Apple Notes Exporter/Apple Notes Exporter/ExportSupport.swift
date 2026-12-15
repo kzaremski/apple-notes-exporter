@@ -216,6 +216,10 @@ struct NewNoteSelectionScope: Equatable {
     var folderIds: Set<String>
     /// Accounts whose entire contents were selected.
     var accountIds: Set<String>
+    /// Real accounts in the tree, so a new Recently Deleted note of an
+    /// unlisted account is matched against the "Unknown Account" node it
+    /// would be shown under. nil when not known.
+    var knownAccountIds: Set<String>? = nil
 }
 
 /// Re-resolve a selection made against an older snapshot of the library.
@@ -282,11 +286,15 @@ func refreshSelection(
     where (includeDeleted || !note.isDeleted) && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
         // The GUI shows a deleted note only in its account's Recently Deleted
         // node, never in its stored folder, so that node is the folder that
-        // covers it.
+        // covers it. A deleted note of an unlisted account is shown under the
+        // "Unknown Account" node instead.
+        let accountNodeId = note.isDeleted
+            ? NotesHierarchy.deletedNoteAccountNodeId(forAccount: note.accountId, knownAccountIds: scope.knownAccountIds)
+            : note.accountId
         let covered = note.isDeleted
-            ? scope.folderIds.contains(NotesHierarchy.recentlyDeletedNodeId(forAccount: note.accountId))
+            ? scope.folderIds.contains(NotesHierarchy.recentlyDeletedNodeId(forAccount: accountNodeId))
             : folderIsCovered(note.folderId)
-        if scope.accountIds.contains(note.accountId) || covered {
+        if scope.accountIds.contains(accountNodeId) || covered {
             seen.insert(note.id)
             result.append(note)
         }
@@ -615,6 +623,11 @@ func sanitizeExportFilename(_ name: String) -> String {
 /// reached on libraries with no ZIDENTIFIER column and no folder named "Notes".
 let fallbackNotesFolderName = "Notes"
 
+/// Account directory a note exports under when its account is not in the
+/// account list (a note left behind in a deleted account's folder). The GUI
+/// tree shows such notes under an account node of the same name.
+let unknownAccountName = "Unknown Account"
+
 /// Folder name Recently Deleted notes export under, inside their account.
 /// The GUI tree shows them under a folder of the same name.
 let recentlyDeletedFolderName = "Recently Deleted"
@@ -692,7 +705,7 @@ func expectedExportDirectory(
     accountLookup: [String: String],
     folderLookup: [String: NotesFolder]
 ) -> String {
-    let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? "Unknown Account")
+    let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? unknownAccountName)
     let folderPath = buildExportFolderPath(
         folderId: note.folderId,
         folderLookup: folderLookup,
