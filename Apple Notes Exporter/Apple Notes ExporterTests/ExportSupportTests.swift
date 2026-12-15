@@ -452,6 +452,31 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertTrue(matchingFolderIds(filter: "  ", folders: folders).isEmpty)
     }
 
+    // MARK: - listedFolderName
+
+    func test_listedFolderName_deletedNotesShowRecentlyDeleted() {
+        let lookup = ["10": folder("10", name: "Work")]
+        func note(folderId: String, deleted: Bool) -> NotesNote {
+            NotesNote(
+                id: "1", title: "A", plaintext: "", htmlBody: nil,
+                creationDate: Date(), modificationDate: Date(),
+                folderId: folderId, accountId: "1", attachments: [], isDeleted: deleted
+            )
+        }
+        XCTAssertEqual(listedFolderName(for: note(folderId: "10", deleted: false), folderLookup: lookup), "Work")
+        XCTAssertNil(listedFolderName(for: note(folderId: "99", deleted: false), folderLookup: lookup))
+        // A note in a hidden folder: the folder is not in the lookup at all.
+        XCTAssertEqual(listedFolderName(for: note(folderId: "15", deleted: true), folderLookup: lookup),
+                       recentlyDeletedFolderName)
+        // A note marked deleted in a folder that is still shown.
+        XCTAssertEqual(listedFolderName(for: note(folderId: "10", deleted: true), folderLookup: lookup),
+                       recentlyDeletedFolderName)
+        // Same name MCP get_note and the export directory use.
+        XCTAssertEqual(
+            buildExportFolderPath(folderId: "15", folderLookup: lookup, accountId: "1", isDeleted: true),
+            listedFolderName(for: note(folderId: "15", deleted: true), folderLookup: lookup))
+    }
+
     // MARK: - HTML folder indexes
 
     func test_writeHTMLFolderIndex_listsNotesAndSubfolders() throws {

@@ -657,6 +657,17 @@ private func folderPath(for folder: NotesFolder, in folderLookup: [String: Notes
     return components.joined(separator: "/")
 }
 
+/// Folder name a note listing (CLI `list-notes`, MCP `list_notes`) shows for
+/// a note. A Recently Deleted note shows "Recently Deleted", as MCP
+/// `get_note` and the export do: its stored folder is often hidden and so
+/// missing from `folderLookup`, and even when it is not, the note is not in
+/// it as far as Apple Notes is concerned. nil when a live note's folder is
+/// unknown, so each caller keeps its own placeholder.
+func listedFolderName(for note: NotesNote, folderLookup: [String: NotesFolder]) -> String? {
+    if note.isDeleted { return recentlyDeletedFolderName }
+    return folderLookup[note.folderId]?.name
+}
+
 /// Build a relative folder path by walking up the parent folder chain.
 func buildExportFolderPath(folderId: String, folderLookup: [String: NotesFolder], accountId: String? = nil, isDeleted: Bool = false) -> String {
     if isDeleted {

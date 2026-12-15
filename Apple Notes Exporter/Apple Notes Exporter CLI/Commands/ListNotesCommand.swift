@@ -169,7 +169,7 @@ struct ListNotesCommand: AsyncParsableCommand {
                         id: note.id,
                         title: note.title,
                         folderId: note.folderId,
-                        folderName: folderLookup[note.folderId]?.name ?? "Unknown",
+                        folderName: listedFolderName(for: note, folderLookup: folderLookup) ?? "Unknown",
                         accountId: note.accountId,
                         accountName: accountLookup[note.accountId] ?? "Unknown",
                         creationDate: note.creationDate,
@@ -184,7 +184,7 @@ struct ListNotesCommand: AsyncParsableCommand {
         } else {
             for note in filtered {
                 let accountName = accountLookup[note.accountId] ?? "Unknown"
-                let folderName = folderLookup[note.folderId]?.name ?? "Unknown"
+                let folderName = listedFolderName(for: note, folderLookup: folderLookup) ?? "Unknown"
                 print("\(note.id)\t\(note.title)\t[\(accountName)/\(folderName)]")
                 if includeContent {
                     print(note.plaintext)
