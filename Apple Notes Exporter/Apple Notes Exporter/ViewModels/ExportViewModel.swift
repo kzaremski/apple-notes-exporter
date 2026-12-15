@@ -72,6 +72,11 @@ enum ExportState: Equatable {
     }
 }
 
+/// The library refresh before an export read no notes at all while the
+/// selection was not empty. Handled like a failed read: the loaded selection is
+/// exported as is and nothing is pruned.
+private struct EmptyLibraryReadError: Error {}
+
 // MARK: - Export ViewModel
 
 @MainActor
@@ -151,8 +156,10 @@ class ExportViewModel: ObservableObject {
         _ notes: [NotesNote],
         toDirectory destinationURL: URL,
         format: ExportFormat,
-        includeAttachments: Bool = true
+        includeAttachments: Bool = true,
+        newNoteScope: NewNoteSelectionScope? = nil
     ) async {
+        var notes = notes
         // Reset state and clear log for new export
         shouldCancel = false
         exportLog = []
@@ -202,6 +209,13 @@ class ExportViewModel: ObservableObject {
             }
             // Incremental sync: load existing manifest and filter to new/changed notes
             let isSync = configurations.incrementalSync
+
+            // The selection was made against the snapshot the GUI loaded, which
+            // may be long out of date. Re-read NoteStore once and resolve the
+            // selection against it, so edits, deletions and (for a wholesale
+            // selection) new notes since launch are all seen. The same read
+            // supplies the library that pruning is judged against.
+            repository.invalidateCache()
             // Pruning must be judged against the whole library, not this run's
             // selection, or exporting a subset would delete the files of every
             // note the user did not happen to select this time.
@@ -210,16 +224,73 @@ class ExportViewModel: ObservableObject {
             // would say "the library contains nothing", and every previously
             // exported note would be pruned from disk as deleted.
             var libraryNoteIds: Set<String>?
-            if isSync {
-                do {
-                    libraryNoteIds = Set(try await repository.fetchNotes(includeDeleted: false).map(\.id))
-                } catch {
-                    libraryNoteIds = nil
-                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
-                    Logger.noteExport.warning(
-                        "Library read failed during incremental sync; skipping prune: \(error.localizedDescription, privacy: .public)"
-                    )
+            // Folders read alongside the library, reused by sync path healing
+            // below so both see the same snapshot.
+            var refreshedFolders: [NotesFolder]?
+            do {
+                // Deleted rows are fetched too, so a note the user deliberately
+                // selected from Recently Deleted still resolves. They are left
+                // out of the library that pruning compares against.
+                var library = try await repository.fetchNotes(includeDeleted: true)
+                // The live NoteStore can come back empty on the first read
+                // (TCC / WAL), as NotesViewModel.loadNotes also works around.
+                // Retry before trusting an empty read against a non-empty
+                // selection.
+                if library.isEmpty && !notes.isEmpty {
+                    for attempt in 1...3 {
+                        repository.invalidateCache()
+                        try await Task.sleep(nanoseconds: 400_000_000)
+                        Logger.noteExport.info("Retrying NoteStore read before export (attempt \(attempt + 1))")
+                        library = try await repository.fetchNotes(includeDeleted: true)
+                        if !library.isEmpty { break }
+                    }
                 }
+                if library.isEmpty && !notes.isEmpty {
+                    // Still empty: far likelier a failed read than a library
+                    // whose every selected note was deleted. Export the loaded
+                    // selection and leave libraryNoteIds nil so nothing is pruned.
+                    throw EmptyLibraryReadError()
+                }
+                if newNoteScope != nil {
+                    do {
+                        refreshedFolders = try await repository.fetchFolders()
+                    } catch {
+                        // Without the parent chain, a new note is matched only
+                        // against its own folder, not a selected ancestor.
+                        log("⚠︎ Could not read folders; notes created in subfolders since the library was loaded may be left out.")
+                        Logger.noteExport.warning(
+                            "Folder read failed during selection refresh: \(error.localizedDescription, privacy: .public)"
+                        )
+                    }
+                }
+                let refreshed = refreshSelection(
+                    notes, from: library, newNoteScope: newNoteScope, folders: refreshedFolders ?? []
+                )
+                let refreshedIds = Set(refreshed.map(\.id))
+                let originalIds = Set(notes.map(\.id))
+                let dropped = originalIds.subtracting(refreshedIds).count
+                let added = refreshedIds.subtracting(originalIds).count
+                if dropped > 0 {
+                    log("Skipping \(dropped) selected note(s) deleted from Apple Notes since the library was loaded")
+                }
+                if added > 0 {
+                    log("Including \(added) note(s) created since the library was loaded")
+                }
+                notes = refreshed
+                if isSync {
+                    libraryNoteIds = Set(library.filter { !$0.isDeleted }.map(\.id))
+                }
+            } catch {
+                libraryNoteIds = nil
+                if error is EmptyLibraryReadError {
+                    log("⚠︎ The library read came back empty; exporting the notes as loaded"
+                        + (isSync ? " and skipping pruning this run." : "."))
+                } else if isSync {
+                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
+                }
+                Logger.noteExport.warning(
+                    "Library refresh failed; exporting the loaded selection and skipping prune: \(error.localizedDescription, privacy: .public)"
+                )
             }
             let existingManifest = isSync ? SyncManifest.load(from: outputURL) : nil
             let syncTracker: SyncManifestTracker?
@@ -232,7 +303,12 @@ class ExportViewModel: ObservableObject {
                 // "Unknown Folder" and then overwrote them there forever; the
                 // same applies to a note moved between folders in Apple Notes.
                 let accounts = try await repository.fetchAccounts()
-                let folders = try await repository.fetchFolders()
+                let folders: [NotesFolder]
+                if let refreshedFolders {
+                    folders = refreshedFolders
+                } else {
+                    folders = try await repository.fetchFolders()
+                }
                 var accountLookup: [String: String] = [:]
                 for account in accounts { accountLookup[account.id] = account.name }
                 var folderLookup: [String: NotesFolder] = [:]
@@ -263,7 +339,9 @@ class ExportViewModel: ObservableObject {
                     await syncTracker!.finishRun(pruned: removed)
                     let updatedManifest = await syncTracker!.getManifest()
                     try updatedManifest.save(to: outputURL)
-                    log("✓ All notes are up to date, nothing to export")
+                    log(removed.isEmpty
+                        ? "✓ All notes are up to date, nothing to export"
+                        : "✓ All present notes are up to date; pruned \(removed.count) deleted note(s)")
                     exportState = .completed(ExportStatistics(
                         successfulNotes: 0,
                         failedNotes: 0,
@@ -316,7 +394,7 @@ class ExportViewModel: ObservableObject {
                 format: format,
                 addDatePrefix: configurations.addDateToFilename,
                 dateFormat: configurations.filenameDateFormat.rawValue,
-                existingManifest: existingManifest
+                existingManifest: activeManifest
             )
             defer { self.internalLinkMap = [:] }
 
@@ -355,8 +433,15 @@ class ExportViewModel: ObservableObject {
 
             // Set folder timestamps based on their notes. Single File writes no
             // folder tree, and stamping paths that were never created throws.
+            // A volume that refuses dates (some network shares) must not fail
+            // an export whose files were all written.
             if singleFileURL == nil {
-                try await setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                do {
+                    try setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                } catch {
+                    log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
+                    Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
 
             // Prune deleted notes from manifest, remove their files, then save.
@@ -826,8 +911,14 @@ class ExportViewModel: ObservableObject {
             }
         }
 
-        // Set file timestamps to match note's creation and modification dates
-        try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        // Set file timestamps to match note's creation and modification dates.
+        // The note itself was written, so a volume that refuses dates (some
+        // network shares) is worth a warning, not a failed note.
+        do {
+            try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        } catch {
+            log("⚠︎ Could not set file dates for \(note.title): \(error.localizedDescription)")
+        }
 
         // Record in sync manifest if tracking
         if let syncTracker = syncTracker, let rootURL = outputRootURL {
@@ -874,14 +965,24 @@ class ExportViewModel: ObservableObject {
         guard let presentIds = prunePresentNoteIds(
             libraryNoteIds: libraryNoteIds,
             selectedNoteIds: selected.map(\.id)
-        ) else { return [] }
+        ) else {
+            if libraryNoteIds?.isEmpty == true {
+                log("⚠︎ The library read came back empty; deleted notes will not be pruned this run.")
+            }
+            return []
+        }
 
-        let removed = await tracker.pruneDeleted(presentNoteIds: presentIds)
-        for pruned in removed {
-            deleteExportedNoteFiles(outputRoot: outputRoot, entry: pruned.entry)
+        let outcome = await pruneDeletedExports(
+            tracker: tracker, presentNoteIds: presentIds, outputRoot: outputRoot
+        )
+        for pruned in outcome.removed {
             log("✓ Pruned deleted note: \(pruned.entry.exportedPath)")
         }
-        return removed
+        for failure in outcome.failed {
+            log("⚠︎ Could not remove \(failure.paths.joined(separator: ", ")); will retry on the next sync")
+            Logger.noteExport.warning("Prune failed for \(failure.paths.count) file(s)")
+        }
+        return outcome.removed
     }
 
     /// Add a log entry (thread-safe)

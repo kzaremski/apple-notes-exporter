@@ -178,6 +178,13 @@ actor SyncManifestTracker {
         manifest.pruneDeleted(presentNoteIds: presentNoteIds)
     }
 
+    /// Put back an entry that `pruneDeleted` removed, for a note whose files
+    /// could not be deleted. The next sync then tries again instead of
+    /// forgetting files that are still on disk.
+    func restore(noteId: String, entry: SyncManifest.SyncedNoteEntry) {
+        manifest.notes[noteId] = entry
+    }
+
     /// Close out this incremental run with a file/folder-level diff.
     func finishRun(pruned: [SyncManifest.PrunedNote]) {
         let deleted = pruned.map { SyncManifest.HistoryItem(noteId: $0.noteId, path: $0.entry.exportedPath) }
@@ -196,14 +203,104 @@ actor SyncManifestTracker {
     }
 }
 
+// MARK: - Selection Refresh
+
+/// What a GUI selection covered wholesale, so that notes created after the
+/// library was loaded can join an export when the user had selected the whole
+/// library, a whole account, or a whole folder.
+struct NewNoteSelectionScope: Equatable {
+    /// Every note id the GUI knew about when the selection was made. A fresh
+    /// note outside this set was created after the library loaded.
+    var knownNoteIds: Set<String>
+    /// Folders whose entire contents (notes and subfolders) were selected.
+    var folderIds: Set<String>
+    /// Accounts whose entire contents were selected.
+    var accountIds: Set<String>
+}
+
+/// Re-resolve a selection made against an older snapshot of the library.
+///
+/// The GUI loads the library once and the user may export much later, after
+/// notes were edited, deleted, trashed or created. Exporting the stale rows
+/// would write old content and old modification dates (so an incremental sync
+/// sees no change), and would hand deleted notes to the renderer.
+///
+/// - Selected notes that still exist are replaced by their fresh rows.
+/// - Selected notes missing from `library` are dropped.
+/// - Selected notes that were live when selected but are now in Recently
+///   Deleted are dropped, so a sync prunes them like any other deletion. A note
+///   that was already deleted when selected (an explicit choice) is kept.
+/// - With a `newNoteScope`, live notes created since the selection was made are
+///   appended when their account, or their folder or one of its ancestors, was
+///   selected wholesale. `folders` supplies the parent chain for that check and
+///   should come from the same snapshot as `library`.
+/// - With `includeDeleted` (the export also covers Recently Deleted), a note
+///   trashed since it was selected is kept, and new notes already in Recently
+///   Deleted can join under a wholesale selection, matching the CLI's
+///   `--include-deleted`, which exports such notes rather than pruning them.
+func refreshSelection(
+    _ selected: [NotesNote],
+    from library: [NotesNote],
+    newNoteScope: NewNoteSelectionScope? = nil,
+    folders: [NotesFolder] = [],
+    includeDeleted: Bool = false
+) -> [NotesNote] {
+    var fresh: [String: NotesNote] = [:]
+    fresh.reserveCapacity(library.count)
+    for note in library { fresh[note.id] = note }
+
+    var result: [NotesNote] = []
+    result.reserveCapacity(selected.count)
+    var seen: Set<String> = []
+    for old in selected {
+        guard !seen.contains(old.id), let current = fresh[old.id] else { continue }
+        if current.isDeleted && !old.isDeleted && !includeDeleted { continue }
+        seen.insert(old.id)
+        result.append(current)
+    }
+
+    guard let scope = newNoteScope,
+          !scope.folderIds.isEmpty || !scope.accountIds.isEmpty else { return result }
+
+    var parentOf: [String: String] = [:]
+    for folder in folders {
+        if let parent = folder.parentId { parentOf[folder.id] = parent }
+    }
+    func folderIsCovered(_ folderId: String) -> Bool {
+        var current: String? = folderId
+        var visited: Set<String> = []
+        // The cap and the visited set guard against a cyclic ZPARENT chain.
+        while let id = current, visited.count < 64, !visited.contains(id) {
+            if scope.folderIds.contains(id) { return true }
+            visited.insert(id)
+            current = parentOf[id]
+        }
+        return false
+    }
+
+    for note in library
+    where (includeDeleted || !note.isDeleted) && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
+        if scope.accountIds.contains(note.accountId) || folderIsCovered(note.folderId) {
+            seen.insert(note.id)
+            result.append(note)
+        }
+    }
+    return result
+}
+
 // MARK: - Shared Deletion Helper
 
 /// Delete a previously-exported note file and its attachment files.
 /// Also deletes any resulting empty `(Attachments)` or ancestor folders up to (but not including) the output root.
+///
+/// Returns the relative paths that are still on disk afterwards, so a caller
+/// can keep the manifest entry and retry on the next sync. A file that was
+/// already gone counts as deleted.
+@discardableResult
 func deleteExportedNoteFiles(
     outputRoot: URL,
     entry: SyncManifest.SyncedNoteEntry
-) {
+) -> [String] {
     let fm = FileManager.default
 
     // Collect all files to delete: the note plus its attachments
@@ -212,11 +309,21 @@ func deleteExportedNoteFiles(
 
     // Track parent directories for cleanup pass
     var touchedDirs: Set<URL> = []
+    var failed: [String] = []
 
     for relPath in allPaths {
         let fileURL = outputRoot.appendingPathComponent(relPath)
-        try? fm.removeItem(at: fileURL)
         touchedDirs.insert(fileURL.deletingLastPathComponent())
+        // attributesOfItem does not follow symlinks, so a dangling link still
+        // counts as present and is removed rather than skipped.
+        guard (try? fm.attributesOfItem(atPath: fileURL.path)) != nil else { continue }
+        do {
+            try fm.removeItem(at: fileURL)
+        } catch {
+            if (try? fm.attributesOfItem(atPath: fileURL.path)) != nil {
+                failed.append(relPath)
+            }
+        }
     }
 
     // Bottom-up cleanup: remove now-empty folders (Attachments, then account/folder hierarchy),
@@ -238,6 +345,37 @@ func deleteExportedNoteFiles(
             current = current.deletingLastPathComponent()
         }
     }
+    return failed
+}
+
+/// What a sync prune did: the notes whose files are gone, and the notes whose
+/// files could not be deleted (their manifest entries were kept).
+struct ExportPruneOutcome {
+    var removed: [SyncManifest.PrunedNote] = []
+    var failed: [(note: SyncManifest.PrunedNote, paths: [String])] = []
+}
+
+/// Drop manifest entries for notes no longer in `presentNoteIds` and delete
+/// their exported files. Shared by the app and the CLI so a failed delete is
+/// handled the same way in both: the entry goes back into the manifest, so the
+/// next sync retries and run history does not claim a file was removed.
+func pruneDeletedExports(
+    tracker: SyncManifestTracker,
+    presentNoteIds: Set<String>,
+    outputRoot: URL
+) async -> ExportPruneOutcome {
+    var outcome = ExportPruneOutcome()
+    let candidates = await tracker.pruneDeleted(presentNoteIds: presentNoteIds)
+    for pruned in candidates {
+        let stillThere = deleteExportedNoteFiles(outputRoot: outputRoot, entry: pruned.entry)
+        if stillThere.isEmpty {
+            outcome.removed.append(pruned)
+        } else {
+            await tracker.restore(noteId: pruned.noteId, entry: pruned.entry)
+            outcome.failed.append((note: pruned, paths: stillThere))
+        }
+    }
+    return outcome
 }
 
 // MARK: - Export Progress Tracker Actor
@@ -270,6 +408,9 @@ actor ExportProgressTracker {
 /// Pre-allocate a unique filename for each note, honoring the sync manifest's existing paths.
 /// Returns `[note.id: <relative path from output root, including extension>]`.
 ///
+/// `existingManifest` must be the manifest the export writes against (after
+/// any path healing), so that its recorded paths are both reused and reserved.
+///
 /// Output filenames match what exportNote will produce later, so we can rewrite
 /// applenotes:note/UUID links to real file paths before the notes are rendered.
 func buildInternalLinkPathMap(
@@ -282,21 +423,37 @@ func buildInternalLinkPathMap(
     existingManifest: SyncManifest?
 ) -> [String: String] {
     var map: [String: String] = [:]
+    var reservedByFolder: [String: Set<String>] = [:]
+    let rootPath = outputRoot.standardizedFileURL.path
 
-    // Start with any paths already recorded from previous sync runs.
+    // Start with the paths recorded by previous sync runs. Each of those files
+    // is still on disk, so its name is taken in its folder: a new note with the
+    // same title must get a suffix rather than overwrite it.
     if let manifest = existingManifest {
         for (id, entry) in manifest.notes {
             map[id] = entry.exportedPath
+            let fileURL = outputRoot.appendingPathComponent(entry.exportedPath)
+            let folderKey = fileURL.deletingLastPathComponent().standardizedFileURL.path
+            reservedByFolder[folderKey, default: []].insert(exportFilenameKey(fileURL.lastPathComponent))
+        }
+        // Links in note bodies use ZIDENTIFIER, which the manifest does not
+        // record, so map it for every note that already has a file.
+        for note in allNotes where !note.identifier.isEmpty {
+            if let entry = manifest.notes[note.id] {
+                map[note.identifier] = entry.exportedPath
+            }
         }
     }
 
     // Pre-allocate filenames for notes being exported this run.
-    var reservedByFolder: [String: Set<String>] = [:]
-    let rootPath = outputRoot.standardizedFileURL.path
-
     for pair in notesWithPaths {
         let note = pair.note
         let folderURL = pair.folderURL
+
+        // A note already in the manifest is written back to its recorded path
+        // (the export overrides the filename with it), so links must point
+        // there too rather than at a freshly allocated name.
+        if existingManifest?.notes[note.id] != nil { continue }
 
         let baseName: String
         if addDatePrefix {
@@ -763,8 +920,13 @@ let exportProducedExtensions: Set<String> = Set(ExportFormat.allCases.map(\.file
 /// falling back to the current selection: judging deletion against a subset
 /// would delete the exported files of every note the user simply did not
 /// select this time.
+///
+/// An empty library also returns nil. A read that comes back empty while a
+/// manifest still lists notes is far more likely to be a failed or truncated
+/// read than a library whose every note was deleted, and treating it as real
+/// would delete every exported file.
 func prunePresentNoteIds(libraryNoteIds: Set<String>?, selectedNoteIds: [String]) -> Set<String>? {
-    guard let libraryNoteIds else { return nil }
+    guard let libraryNoteIds, !libraryNoteIds.isEmpty else { return nil }
     return libraryNoteIds.union(selectedNoteIds)
 }
 
