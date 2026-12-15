@@ -412,6 +412,13 @@ struct NotesHierarchy {
         let accountIds = Set(accounts.map { $0.id })
         let folderIds = Set(folders.map { $0.id })
 
+        // Recently Deleted notes (only present when the caller fetched them)
+        // never go into a regular folder: their folder is hidden or they are
+        // marked for deletion. Each account shows them in one trailing
+        // "Recently Deleted" node, where the exporter writes them too.
+        let deletedNotes = notes.filter(\.isDeleted)
+        let notes = deletedNotes.isEmpty ? notes : notes.filter { !$0.isDeleted }
+
         // Infer a missing folder account from notes in that folder, then
         // the first real account. Treat a parent that is not a known folder
         // or account as a root (CloudKit often stores the parent only in
@@ -509,10 +516,34 @@ struct NotesHierarchy {
                 }
             }
 
+            let deletedInAccount = deletedNotes.filter { note in
+                note.accountId == account.id
+                    || (!accountIds.contains(note.accountId) && account.id == accounts.first?.id)
+            }
+            .sorted { sortNotes($0, $1, by: sortBy) }
+            if !deletedInAccount.isEmpty {
+                folderNodes.append(FolderNode(
+                    folder: NotesFolder(
+                        id: recentlyDeletedNodeId(forAccount: account.id),
+                        name: recentlyDeletedFolderName,
+                        parentId: nil,
+                        accountId: account.id
+                    ),
+                    subfolders: [],
+                    notes: deletedInAccount
+                ))
+            }
+
             return AccountNode(account: account, folders: folderNodes)
         }
 
         return NotesHierarchy(accounts: accountNodes)
+    }
+
+    /// Id of the synthetic Recently Deleted node of an account. Not a real
+    /// folder id, like the "unfiled-" placeholder.
+    static func recentlyDeletedNodeId(forAccount accountId: String) -> String {
+        "recently-deleted-\(accountId)"
     }
 
     private static func collectNoteIds(from node: FolderNode) -> Set<String> {

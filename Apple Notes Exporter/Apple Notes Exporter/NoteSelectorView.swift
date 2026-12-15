@@ -324,6 +324,20 @@ struct NoteSelectorView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                // Recently Deleted notes are hidden from the tree (and the
+                // export) unless asked for, matching --include-deleted in the
+                // CLI. Turning it on reloads the library.
+                Toggle("Include Recently Deleted", isOn: Binding(
+                    get: { viewModel.includeRecentlyDeleted },
+                    set: { newValue in
+                        guard newValue != viewModel.includeRecentlyDeleted else { return }
+                        viewModel.includeRecentlyDeleted = newValue
+                        sharedState.reload()
+                    }
+                ))
+                .disabled(sharedState.exporting || viewModel.loadingState.isLoading)
+                .help("Show notes from Recently Deleted under a Recently Deleted folder in each account, and export them there.")
+
                 Button {
                     sharedState.update() // Update counts before closing
                     showNoteSelectorView = false
