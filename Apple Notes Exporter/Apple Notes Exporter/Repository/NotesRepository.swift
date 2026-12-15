@@ -29,10 +29,17 @@ protocol NotesRepository {
     /// Fetch all accounts from the Notes database
     func fetchAccounts() async throws -> [NotesAccount]
 
-    /// Fetch all folders from the Notes database
+    /// Fetch the folders Apple Notes shows. Deleted folders, folders under a
+    /// deleted folder, folders of a deleted account and the Recently Deleted
+    /// folder itself are left out.
     func fetchFolders() async throws -> [NotesFolder]
 
-    /// Fetch notes. Recently Deleted rows are omitted unless `includeDeleted` is true.
+    /// Every folder, hidden ones included, with the reasons each is hidden.
+    /// For diagnostics (`list-folders --diagnose` and `--include-hidden`).
+    func fetchFolderVisibility() async throws -> FolderVisibilityReport
+
+    /// Fetch notes. Recently Deleted notes (see `NotesNote.isDeleted`) are
+    /// omitted unless `includeDeleted` is true.
     func fetchNotes(includeDeleted: Bool) async throws -> [NotesNote]
 
     /// Fetch binary data for a specific attachment
@@ -67,6 +74,18 @@ protocol NotesRepository {
 extension NotesRepository {
     func fetchNotes() async throws -> [NotesNote] {
         try await fetchNotes(includeDeleted: false)
+    }
+
+    /// Default for repositories without folder state: every folder they
+    /// return is shown, none is hidden.
+    func fetchFolderVisibility() async throws -> FolderVisibilityReport {
+        let folders = try await fetchFolders()
+        return FolderVisibilityReport(
+            records: folders.map { FolderVisibilityRecord(folder: $0) },
+            schemaVersion: nil,
+            visibilityAvailable: false,
+            columns: [:]
+        )
     }
 }
 
@@ -152,11 +171,35 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
                 let version = Int(ane_get_version(db).rawValue)
                 Logger.noteQuery.info("Opened NoteStore snapshot, schema version \(version)")
                 ane_prefetch_attachments(db)
+                Self.logFolderVisibility(db)
             } else {
                 Logger.noteQuery.error("ane_open failed for \(self.databasePath)")
             }
         }
         return cachedDB
+    }
+
+    /// One aggregate log line per opened snapshot: how many folders are
+    /// hidden, and for which reasons. Counts only, never folder names.
+    private static func logFolderVisibility(_ db: OpaquePointer) {
+        if ane_get_version(db).rawValue != ANE_VERSION_LEGACY.rawValue
+            && ane_folder_visibility_available(db) == 0 {
+            Logger.noteQuery.error("Folder visibility query failed; using the minimal folder query (deleted folders are still left out, descendants and trash are not)")
+            return
+        }
+        var count = 0
+        guard let raw = ane_fetch_all_folders(db, &count) else { return }
+        defer { ane_free_folders(raw, count) }
+        var hidden = 0
+        var perReason: [String: Int] = [:]
+        for i in 0..<count {
+            let reason = FolderHiddenReason(rawValue: Int(raw[i].hidden_reason))
+            if reason.hidesFolder { hidden += 1 }
+            for name in reason.names { perReason[name, default: 0] += 1 }
+        }
+        guard hidden > 0 || !perReason.isEmpty else { return }
+        let summary = perReason.keys.sorted().map { "\($0)=\(perReason[$0]!)" }.joined(separator: " ")
+        Logger.noteQuery.info("Folders: \(count, privacy: .public) total, \(hidden, privacy: .public) hidden; reasons: \(summary, privacy: .public)")
     }
 
     func invalidateCache() {
@@ -253,6 +296,61 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
                 }
 
                 continuation.resume(returning: folders)
+            }
+        }
+    }
+
+    /// Diagnostic columns reported by `fetchFolderVisibility`, in output order.
+    static let folderStateColumns = [
+        "ZIDENTIFIER", "ZPARENT", "ZOWNER", "ZMARKEDFORDELETION", "ZFOLDERTYPE",
+        "ZNEEDSINITIALFETCHFROMCLOUD", "ZUNAPPLIEDENCRYPTEDRECORDDATA",
+        "ZSMARTFOLDERQUERYJSON", "ZMINIMUMSUPPORTEDNOTESVERSION",
+    ]
+
+    func fetchFolderVisibility() async throws -> FolderVisibilityReport {
+        try await withCheckedThrowingContinuation { continuation in
+            self.dbQueue.async {
+                guard let db = self.openDB() else {
+                    continuation.resume(throwing: RepositoryError.databaseUnavailable)
+                    return
+                }
+                // Shared snapshot handle; closed in deinit.
+
+                var columns: [String: Bool] = [:]
+                for name in Self.folderStateColumns {
+                    columns[name] = ane_schema_has_column(db, name) != 0
+                }
+
+                var count: Int = 0
+                let raw = ane_fetch_all_folders(db, &count)
+                defer { ane_free_folders(raw, count) }
+
+                var records: [FolderVisibilityRecord] = []
+                records.reserveCapacity(count)
+                if let raw = raw {
+                    for i in 0..<count {
+                        let f = raw[i]
+                        records.append(FolderVisibilityRecord(
+                            folder: NotesFolder(
+                                id: "\(f.pk)",
+                                name: f.title != nil ? String(cString: f.title) : "Untitled",
+                                parentId: f.parent_pk >= 0 ? "\(f.parent_pk)" : nil,
+                                accountId: f.account_pk >= 0 ? "\(f.account_pk)" : "",
+                                identifier: f.identifier != nil ? String(cString: f.identifier) : ""
+                            ),
+                            hiddenReason: FolderHiddenReason(rawValue: Int(f.hidden_reason)),
+                            folderType: f.folder_type >= 0 ? Int(f.folder_type) : nil,
+                            ownerState: FolderOwnerState(rawValue: Int(f.owner_state)) ?? .unknown
+                        ))
+                    }
+                }
+
+                continuation.resume(returning: FolderVisibilityReport(
+                    records: records,
+                    schemaVersion: Int(ane_get_version(db).rawValue),
+                    visibilityAvailable: ane_folder_visibility_available(db) != 0,
+                    columns: columns
+                ))
             }
         }
     }
@@ -379,7 +477,11 @@ class DatabaseNotesRepository: NotesRepository, @unchecked Sendable {
                         accountId: n.account_pk >= 0 ? "\(n.account_pk)" : "",
                         attachments: attachments,
                         identifier: n.identifier != nil ? String(cString: n.identifier) : "",
-                        isDeleted: n.marked_for_deletion != 0
+                        // A note in a folder Notes does not show (the trash
+                        // folder, a deleted folder, ...) is Recently Deleted
+                        // for every consumer, so it is set once, here.
+                        isDeleted: n.marked_for_deletion != 0 || n.in_hidden_folder != 0,
+                        isInHiddenFolder: n.in_hidden_folder != 0
                     ))
                 }
 

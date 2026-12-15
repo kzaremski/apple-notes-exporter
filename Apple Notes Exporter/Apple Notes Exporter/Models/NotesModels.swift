@@ -95,6 +95,90 @@ struct NotesFolder: NotesItem {
     }
 }
 
+// MARK: - Folder Visibility
+
+/// Why Apple Notes does not show a folder. Mirrors the ANE_FOLDER_HIDDEN_*
+/// bits in AppleNotesKit.h. Only the bits in `hidingMask` hide a folder;
+/// the rest are recorded for diagnostics.
+struct FolderHiddenReason: OptionSet, Hashable {
+    let rawValue: Int
+
+    static let marked = FolderHiddenReason(rawValue: 1)
+    static let trash = FolderHiddenReason(rawValue: 2)
+    static let account = FolderHiddenReason(rawValue: 4)
+    static let placeholder = FolderHiddenReason(rawValue: 8)
+    static let ancestor = FolderHiddenReason(rawValue: 16)
+    static let smart = FolderHiddenReason(rawValue: 32)
+    static let encrypted = FolderHiddenReason(rawValue: 64)
+    static let minVersion = FolderHiddenReason(rawValue: 128)
+
+    /// The reasons that hide a folder and its notes (ANE_FOLDER_HIDING_MASK).
+    static let hidingMask: FolderHiddenReason = [.marked, .trash, .account, .ancestor]
+
+    /// Names in bit order, for diagnostics output.
+    static let named: [(FolderHiddenReason, String)] = [
+        (.marked, "marked"), (.trash, "trash"), (.account, "account"),
+        (.placeholder, "placeholder"), (.ancestor, "ancestor"), (.smart, "smart"),
+        (.encrypted, "encrypted"), (.minVersion, "minVersion"),
+    ]
+
+    var hidesFolder: Bool { !intersection(.hidingMask).isEmpty }
+
+    /// Names of the set bits in bit order. Unknown bits are named by value.
+    var names: [String] {
+        var result = Self.named.filter { self.contains($0.0) }.map { $0.1 }
+        let known = Self.named.reduce(0) { $0 | $1.0.rawValue }
+        let unknown = rawValue & ~known
+        if unknown != 0 { result.append("bits\(unknown)") }
+        return result
+    }
+
+    /// "none", or the set bit names joined with "+".
+    var label: String { isEmpty ? "none" : names.joined(separator: "+") }
+}
+
+/// State of a folder's owning account (ANE_FOLDER_OWNER_* in AppleNotesKit.h).
+enum FolderOwnerState: Int {
+    case unknown = 0
+    case none = 1
+    case live = 2
+    case deleted = 3
+    case missing = 4
+
+    var label: String {
+        switch self {
+        case .unknown: return "unknown"
+        case .none: return "none"
+        case .live: return "live"
+        case .deleted: return "deleted"
+        case .missing: return "missing"
+        }
+    }
+}
+
+/// One folder row with its visibility state.
+struct FolderVisibilityRecord {
+    let folder: NotesFolder
+    var hiddenReason: FolderHiddenReason = []
+    /// ZFOLDERTYPE, nil when NULL or when the schema has no such column.
+    var folderType: Int? = nil
+    var ownerState: FolderOwnerState = .unknown
+
+    var isHidden: Bool { hiddenReason.hidesFolder }
+}
+
+/// Every folder of a library with its visibility, plus the schema facts the
+/// diagnostics report needs.
+struct FolderVisibilityReport {
+    let records: [FolderVisibilityRecord]
+    /// Detected schema version (an ane_version raw value), nil when unknown.
+    let schemaVersion: Int?
+    /// False when the parser fell back to the minimal folder query.
+    let visibilityAvailable: Bool
+    /// Which folder state columns ZICCLOUDSYNCINGOBJECT has.
+    let columns: [String: Bool]
+}
+
 // MARK: - Note
 
 /// Represents an individual note with all its content and metadata
@@ -110,8 +194,15 @@ struct NotesNote: NotesItem {
     let attachments: [NotesAttachment]
     /// ZIDENTIFIER UUID used in applenotes:note/ links. Empty for legacy notes.
     var identifier: String = ""
-    /// True when ZMARKEDFORDELETION is set (Recently Deleted).
+    /// True for a note in Recently Deleted: the note is marked for deletion
+    /// (ZMARKEDFORDELETION), or it sits in a folder Apple Notes does not show
+    /// (the Recently Deleted folder itself, a deleted folder or one under it,
+    /// or a folder of a deleted account). Such notes are left out unless
+    /// deleted notes are requested, and export under "Recently Deleted".
     var isDeleted: Bool = false
+    /// True when the note's folder is one Apple Notes does not show. Always
+    /// implies `isDeleted`; kept separately for diagnostics.
+    var isInHiddenFolder: Bool = false
 
     var name: String { title }
     var description: String { title }
