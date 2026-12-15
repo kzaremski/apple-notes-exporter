@@ -38,13 +38,17 @@ enum MCPToolHandlers {
         ),
         Tool(
             name: "list_folders",
-            description: "List Apple Notes folders, optionally filtered by account.",
+            description: "List Apple Notes folders, optionally filtered by account. Folders Apple Notes does not show (deleted folders, folders inside one, folders of a deleted account, and the Recently Deleted folder) are left out unless include_hidden is set.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "account": .object([
                         "type": .string("string"),
                         "description": .string("Account name filter (partial match, case-insensitive).")
+                    ]),
+                    "include_hidden": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Also list folders Apple Notes does not show, with hidden and hiddenReasons for each folder.")
                     ])
                 ])
             ])
@@ -239,14 +243,22 @@ enum MCPToolHandlers {
 
     private static func handleListFolders(args: [String: Value]) async throws -> CallTool.Result {
         let engine = CLIExportEngine()
+        let includeHidden = args["include_hidden"]?.boolValue ?? false
         async let allAccounts = engine.fetchAccounts()
-        async let allFolders  = engine.fetchFolders()
-        let (accounts, folders) = try await (allAccounts, allFolders)
+        let accounts = try await allAccounts
+        // Same sources as list-folders: the shown folders, or with
+        // include_hidden every folder with the reasons it is hidden.
+        let records: [FolderVisibilityRecord]
+        if includeHidden {
+            records = try await engine.fetchFolderVisibility().records
+        } else {
+            records = try await engine.fetchFolders().map { FolderVisibilityRecord(folder: $0) }
+        }
 
-        var filtered = folders
+        var filtered = records
         if let accountFilter = args["account"]?.stringValue?.lowercased() {
             let matchingIds = accounts.filter { $0.name.lowercased().contains(accountFilter) }.map { $0.id }
-            filtered = filtered.filter { matchingIds.contains($0.accountId) }
+            filtered = filtered.filter { matchingIds.contains($0.folder.accountId) }
         }
 
         struct FolderDTO: Encodable {
@@ -255,13 +267,20 @@ enum MCPToolHandlers {
             let parentId: String?
             let accountId: String
             let accountName: String
+            // Only present with include_hidden, so the default response keeps
+            // its existing shape.
+            let hidden: Bool?
+            let hiddenReasons: [String]?
         }
         struct Response: Encodable { let folders: [FolderDTO]; let count: Int }
         
         let accountLookup = Swift.Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.name) })
-        let dtos = filtered.map {
-            FolderDTO(id: $0.id, name: $0.name, parentId: $0.parentId,
-                      accountId: $0.accountId, accountName: accountLookup[$0.accountId] ?? "")
+        let dtos = filtered.map { record -> FolderDTO in
+            let folder = record.folder
+            return FolderDTO(id: folder.id, name: folder.name, parentId: folder.parentId,
+                             accountId: folder.accountId, accountName: accountLookup[folder.accountId] ?? "",
+                             hidden: includeHidden ? record.isHidden : nil,
+                             hiddenReasons: includeHidden ? record.hiddenReason.names : nil)
         }
         return jsonText(Response(folders: dtos, count: dtos.count))
     }
