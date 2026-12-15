@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Export every format into every destination and check what comes out.
 
-The previous harness ran 18 formats into one destination and asserted only that
+The previous harness ran every format into one destination and asserted only that
 the exit code was 0 and the CLI reported no failures. That would have passed a
 concatenated ENEX made of several XML documents glued together, which is exactly
 what shipped. So this one opens the files.
@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,11 +27,15 @@ import zipfile
 
 # Formats the CLI advertises, and whether each can be joined into one file.
 TEXT_FORMATS = ["html", "markdown", "rtf", "txt", "tex", "json", "jsonl",
-                "xml", "csv", "opml", "org", "rst", "adoc", "enex"]
+                "xml", "csv", "opml", "org", "rst", "adoc", "enex", "anytype"]
 PACKAGED_FORMATS = ["pdf", "pdf-vector", "docx", "odt", "epub"]
 ALL_FORMATS = TEXT_FORMATS + PACKAGED_FORMATS
+# Formats the CLI refuses to join. Anytype is text, but its importer creates
+# one object per file.
+NOT_JOINABLE = PACKAGED_FORMATS + ["anytype"]
 
-EXTENSION = {"markdown": "md", "pdf-vector": "pdf"}   # advertised token -> file extension
+# advertised token -> file extension
+EXTENSION = {"markdown": "md", "anytype": "md", "pdf-vector": "pdf"}
 
 ARCHIVE_MEMBER = {
     "docx": "word/document.xml",
@@ -102,6 +107,45 @@ def validate_text_is_not_html(path, data, concatenated):
         raise Failure("plain text contains a base64 payload")
 
 
+ANYTYPE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def validate_anytype(path, data, concatenated):
+    """Front matter Anytype maps to properties, then a `# Title` heading."""
+    text = data.decode("utf-8")
+    lines = text.split("\n")
+    if lines[0] != "---":
+        raise Failure("does not open with a front matter fence")
+    try:
+        close = lines.index("---", 1)
+    except ValueError:
+        raise Failure("front matter is never closed")
+    keys = {}
+    for line in lines[1:close]:
+        key, sep, value = line.partition(": ")
+        if not sep:
+            raise Failure(f"front matter line is not 'key: value': {line!r}")
+        keys[key] = value
+    for key in ("created", "modified"):
+        if not ANYTYPE_DATE.match(keys.get(key, "")):
+            raise Failure(f"{key} is missing or not an ISO 8601 UTC timestamp")
+    for key in ("title", "type", "id"):
+        if key in keys:
+            raise Failure(f"front matter carries {key!r}, which the importer misreads")
+    if "tags" in keys:
+        try:
+            tags = json.loads(keys["tags"])   # flow list of double-quoted strings
+        except json.JSONDecodeError:
+            raise Failure(f"tags is not a flow list: {keys['tags']!r}")
+        if any("/" in tag for tag in tags):
+            raise Failure("a tag contains '/'")
+    body = [line for line in lines[close + 1:] if line.strip()]
+    if not body or not body[0].startswith("# "):
+        raise Failure("body does not open with a '# ' title heading")
+    if "base64," in text:
+        raise Failure("contains a base64 payload, which Anytype drops on import")
+
+
 def validate_pdf(path, data, concatenated):
     if not data.startswith(b"%PDF-"):
         raise Failure("missing %PDF- header")
@@ -132,6 +176,7 @@ VALIDATORS = {
     "jsonl": validate_jsonl,
     "csv": validate_csv,
     "txt": validate_text_is_not_html,
+    "anytype": validate_anytype,
     "pdf": validate_pdf,
     "pdf-vector": validate_pdf,
     "docx": validate_package("docx"),
@@ -230,6 +275,18 @@ def check_cell(cli, db, workdir, fmt, destination):
             raise Failure(f"{os.path.relpath(path, root)}: {e}")
 
 
+def check_refused(cli, db, workdir, fmt):
+    """--concatenate on a format that cannot be joined exits 2, writing nothing."""
+    out = os.path.join(workdir, f"{fmt}-single-refused")
+    os.makedirs(out, exist_ok=True)
+    cmd = [cli, "export", "--db", db, "--output", out, "--format", fmt, "--concatenate"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 2:
+        raise Failure(f"--concatenate was not refused (exit {proc.returncode})")
+    if os.listdir(out):
+        raise Failure("a refused --concatenate still wrote files")
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__, file=sys.stderr)
@@ -253,10 +310,12 @@ def main():
         for fmt in ALL_FORMATS:
             cells = []
             for destination in ("folder", "zip", "tar", "single"):
-                if destination == "single" and fmt in PACKAGED_FORMATS:
-                    cells.append("n/a")           # cannot be joined, by design
-                    continue
                 try:
+                    if destination == "single" and fmt in NOT_JOINABLE:
+                        # Cannot be joined, by design: the CLI must refuse.
+                        check_refused(cli, db, workdir, fmt)
+                        cells.append("n/a")
+                        continue
                     check_cell(cli, db, workdir, fmt, destination)
                     cells.append("ok")
                     passed += 1

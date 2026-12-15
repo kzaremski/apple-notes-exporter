@@ -32,6 +32,7 @@ enum ExportFormatOption: String, AppEnum {
     case pdfVector = "PDFVECTOR"
     case tex = "TEX"
     case markdown = "MD"
+    case anytype = "ANYTYPE"
     case rtf = "RTF"
     case txt = "TXT"
     case json = "JSON"
@@ -55,6 +56,7 @@ enum ExportFormatOption: String, AppEnum {
         .pdfVector: "Vector PDF",
         .tex: "LaTeX",
         .markdown: "Markdown",
+        .anytype: "Anytype",
         .rtf: "RTF",
         .txt: "Plain Text",
         .json: "JSON",
@@ -246,8 +248,8 @@ struct ExportNotesIntent: AppIntent {
         if archiveFormat != nil && incremental {
             return .result(value: "An archive cannot be combined with Incremental Sync: the sync manifest has to persist in a folder between runs.")
         }
-        if concatenate && !exportFormat.supportsConcatenation {
-            return .result(value: "Single File is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure.")
+        if concatenate, let reason = exportFormat.concatenationUnavailableReason {
+            return .result(value: "Single File is not available for \(exportFormat.displayName): \(reason)")
         }
 
         let destinationURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath).standardizedFileURL

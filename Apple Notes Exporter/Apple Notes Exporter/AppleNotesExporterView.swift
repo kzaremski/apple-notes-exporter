@@ -322,7 +322,7 @@ struct AppleNotesExporterView: View {
                 .padding(.top, 5)
                 .padding(.bottom, titleBottomPadding)
 
-            // Format selector grid: 3 rows of 6
+            // Format selector grid: rows of 6, as many as the formats need
             let columns = 6
             let formats = ExportFormat.allCases
             let rows = Int(ceil(Double(formats.count) / Double(columns)))
@@ -463,7 +463,9 @@ struct AppleNotesExporterView: View {
                     icon: "doc.text",
                     isSelected: isSingle,
                     isEnabled: canConcatenate,
-                    disabledHelp: "\(outputFormat) is a packaged format, so its notes cannot be joined into one file."
+                    disabledHelp: ExportFormat(rawValue: outputFormat).flatMap { format in
+                        format.concatenationUnavailableReason.map { "Single File is not available for \(format.displayName): \($0)" }
+                    }
                 ) {
                     clearOutputPathIfContainerChanged(to: .singleFile)
                     exportViewModel.configurations.concatenateOutput = true

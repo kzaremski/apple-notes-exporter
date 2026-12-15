@@ -43,6 +43,18 @@ extension NotesNote {
         return HTMLToMarkdownConverter.convert(htmlBody ?? "")
     }
 
+    /// Convert note to Markdown for Anytype's Markdown importer: YAML front
+    /// matter it maps to properties, a leading `# Title` it takes the object
+    /// name from, and link destinations it can resolve.
+    ///
+    /// `folderPath` is the export folder path ("Work/Projects"), built from
+    /// sanitized folder names like the JSON, XML and CSV metadata. Either
+    /// argument may be nil (MCP `get_note` passes neither); its keys are then
+    /// left out rather than written empty.
+    func toAnytypeMarkdown(folderPath: String? = nil, accountName: String? = nil) -> String {
+        return AnytypeMarkdown.convert(self, folderPath: folderPath, accountName: accountName)
+    }
+
     /// Convert note to RTF format
     /// Preserves formatting with RTF control codes
     /// Requires htmlBody to be available
@@ -1010,6 +1022,193 @@ private struct HTMLToMarkdownConverter {
         var result = html
         result = result.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
         return result
+    }
+}
+
+// MARK: - Anytype Markdown Converter
+
+/// Markdown shaped for Anytype's Markdown importer (anytype-heart).
+///
+/// The importer is heuristic, so the output is kept to what it maps reliably:
+/// - Only `created`, `modified` and `tags` map to built-in properties.
+///   `folder` and `account` become custom text properties.
+/// - The object name comes from a leading `# ` heading, not from a `title:`
+///   key, so no `title`, `type` or `id` key is ever written.
+/// - A leading emoji in that heading becomes the object's icon and is removed
+///   from its name.
+/// - A string or list item with a document-like extension can be turned into
+///   an object relation, so such tag segments are left out.
+/// - Base64 images are dropped on import, which is why Anytype output links
+///   image files the way Markdown does.
+///
+/// Tag and folder values are export folder names, which `sanitizeExportFilename`
+/// has already rewritten (`\ / : * ? " < > |` become `_`), the same as the
+/// JSON, XML and CSV metadata. Notes in Recently Deleted carry that folder.
+enum AnytypeMarkdown {
+
+    static func convert(_ note: NotesNote, folderPath: String?, accountName: String?) -> String {
+        let html = encodeLinkDestinations(inHTML: note.htmlBody ?? "")
+        let body = ensureTitleHeading(HTMLToMarkdownConverter.convert(html), title: note.title)
+        let header = frontMatter(
+            created: note.creationDate,
+            modified: note.modificationDate,
+            folderPath: folderPath,
+            accountName: accountName
+        )
+        return body.isEmpty ? header : header + "\n" + body + "\n"
+    }
+
+    // MARK: Front matter
+
+    /// The YAML block, fences included. Keys always appear in the same order,
+    /// and a key with no value is left out rather than written empty.
+    static func frontMatter(created: Date, modified: Date, folderPath: String?, accountName: String?) -> String {
+        var lines = ["---"]
+        // Unquoted, so YAML reads a timestamp and Anytype a date property.
+        lines.append("created: \(isoTimestamp(created))")
+        lines.append("modified: \(isoTimestamp(modified))")
+
+        let tags = folderTags(folderPath)
+        if !tags.isEmpty {
+            lines.append("tags: [" + tags.map(yamlQuoted).joined(separator: ", ") + "]")
+        }
+        let segments = folderSegments(folderPath)
+        if !segments.isEmpty {
+            // Not "/": a value with a path separator and a file extension is
+            // read as a link to a file.
+            lines.append("folder: " + yamlQuoted(segments.joined(separator: " \u{203A} ")))
+        }
+        if let account = accountName?.trimmingCharacters(in: .whitespacesAndNewlines), !account.isEmpty {
+            lines.append("account: " + yamlQuoted(account))
+        }
+        lines.append("---")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// ISO 8601 in UTC with no fractional seconds, e.g. 2023-11-14T22:13:20Z.
+    static func isoTimestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+
+    /// The non-empty components of a folder path, in order.
+    static func folderSegments(_ folderPath: String?) -> [String] {
+        guard let folderPath else { return [] }
+        return folderPath
+            .split(separator: "/")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// One tag per folder level, without duplicates. A segment that looks
+    /// like a file name is left out, since the importer would try to resolve
+    /// it as a link to a file; the `folder` property still carries it.
+    static func folderTags(_ folderPath: String?) -> [String] {
+        var seen = Set<String>()
+        return folderSegments(folderPath).filter { segment in
+            !looksLikeFileName(segment) && seen.insert(segment).inserted
+        }
+    }
+
+    /// Extensions treated as "this is a file". An approximation of the
+    /// importer's own list, erring toward documents and media.
+    private static let fileLikeExtensions: Set<String> = [
+        "md", "markdown", "txt", "pdf", "json", "csv", "tsv", "html", "htm", "xml",
+        "doc", "docx", "odt", "rtf", "xls", "xlsx", "ppt", "pptx", "epub",
+        "png", "jpg", "jpeg", "gif", "svg", "webp", "heic", "tiff",
+        "mp3", "m4a", "wav", "mp4", "mov", "zip"
+    ]
+
+    static func looksLikeFileName(_ value: String) -> Bool {
+        let ext = (value as NSString).pathExtension.lowercased()
+        return !ext.isEmpty && fileLikeExtensions.contains(ext)
+    }
+
+    /// A YAML double-quoted scalar. Escapes the backslash, the double quote
+    /// and every control or line-breaking character, so no value can end the
+    /// scalar or the front matter early.
+    static func yamlQuoted(_ value: String) -> String {
+        var out = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\\": out += "\\\\"
+            case "\"": out += "\\\""
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            case "\u{0}"..."\u{1F}", "\u{7F}", "\u{85}", "\u{2028}", "\u{2029}":
+                out += String(format: "\\u%04X", scalar.value)
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out + "\""
+    }
+
+    // MARK: Body
+
+    /// Make sure the body opens with `# Title`, which Anytype takes the object
+    /// name from. An existing leading H1 is kept; a first line that is exactly
+    /// the title is promoted to one; otherwise one is added. A blank title
+    /// adds nothing, rather than a bare "# ".
+    static func ensureTitleHeading(_ markdown: String, title: String) -> String {
+        let heading = title
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard !heading.isEmpty else { return markdown }
+
+        var lines = markdown.components(separatedBy: "\n")
+        let first = lines.first?.trimmingCharacters(in: .whitespaces) ?? ""
+        if first.hasPrefix("# ") {
+            return markdown
+        }
+        if first == heading {
+            lines[0] = "# " + heading
+            return lines.joined(separator: "\n")
+        }
+        return markdown.isEmpty ? "# " + heading : "# " + heading + "\n\n" + markdown
+    }
+
+    /// Percent-encode the characters that end a Markdown link destination
+    /// early (space and parentheses) in relative `href` values, before the
+    /// HTML is converted. Attachment links are written unencoded, so
+    /// "Note (Attachments)/a b.pdf" would otherwise import as a broken link.
+    /// Values with a scheme (https:, mailto:, applenotes:) are left alone, as
+    /// is anything already encoded. Same rule the Markdown converter applies
+    /// to image sources, plus the apostrophe: the converter's link pattern
+    /// ends a destination at the first quote of either kind, so a note titled
+    /// "Bob's list" would otherwise lose the rest of its attachment link.
+    static func encodeLinkDestinations(inHTML html: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\bhref=(["'])(.*?)\1"#,
+            options: [.caseInsensitive, .dotMatchesLineSeparators]
+        ) else {
+            return html
+        }
+
+        var result = html
+        let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        for match in matches.reversed() {
+            guard let valueRange = Range(match.range(at: 2), in: result) else { continue }
+            let value = String(result[valueRange])
+            guard !hasURLScheme(value) else { continue }
+            let encoded = value
+                .replacingOccurrences(of: " ", with: "%20")
+                .replacingOccurrences(of: "(", with: "%28")
+                .replacingOccurrences(of: ")", with: "%29")
+                .replacingOccurrences(of: "'", with: "%27")
+            if encoded != value {
+                result.replaceSubrange(valueRange, with: encoded)
+            }
+        }
+        return result
+    }
+
+    private static func hasURLScheme(_ value: String) -> Bool {
+        value.range(of: #"^[A-Za-z][A-Za-z0-9+.\-]*:"#, options: .regularExpression) != nil
     }
 }
 

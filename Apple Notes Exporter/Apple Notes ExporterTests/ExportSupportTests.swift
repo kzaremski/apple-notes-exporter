@@ -851,10 +851,13 @@ final class ExportSupportTests: XCTestCase {
         )
     }
 
-    func test_supportsConcatenation_excludesOnlyPackagedFormats() {
+    func test_supportsConcatenation_excludesPackagedFormatsAndAnytype() {
         let blocked = ExportFormat.allCases.filter { !$0.supportsConcatenation }
-        XCTAssertEqual(Set(blocked), Set([.pdf, .pdfVector, .docx, .odt, .epub]))
+        XCTAssertEqual(Set(blocked), Set([.pdf, .pdfVector, .docx, .odt, .epub, .anytype]))
         XCTAssertEqual(ExportFormat.allCases.filter(\.supportsConcatenation).count, 14)
+        for format in blocked {
+            XCTAssertNotNil(format.concatenationUnavailableReason, format.rawValue)
+        }
     }
 
     // MARK: - ENEX / ENML
@@ -1473,6 +1476,11 @@ final class ExportSupportTests: XCTestCase {
         let markdown = htmlConfiguration(for: .markdown, base: base)
         XCTAssertFalse(markdown.embedImagesInline)
         XCTAssertTrue(markdown.linkEmbeddedImages)
+
+        // Anytype drops base64 images on import, so it links them as well.
+        let anytype = htmlConfiguration(for: .anytype, base: base)
+        XCTAssertFalse(anytype.embedImagesInline)
+        XCTAssertTrue(anytype.linkEmbeddedImages)
     }
 
     func test_htmlConfiguration_plainTextCarriesNoImagesAtAll() {
@@ -1490,7 +1498,7 @@ final class ExportSupportTests: XCTestCase {
         base.embedImagesInline = true
         base.linkEmbeddedImages = true
 
-        for format in ExportFormat.allCases where format != .txt && format != .markdown {
+        for format in ExportFormat.allCases where ![.txt, .markdown, .anytype].contains(format) {
             let config = htmlConfiguration(for: format, base: base)
             XCTAssertEqual(config.embedImagesInline, base.embedImagesInline, format.rawValue)
             XCTAssertEqual(config.linkEmbeddedImages, base.linkEmbeddedImages, format.rawValue)
