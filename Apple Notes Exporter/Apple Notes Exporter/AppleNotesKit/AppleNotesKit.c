@@ -164,6 +164,9 @@ struct ane_db {
 
     /* Attachment prefetch cache */
     _att_map      att_cache;
+
+    /* Contentless stub rows dropped by the last modern note fetch */
+    size_t        last_skipped_stub_notes;
 };
 
 /* ── Watermark constants ───────────────────────────────────── */
@@ -507,8 +510,9 @@ static void _prepare_statements(ane_db *db)
     } else {
         /* iOS 12+: LEFT JOIN so notes without a downloaded body still appear.
          * Match ICNote OR any row that has ZICNOTEDATA (entity name has moved).
-         * Locked notes are included; the Swift layer surfaces them even if the
-         * protobuf cannot be decoded. */
+         * Locked notes are included even when the protobuf cannot be decoded.
+         * Rows with no title, no body and no dates are placeholders, not
+         * notes; _fetch_notes_impl drops them (see _note_row_is_stub). */
         snprintf(sql, sizeof(sql),
             "SELECT  note.Z_PK, %s AS TITLE, "
             "note.%s AS CREATION_DATE, "
@@ -1218,11 +1222,65 @@ ane_folder *ane_fetch_folders(ane_db *db, size_t *count)
 
 /* ── Note queries ──────────────────────────────────────────── */
 
+/* 1 when the column is NULL or text made only of ASCII whitespace. Kept
+ * locale-independent on purpose; a title of Unicode-only whitespace is kept
+ * and gets the Swift date fallback instead. */
+static int _note_col_is_blank(sqlite3_stmt *stmt, int col)
+{
+    if (sqlite3_column_type(stmt, col) == SQLITE_NULL) return 1;
+    const unsigned char *text = sqlite3_column_text(stmt, col);
+    if (!text) return 1;
+    for (; *text; text++) {
+        switch (*text) {
+        case ' ': case '\t': case '\n': case '\r': case '\v': case '\f':
+            continue;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 1 when the date column is NULL or exactly the reference date (0.0). */
+static int _note_col_is_unset_date(sqlite3_stmt *stmt, int col)
+{
+    if (sqlite3_column_type(stmt, col) == SQLITE_NULL) return 1;
+    return sqlite3_column_double(stmt, col) == 0.0;
+}
+
+/*
+ * A contentless stub row (#45): no title, no body blob, no creation or
+ * modification date, and not a locked note. Such rows match the permissive
+ * modern note query (ICNote entity, or any row with a ZICNOTEDATA row) but
+ * are not notes the user can see. Exporting them produced empty files named
+ * "2001-01-01 (n)". Rows with any one of these signals are kept, so locked
+ * notes and notes whose body has not been downloaded still appear.
+ *
+ * Column layout is the shared STMT_NOTES/STMT_NOTES_RANGE layout:
+ * 1 title, 2 creation date, 3 modification date, 6 ZDATA,
+ * 8 ZPASSWORDPROTECTED when has_password. The body check mirrors the BLOB
+ * check generateHTML(forNoteId:) does in NotesRepository.swift.
+ */
+static int _note_row_is_stub(sqlite3_stmt *stmt, int has_password)
+{
+    if (!_note_col_is_blank(stmt, 1)) return 0;
+    if (sqlite3_column_type(stmt, 6) == SQLITE_BLOB
+        && sqlite3_column_bytes(stmt, 6) > 0) return 0;
+    if (!_note_col_is_unset_date(stmt, 2)) return 0;
+    if (!_note_col_is_unset_date(stmt, 3)) return 0;
+    if (has_password
+        && sqlite3_column_type(stmt, 8) != SQLITE_NULL
+        && sqlite3_column_int(stmt, 8) != 0) return 0;
+    return 1;
+}
+
 static ane_note *_fetch_notes_impl(ane_db *db, sqlite3_stmt *stmt,
                                     size_t *count)
 {
     if (!db || !stmt || !count) return NULL;
     *count = 0;
+
+    db->last_skipped_stub_notes = 0;
 
     int has_password = _has_column(db, "ZPASSWORDPROTECTED");
     sqlite3_reset(stmt);
@@ -1232,6 +1290,12 @@ static ane_note *_fetch_notes_impl(ane_db *db, sqlite3_stmt *stmt,
     if (!notes) return NULL;
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
+        /* Drop placeholder rows before allocating anything for them. */
+        if (_note_row_is_stub(stmt, has_password)) {
+            db->last_skipped_stub_notes++;
+            continue;
+        }
+
         if (*count >= capacity) {
             capacity *= 2;
             ane_note *nn = (ane_note *)realloc(notes,
@@ -1352,10 +1416,16 @@ static ane_note *_fetch_legacy_notes(ane_db *db, size_t *count)
     return notes;
 }
 
+size_t ane_last_skipped_stub_count(const ane_db *db)
+{
+    return db ? db->last_skipped_stub_notes : 0;
+}
+
 ane_note *ane_fetch_notes(ane_db *db, size_t *count)
 {
     if (!db || !count) return NULL;
 
+    db->last_skipped_stub_notes = 0;
     if (db->version == ANE_VERSION_LEGACY)
         return _fetch_legacy_notes(db, count);
 
@@ -1369,6 +1439,7 @@ ane_note *ane_fetch_notes_in_range(ane_db *db,
 {
     if (!db || !count) return NULL;
     *count = 0;
+    db->last_skipped_stub_notes = 0;
 
     /* Legacy doesn't support date range filtering */
     if (db->version == ANE_VERSION_LEGACY)
@@ -1393,54 +1464,10 @@ ane_note *ane_fetch_notes_in_range(ane_db *db,
     sqlite3_bind_double(stmt, 1, start_core);
     sqlite3_bind_double(stmt, 2, end_core);
 
-    /* The range statement has the same column layout as STMT_NOTES */
-    int has_password = _has_column(db, "ZPASSWORDPROTECTED");
-
-    size_t capacity = 256;
-    ane_note *notes = (ane_note *)calloc(capacity, sizeof(ane_note));
-    if (!notes) return NULL;
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        if (*count >= capacity) {
-            capacity *= 2;
-            ane_note *nn = (ane_note *)realloc(notes,
-                capacity * sizeof(ane_note));
-            if (!nn) break;
-            notes = nn;
-        }
-
-        ane_note *n = &notes[*count];
-        n->pk = sqlite3_column_int64(stmt, 0);
-        n->title = _strdup_col(stmt, 1);
-        n->creation_date = sqlite3_column_double(stmt, 2);
-        n->modification_date = sqlite3_column_double(stmt, 3);
-        n->folder_title = NULL;
-        n->account_name = NULL;
-        n->account_identifier = NULL;
-        n->is_legacy = 0;
-
-        /* FOLDER_ID -- column 4 */
-        n->folder_pk = (sqlite3_column_type(stmt, 4) == SQLITE_NULL)
-            ? -1
-            : sqlite3_column_int64(stmt, 4);
-
-        /* ACCOUNT_FK -- column 5 */
-        n->account_pk = (sqlite3_column_type(stmt, 5) == SQLITE_NULL)
-            ? -1
-            : sqlite3_column_int64(stmt, 5);
-
-        n->protobuf_data = _blobdup_col(stmt, 6, &n->protobuf_len);
-        n->is_pinned = sqlite3_column_int(stmt, 7);
-        n->is_password_protected = has_password
-            ? sqlite3_column_int(stmt, 8)
-            : 0;
-        n->identifier = _strdup_col(stmt, has_password ? 9 : 8);
-        n->marked_for_deletion = sqlite3_column_int(stmt, sqlite3_column_count(stmt) - 1);
-
-        (*count)++;
-    }
-
-    return notes;
+    /* The range statement has the same column layout as STMT_NOTES, so the
+     * shared row loop reads it. sqlite3_reset() inside _fetch_notes_impl
+     * keeps the bindings set above. */
+    return _fetch_notes_impl(db, stmt, count);
 }
 
 /* ── Attachment ownership validation ────────────────────────── */

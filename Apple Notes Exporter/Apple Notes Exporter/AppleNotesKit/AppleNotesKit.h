@@ -195,8 +195,11 @@ ane_account *ane_fetch_accounts(ane_db *db, size_t *count);
 ane_folder *ane_fetch_folders(ane_db *db, size_t *count);
 
 /**
- * Fetch all non-deleted notes with protobuf body data.
- * Caller owns the returned array.
+ * Fetch all notes, including ones marked for deletion (see
+ * marked_for_deletion) and ones whose body is not downloaded.
+ * Contentless stub rows (no title, no body blob, no creation or
+ * modification date, not locked) are not notes and are skipped; see
+ * ane_last_skipped_stub_count. Caller owns the returned array.
  */
 ane_note *ane_fetch_notes(ane_db *db, size_t *count);
 
@@ -205,11 +208,19 @@ ane_note *ane_fetch_notes(ane_db *db, size_t *count);
  * Converts to CoreTime internally using ANE_CORETIME_EPOCH.
  * Pass 0 for range_start to mean "from the beginning".
  * Pass 0 for range_end to mean "until now".
+ * Skips contentless stub rows the same way ane_fetch_notes does.
  */
 ane_note *ane_fetch_notes_in_range(ane_db *db,
                                     double range_start_unix,
                                     double range_end_unix,
                                     size_t *count);
+
+/**
+ * Number of contentless stub rows the last ane_fetch_notes or
+ * ane_fetch_notes_in_range call on this handle skipped. Always 0 for the
+ * legacy (iOS 8) schema, which has no stub rows.
+ */
+size_t ane_last_skipped_stub_count(const ane_db *db);
 
 /* ── Attachment prefetch cache ──────────────────────────────── */
 
