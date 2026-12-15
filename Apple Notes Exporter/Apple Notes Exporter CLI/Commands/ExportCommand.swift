@@ -408,6 +408,7 @@ struct ExportCommand: AsyncParsableCommand {
                     skipped: result.skipped,
                     failed: result.failed,
                     failedAttachments: result.failedAttachments,
+                    pruned: result.pruned,
                     outputDirectory: archiveURL.path,
                     format: result.format,
                     durationSeconds: result.durationSeconds

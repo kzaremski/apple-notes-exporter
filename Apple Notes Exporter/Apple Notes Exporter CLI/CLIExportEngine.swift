@@ -37,6 +37,10 @@ actor CLIExportEngine {
         let skipped: Int
         let failed: Int
         let failedAttachments: Int
+        /// Previously exported notes whose files incremental sync removed
+        /// because the notes are no longer in Notes (or are now classed as
+        /// Recently Deleted). Defaults to 0 for results that never pruned.
+        var pruned: Int = 0
         let outputDirectory: String
         let format: String
         let durationSeconds: Double
@@ -140,7 +144,7 @@ actor CLIExportEngine {
                 }
                 return ExportResult(
                     success: true, exported: 0, skipped: notes.count, failed: 0, failedAttachments: 0,
-                    outputDirectory: outputURL.path, format: format.fileExtension,
+                    pruned: removed.count, outputDirectory: outputURL.path, format: format.fileExtension,
                     durationSeconds: Date().timeIntervalSince(startTime)
                 )
             }
@@ -220,6 +224,7 @@ actor CLIExportEngine {
         }
 
         // Prune deleted notes from the manifest, remove their files, then save.
+        var prunedCount = 0
         if let syncTracker = syncTracker {
             // See above: "present" means present in Apple Notes, not present
             // in this run's filtered selection.
@@ -227,6 +232,7 @@ actor CLIExportEngine {
                 tracker: syncTracker, selected: notes, allKnownNoteIds: allKnownNoteIds,
                 outputURL: outputURL, verbose: verbose
             )
+            prunedCount = removed.count
             await syncTracker.finishRun(pruned: removed)
             let finalManifest = await syncTracker.getManifest()
             try finalManifest.save(to: outputURL)
@@ -245,6 +251,7 @@ actor CLIExportEngine {
             skipped: notes.count - notesToExport.count,
             failed: stats.failedNotes,
             failedAttachments: stats.failedAttachments,
+            pruned: prunedCount,
             outputDirectory: outputURL.path,
             format: format.fileExtension,
             durationSeconds: duration
@@ -285,6 +292,11 @@ actor CLIExportEngine {
             for pruned in outcome.removed {
                 CLIOutput.writeStderr("Deleted (no longer in Notes): \(pruned.entry.exportedPath)")
             }
+        }
+        // Not gated on --verbose: this deletes files the user exported, so a
+        // quiet run (MCP, Shortcuts) must still say it happened.
+        if !outcome.removed.isEmpty {
+            CLIOutput.writeStderr("Pruned \(outcome.removed.count) exported note(s) no longer in Notes.")
         }
         // Not gated on --verbose: files the user expects gone are still there.
         for failure in outcome.failed {

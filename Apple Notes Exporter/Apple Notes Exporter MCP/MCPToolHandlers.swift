@@ -543,13 +543,14 @@ enum MCPToolHandlers {
                 let skipped: Int
                 let failed: Int
                 let failedAttachments: Int
+                let pruned: Int
                 let outputDirectory: String
                 let format: String
                 let durationSeconds: Double
                 let message: String
             }
             return jsonText(EmptyResult(
-                success: true, exported: 0, skipped: 0, failed: 0, failedAttachments: 0,
+                success: true, exported: 0, skipped: 0, failed: 0, failedAttachments: 0, pruned: 0,
                 outputDirectory: outputURL.path, format: exportFormat.fileExtension,
                 durationSeconds: 0.0, message: "No notes matched the specified criteria."
             ))
@@ -580,6 +581,7 @@ enum MCPToolHandlers {
                 skipped: result.skipped,
                 failed: result.failed,
                 failedAttachments: result.failedAttachments,
+                pruned: result.pruned,
                 outputDirectory: archiveURL.path,
                 format: result.format,
                 durationSeconds: result.durationSeconds
