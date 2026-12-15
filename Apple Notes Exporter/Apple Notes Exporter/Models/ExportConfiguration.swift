@@ -518,6 +518,108 @@ struct RTFConfiguration: ExportConfigurable {
     }
 }
 
+// MARK: - DOCX Configuration
+
+/// Body typography for DOCX output. Written into word/styles.xml, so it
+/// applies to every paragraph that does not set its own font.
+struct DOCXConfiguration: ExportConfigurable, Equatable {
+    var fontFamily: FontFamily
+    var fontSizePoints: Double
+
+    /// One range shared by the model clamp, the GUI stepper, the CLI and MCP
+    /// validation. It matches the RTF stepper and covers the usual 9-12pt.
+    static let sizeRange: ClosedRange<Double> = 8...72
+
+    /// A closed list rather than free text: every name is a font Word and
+    /// LibreOffice know, and nothing user-typed reaches the XML unescaped.
+    enum FontFamily: String, Codable, CaseIterable {
+        case calibri
+        case aptos
+        case arial
+        case helvetica
+        case timesNewRoman
+        case georgia
+        case cambria
+        case courierNew
+
+        /// The name written into w:rFonts.
+        var wordFontName: String {
+            switch self {
+            case .calibri:       return "Calibri"
+            case .aptos:         return "Aptos"
+            case .arial:         return "Arial"
+            case .helvetica:     return "Helvetica"
+            case .timesNewRoman: return "Times New Roman"
+            case .georgia:       return "Georgia"
+            case .cambria:       return "Cambria"
+            case .courierNew:    return "Courier New"
+            }
+        }
+
+        var displayName: String { wordFontName }
+
+        /// Token accepted by --docx-font and the MCP docx_font argument.
+        var cliToken: String {
+            switch self {
+            case .calibri:       return "calibri"
+            case .aptos:         return "aptos"
+            case .arial:         return "arial"
+            case .helvetica:     return "helvetica"
+            case .timesNewRoman: return "times-new-roman"
+            case .georgia:       return "georgia"
+            case .cambria:       return "cambria"
+            case .courierNew:    return "courier-new"
+            }
+        }
+
+        /// Case-insensitive lookup by CLI token or by display name.
+        init?(token: String) {
+            let wanted = token.trimmingCharacters(in: .whitespaces).lowercased()
+            guard let match = Self.allCases.first(where: {
+                $0.cliToken == wanted || $0.wordFontName.lowercased() == wanted
+            }) else { return nil }
+            self = match
+        }
+
+        /// Comma-separated tokens for help text and error messages.
+        static var advertisedTokens: String {
+            allCases.map(\.cliToken).joined(separator: ", ")
+        }
+    }
+
+    /// Apply the CLI or MCP font and size arguments. Both front ends call this
+    /// so they accept and reject exactly the same values. Returns an error
+    /// message, leaving the configuration untouched, when either is invalid.
+    mutating func apply(font: String?, size: Double?) -> String? {
+        var updated = self
+        if let font {
+            guard let family = FontFamily(token: font) else {
+                return "Unknown DOCX font '\(font)'. Valid fonts: \(FontFamily.advertisedTokens)."
+            }
+            updated.fontFamily = family
+        }
+        if let size {
+            guard size.isFinite, Self.sizeRange.contains(size) else {
+                return "DOCX font size must be between \(Int(Self.sizeRange.lowerBound)) and \(Int(Self.sizeRange.upperBound)) points; got \(size)."
+            }
+            updated.fontSizePoints = size
+        }
+        self = updated
+        return nil
+    }
+
+    /// The size actually written, kept inside `sizeRange`. A non-finite value
+    /// falls back to the default rather than producing an invalid w:sz.
+    var clampedSize: Double {
+        guard fontSizePoints.isFinite else { return Self.defaultConfiguration.fontSizePoints }
+        return min(max(fontSizePoints, Self.sizeRange.lowerBound), Self.sizeRange.upperBound)
+    }
+
+    static var defaultConfiguration: DOCXConfiguration {
+        DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 11)
+    }
+}
+
 // MARK: - Export Configuration Container
 
 // MARK: - Filename Date Format
@@ -579,6 +681,7 @@ struct ExportConfigurations: Codable {
     var pdfVector: PDFVectorConfiguration
     var latex: LaTeXConfiguration
     var rtf: RTFConfiguration
+    var docx: DOCXConfiguration
 
     // General export options
     var addDateToFilename: Bool = false
@@ -634,7 +737,8 @@ struct ExportConfigurations: Codable {
             pdf: .defaultConfiguration,
             pdfVector: .defaultConfiguration,
             latex: .defaultConfiguration,
-            rtf: .defaultConfiguration
+            rtf: .defaultConfiguration,
+            docx: .defaultConfiguration
         )
     }
 
@@ -657,7 +761,7 @@ struct ExportConfigurations: Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case html, pdf, pdfVector, latex, rtf
+        case html, pdf, pdfVector, latex, rtf, docx
         case addDateToFilename, filenameDateFormat, includeAttachments
         case sharedAttachmentsFolder, incrementalSync
         case destination
@@ -669,6 +773,7 @@ struct ExportConfigurations: Codable {
     init(html: HTMLConfiguration, pdf: PDFConfiguration,
          pdfVector: PDFVectorConfiguration = .defaultConfiguration,
          latex: LaTeXConfiguration, rtf: RTFConfiguration,
+         docx: DOCXConfiguration = .defaultConfiguration,
          addDateToFilename: Bool = false, filenameDateFormat: FilenameDateFormat = .iso,
          includeAttachments: Bool = true, sharedAttachmentsFolder: Bool = false,
          concatenateOutput: Bool = false, incrementalSync: Bool = false,
@@ -678,6 +783,7 @@ struct ExportConfigurations: Codable {
         self.pdfVector = pdfVector
         self.latex = latex
         self.rtf = rtf
+        self.docx = docx
         self.addDateToFilename = addDateToFilename
         self.filenameDateFormat = filenameDateFormat
         self.includeAttachments = includeAttachments
@@ -697,6 +803,8 @@ struct ExportConfigurations: Codable {
         pdfVector = try c.decodeIfPresent(PDFVectorConfiguration.self, forKey: .pdfVector) ?? .defaultConfiguration
         latex = try c.decode(LaTeXConfiguration.self, forKey: .latex)
         rtf = try c.decode(RTFConfiguration.self, forKey: .rtf)
+        // Added for #48; settings saved by an older build decode without it.
+        docx = try c.decodeIfPresent(DOCXConfiguration.self, forKey: .docx) ?? .defaultConfiguration
         addDateToFilename = try c.decodeIfPresent(Bool.self, forKey: .addDateToFilename) ?? false
         filenameDateFormat = try c.decodeIfPresent(FilenameDateFormat.self, forKey: .filenameDateFormat) ?? .iso
         includeAttachments = try c.decodeIfPresent(Bool.self, forKey: .includeAttachments) ?? true
@@ -726,6 +834,7 @@ struct ExportConfigurations: Codable {
         try c.encode(pdfVector, forKey: .pdfVector)
         try c.encode(latex, forKey: .latex)
         try c.encode(rtf, forKey: .rtf)
+        try c.encode(docx, forKey: .docx)
         try c.encode(addDateToFilename, forKey: .addDateToFilename)
         try c.encode(filenameDateFormat, forKey: .filenameDateFormat)
         try c.encode(includeAttachments, forKey: .includeAttachments)

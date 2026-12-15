@@ -1350,6 +1350,52 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(decoded.destination, configs.destination)
     }
 
+    // MARK: - DOCX typography (#48)
+
+    func test_legacyConfigurationsWithoutDOCX_decodeToTheDefault() throws {
+        // Settings saved before #48 have no "docx" key.
+        let legacy = """
+        {"html":\(try encoded(ExportConfigurations.default.html)),
+         "pdf":\(try encoded(ExportConfigurations.default.pdf)),
+         "latex":\(try encoded(ExportConfigurations.default.latex)),
+         "rtf":\(try encoded(ExportConfigurations.default.rtf))}
+        """
+        let decoded = try JSONDecoder().decode(
+            ExportConfigurations.self, from: Data(legacy.utf8))
+
+        XCTAssertEqual(decoded.docx, .defaultConfiguration)
+        XCTAssertEqual(decoded.docx.fontFamily, .calibri)
+        XCTAssertEqual(decoded.docx.fontSizePoints, 11)
+    }
+
+    func test_docxConfiguration_persistsThroughJSONEncoder() throws {
+        // Goes through the hand-written encode(to:), so a missing encode
+        // line would silently reset the GUI choice on every launch.
+        var configs = ExportConfigurations.default
+        configs.docx = DOCXConfiguration(fontFamily: .arial, fontSizePoints: 9)
+
+        let data = try JSONEncoder().encode(configs)
+        let decoded = try JSONDecoder().decode(ExportConfigurations.self, from: data)
+
+        XCTAssertEqual(decoded.docx, configs.docx)
+    }
+
+    func test_docxFontFamily_roundTripsThroughItsCLIToken() {
+        for family in DOCXConfiguration.FontFamily.allCases {
+            XCTAssertEqual(DOCXConfiguration.FontFamily(token: family.cliToken), family)
+            XCTAssertEqual(DOCXConfiguration.FontFamily(token: family.wordFontName), family)
+        }
+        XCTAssertNil(DOCXConfiguration.FontFamily(token: "comic-sans"))
+        XCTAssertNil(DOCXConfiguration.FontFamily(token: ""))
+    }
+
+    func test_docxClampedSize_staysInRange() {
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 4).clampedSize, 8)
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 100).clampedSize, 72)
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 10.5).clampedSize, 10.5)
+        XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: .nan).clampedSize, 11)
+    }
+
     private func encoded<T: Encodable>(_ value: T) throws -> String {
         String(data: try JSONEncoder().encode(value), encoding: .utf8) ?? "{}"
     }
