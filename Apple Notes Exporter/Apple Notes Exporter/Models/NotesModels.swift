@@ -179,6 +179,78 @@ struct FolderVisibilityReport {
     let columns: [String: Bool]
 }
 
+/// Name-free aggregates over a library's folders, for bug reports about
+/// folders the exporter shows that Apple Notes does not (`list-folders
+/// --diagnose`). Holds counts only: no folder titles or identifiers.
+struct FolderDiagnostics: Encodable, Equatable {
+    let schemaVersion: Int?
+    let visibilityAvailable: Bool
+    let columns: [String: Bool]
+    let totalFolders: Int
+    let visibleFolders: Int
+    let hiddenFolders: Int
+    /// Folder count per full reason combination ("none", "marked+ancestor").
+    let reasonCombinations: [String: Int]
+    /// Folder count per reason bit; a folder counts once for each bit set.
+    let reasonCounts: [String: Int]
+    /// Folder count per raw ZFOLDERTYPE value ("null" when unset).
+    let folderTypes: [String: Int]
+    /// Parent state: "none", "visible", "hidden" or "dangling" (the parent
+    /// is not a folder row, such as an account or a missing row).
+    let parentStates: [String: Int]
+    /// Owner state: see `FolderOwnerState.label`.
+    let ownerStates: [String: Int]
+    /// Folders whose title is shared with at least one other folder.
+    let foldersWithDuplicateTitles: Int
+
+    init(report: FolderVisibilityReport) {
+        let records = report.records
+        schemaVersion = report.schemaVersion
+        visibilityAvailable = report.visibilityAvailable
+        columns = report.columns
+        totalFolders = records.count
+        hiddenFolders = records.filter(\.isHidden).count
+        visibleFolders = totalFolders - hiddenFolders
+
+        var combinations: [String: Int] = [:]
+        var perBit: [String: Int] = [:]
+        var types: [String: Int] = [:]
+        var owners: [String: Int] = [:]
+        for record in records {
+            combinations[record.hiddenReason.label, default: 0] += 1
+            for name in record.hiddenReason.names { perBit[name, default: 0] += 1 }
+            types[record.folderType.map { String($0) } ?? "null", default: 0] += 1
+            owners[record.ownerState.label, default: 0] += 1
+        }
+        reasonCombinations = combinations
+        reasonCounts = perBit
+        folderTypes = types
+        ownerStates = owners
+
+        var byId: [String: FolderVisibilityRecord] = [:]
+        for record in records { byId[record.folder.id] = record }
+        var parents: [String: Int] = [:]
+        for record in records {
+            let state: String
+            if let parentId = record.folder.parentId {
+                if let parent = byId[parentId] {
+                    state = parent.isHidden ? "hidden" : "visible"
+                } else {
+                    state = "dangling"
+                }
+            } else {
+                state = "none"
+            }
+            parents[state, default: 0] += 1
+        }
+        parentStates = parents
+
+        var titleCounts: [String: Int] = [:]
+        for record in records { titleCounts[record.folder.name, default: 0] += 1 }
+        foldersWithDuplicateTitles = titleCounts.values.filter { $0 > 1 }.reduce(0, +)
+    }
+}
+
 // MARK: - Note
 
 /// Represents an individual note with all its content and metadata

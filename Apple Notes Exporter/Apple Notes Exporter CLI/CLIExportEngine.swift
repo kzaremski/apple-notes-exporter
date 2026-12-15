@@ -764,6 +764,10 @@ actor CLIExportEngine {
         try await repository.fetchFolders()
     }
 
+    func fetchFolderVisibility() async throws -> FolderVisibilityReport {
+        try await repository.fetchFolderVisibility()
+    }
+
     func fetchNotes(includeDeleted: Bool = false) async throws -> [NotesNote] {
         try await repository.fetchNotes(includeDeleted: includeDeleted)
     }
