@@ -452,6 +452,64 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertTrue(matchingFolderIds(filter: "  ", folders: folders).isEmpty)
     }
 
+    // MARK: - Hidden folder filters
+
+    func test_hiddenFolderFilters_acceptIdsOnly() {
+        let shown = [folder("10", name: "Work")]
+        let hidden = [folder("15", name: "Old"), folder("16", name: "Old Child", parent: "15")]
+
+        XCTAssertEqual(hiddenFolderFilters(filters: ["15"], folders: shown, hiddenFolders: hidden), ["15"])
+        // By name a hidden folder is not reachable, and a shown folder wins.
+        XCTAssertTrue(hiddenFolderFilters(filters: ["Old"], folders: shown, hiddenFolders: hidden).isEmpty)
+        XCTAssertTrue(hiddenFolderFilters(filters: ["10", "Recently Deleted"], folders: shown,
+                                          hiddenFolders: hidden).isEmpty)
+
+        // A hidden id is never "unknown"; a hidden name still is.
+        XCTAssertTrue(unmatchedFolderFilters(filters: ["15"], folders: shown, hiddenFolders: hidden).isEmpty)
+        XCTAssertEqual(unmatchedFolderFilters(filters: ["15"], folders: shown), ["15"])
+        XCTAssertEqual(unmatchedFolderFilters(filters: ["Old"], folders: shown, hiddenFolders: hidden), ["Old"])
+    }
+
+    func test_applyNoteSelection_hiddenFolderIdSelectsItsDeletedNotes() {
+        let shown = [folder("10", name: "Work")]
+        let hidden = [folder("15", name: "Old"), folder("16", name: "Old Child", parent: "15")]
+        func note(_ id: String, folderId: String, deleted: Bool) -> NotesNote {
+            NotesNote(
+                id: id, title: id, plaintext: "", htmlBody: nil,
+                creationDate: Date(), modificationDate: Date(),
+                folderId: folderId, accountId: "1", attachments: [], isDeleted: deleted
+            )
+        }
+        let notes = [
+            note("live", folderId: "10", deleted: false),
+            note("old", folderId: "15", deleted: true),
+            note("old-child", folderId: "16", deleted: true),
+            note("other-trash", folderId: "99", deleted: true),
+        ]
+        func select(includeDeleted: Bool, subfolders: Bool = true) -> Set<String> {
+            Set(applyNoteSelection(
+                notes: notes, folders: shown, folderFilters: ["15"], matchContains: false,
+                includeSubfolders: subfolders, includeDeleted: includeDeleted, noteIds: [],
+                hiddenFolders: hidden
+            ).map(\.id))
+        }
+        XCTAssertEqual(select(includeDeleted: true), ["old", "old-child"])
+        XCTAssertEqual(select(includeDeleted: true, subfolders: false), ["old"])
+        // Callers reject this case up front; the selection alone must still
+        // never return deleted notes without includeDeleted.
+        XCTAssertTrue(select(includeDeleted: false).allSatisfy { !$0.hasPrefix("old") })
+    }
+
+    func test_hiddenFolderFilterMessage_namesTheRemedy() {
+        let one = hiddenFolderFilterMessage(["15"], remedy: "Add --include-deleted")
+        XCTAssertTrue(one.hasPrefix("Folder '15' is hidden"), one)
+        XCTAssertTrue(one.contains("its notes"), one)
+        XCTAssertTrue(one.hasSuffix("Add --include-deleted to select them."), one)
+        let two = hiddenFolderFilterMessage(["15", "16"], remedy: "Set include_deleted")
+        XCTAssertTrue(two.hasPrefix("Folders '15', '16' are hidden"), two)
+        XCTAssertTrue(two.contains("their notes"), two)
+    }
+
     // MARK: - listedFolderName
 
     func test_listedFolderName_deletedNotesShowRecentlyDeleted() {

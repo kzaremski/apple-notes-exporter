@@ -419,6 +419,25 @@ final class FolderVisibilityTests: XCTestCase {
         XCTAssertEqual(trashOnly.map(\.id), ["101"])
     }
 
+    func test_hiddenFolderId_selectsItsNotesOnlyWithDeleted() async throws {
+        let repository = DatabaseNotesRepository(databasePath: try makeLibrary())
+        let folders = try await repository.fetchFolders()
+        let hidden = try await repository.fetchFolderVisibility().hiddenFolders
+        XCTAssertEqual(ids(hidden, \.id), Self.hiddenFolders)
+
+        // The id list-folders --include-hidden prints for the deleted folder.
+        let filter = [String(PK.marked)]
+        XCTAssertTrue(unmatchedFolderFilters(filters: filter, folders: folders, hiddenFolders: hidden).isEmpty)
+        XCTAssertEqual(hiddenFolderFilters(filters: filter, folders: folders, hiddenFolders: hidden), filter)
+
+        let notes = try await repository.fetchNotes(includeDeleted: true)
+        let selected = applyNoteSelection(
+            notes: notes, folders: folders, folderFilters: filter, matchContains: false,
+            includeSubfolders: true, includeDeleted: true, noteIds: [], hiddenFolders: hidden)
+        // The deleted folder's grandchild holds the only note under it.
+        XCTAssertEqual(ids(selected, \.id), [PK.grandchildNote])
+    }
+
     // MARK: - GUI selection refresh
 
     func test_refreshSelection_recentlyDeletedNodeCoversNewDeletedNotes() {

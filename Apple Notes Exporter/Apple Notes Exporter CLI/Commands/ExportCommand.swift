@@ -76,7 +76,7 @@ struct ExportCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Filter by account name (partial match, case-insensitive).")
     var account: String?
 
-    @Option(name: .long, help: "Folder name (exact, case-insensitive) or folder id. Repeat or comma-separate to select several. Includes subfolders unless --no-subfolders.")
+    @Option(name: .long, help: "Folder name (exact, case-insensitive) or folder id. Repeat or comma-separate to select several. Includes subfolders unless --no-subfolders. A hidden folder id (list-folders --include-hidden) needs --include-deleted.")
     var folder: [String] = []
 
     @Flag(name: .long, help: "Treat --folder as a case-insensitive substring instead of an exact name.")
@@ -315,12 +315,18 @@ struct ExportCommand: AsyncParsableCommand {
             throw ExitCode(CLIError.databaseUnavailable.exitCode)
         }
 
+        // Hidden folders (list-folders --include-hidden) may be named by id.
+        // Only fetched when there is a folder filter to check.
+        let hiddenFolders = folder.isEmpty
+            ? []
+            : ((try? await engine.fetchFolderVisibility())?.hiddenFolders ?? [])
         // A mistyped --folder must not fall through to "no filter" and export
         // the whole library. Fail before doing any work.
         let unmatched = unmatchedFolderFilters(
             filters: folder,
             folders: folders,
-            matchContains: folderContains
+            matchContains: folderContains,
+            hiddenFolders: hiddenFolders
         )
         if !unmatched.isEmpty {
             CLIOutput.writeError(.unknownFolder(
@@ -328,6 +334,13 @@ struct ExportCommand: AsyncParsableCommand {
                 available: folders.map(\.name).sorted()
             ))
             throw ExitCode(CLIError.unknownFolder(requested: unmatched, available: []).exitCode)
+        }
+        let wantsTrash = parseListArgument(folder).contains { isRecentlyDeletedFolderName($0) }
+        let hiddenRequested = hiddenFolderFilters(
+            filters: folder, folders: folders, hiddenFolders: hiddenFolders, matchContains: folderContains)
+        if !hiddenRequested.isEmpty && !includeDeleted && !wantsTrash {
+            CLIOutput.writeError(.hiddenFolder(requested: hiddenRequested))
+            throw ExitCode(CLIError.hiddenFolder(requested: hiddenRequested).exitCode)
         }
 
         var filtered = applyNoteSelection(
@@ -337,7 +350,8 @@ struct ExportCommand: AsyncParsableCommand {
             matchContains: folderContains,
             includeSubfolders: !noSubfolders,
             includeDeleted: includeDeleted,
-            noteIds: notes.map { [$0] } ?? []
+            noteIds: notes.map { [$0] } ?? [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountFilter = account?.lowercased() {

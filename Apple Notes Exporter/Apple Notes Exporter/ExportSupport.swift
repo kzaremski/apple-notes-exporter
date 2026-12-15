@@ -1298,11 +1298,13 @@ func isRecentlyDeletedFolderName(_ name: String) -> Bool {
 /// Folder IDs matching `filters` (comma-separated or repeated).
 /// Default match is exact folder id or case-insensitive exact name.
 /// `matchContains` restores substring matching. Descendants are included unless disabled.
+/// With `matchNames` off only exact ids match (used for hidden folders).
 func matchingFolderIds(
     filters: [String],
     folders: [NotesFolder],
     matchContains: Bool = false,
-    includeDescendants: Bool = true
+    includeDescendants: Bool = true,
+    matchNames: Bool = true
 ) -> Set<String> {
     let tokens = parseListArgument(filters)
     guard !tokens.isEmpty else { return [] }
@@ -1313,8 +1315,8 @@ func matchingFolderIds(
         let lowered = token.lowercased()
         let hits = folders.filter { folder in
             folder.id.caseInsensitiveCompare(token) == .orderedSame
-                || folder.name.compare(token, options: .caseInsensitive) == .orderedSame
-                || (matchContains && folder.name.lowercased().contains(lowered))
+                || (matchNames && folder.name.compare(token, options: .caseInsensitive) == .orderedSame)
+                || (matchNames && matchContains && folder.name.lowercased().contains(lowered))
         }
         for folder in hits { matched.insert(folder.id) }
     }
@@ -1350,23 +1352,67 @@ func matchingFolderIds(filter: String, folders: [NotesFolder]) -> Set<String> {
 /// reaches `selectedNotes`, so a mistyped `--folder` would otherwise select the
 /// whole library instead of nothing. Callers use this to fail loudly instead.
 /// Recently Deleted is never in the folder list (on stores that keep it as a
-/// folder row, that row is hidden), so it never counts as unmatched.
+/// folder row, that row is hidden), so it never counts as unmatched. Nor does
+/// the id of a folder in `hiddenFolders` (see `hiddenFolderFilters`).
 func unmatchedFolderFilters(
     filters: [String],
     folders: [NotesFolder],
-    matchContains: Bool = false
+    matchContains: Bool = false,
+    hiddenFolders: [NotesFolder] = []
 ) -> [String] {
     parseListArgument(filters).filter { token in
         if isRecentlyDeletedFolderName(token) { return false }
-        let lowered = token.lowercased()
-        return !folders.contains { folder in
-            folder.id.caseInsensitiveCompare(token) == .orderedSame
-                || folder.name.compare(token, options: .caseInsensitive) == .orderedSame
-                || (matchContains && folder.name.lowercased().contains(lowered))
+        if hiddenFolders.contains(where: { $0.id.caseInsensitiveCompare(token) == .orderedSame }) {
+            return false
         }
+        return !folderFilterMatchesShownFolder(token, folders: folders, matchContains: matchContains)
     }
 }
 
+private func folderFilterMatchesShownFolder(_ token: String, folders: [NotesFolder], matchContains: Bool) -> Bool {
+    let lowered = token.lowercased()
+    return folders.contains { folder in
+        folder.id.caseInsensitiveCompare(token) == .orderedSame
+            || folder.name.compare(token, options: .caseInsensitive) == .orderedSame
+            || (matchContains && folder.name.lowercased().contains(lowered))
+    }
+}
+
+/// Folder filters that name a hidden folder (one `list-folders
+/// --include-hidden` prints) by id and match no shown folder. Hidden folders
+/// are matched by id only, so a filter by name never reaches into them.
+///
+/// The notes of a hidden folder are Recently Deleted notes. Callers accept
+/// these filters when deleted notes are included and otherwise fail with
+/// `hiddenFolderFilterMessage`, instead of reporting an unknown folder.
+func hiddenFolderFilters(
+    filters: [String],
+    folders: [NotesFolder],
+    hiddenFolders: [NotesFolder],
+    matchContains: Bool = false
+) -> [String] {
+    parseListArgument(filters).filter { token in
+        !isRecentlyDeletedFolderName(token)
+            && !folderFilterMatchesShownFolder(token, folders: folders, matchContains: matchContains)
+            && hiddenFolders.contains { $0.id.caseInsensitiveCompare(token) == .orderedSame }
+    }
+}
+
+/// Error for folder filters naming hidden folders while deleted notes are
+/// not included. `remedy` names the option that includes them on the
+/// calling surface (a CLI flag, an MCP argument or a Shortcuts parameter).
+func hiddenFolderFilterMessage(_ tokens: [String], remedy: String) -> String {
+    let names = tokens.map { "'\($0)'" }.joined(separator: ", ")
+    let single = tokens.count == 1
+    let subject = single ? "Folder \(names) is" : "Folders \(names) are"
+    return "\(subject) hidden in Apple Notes (a deleted folder, a folder inside one, "
+        + "a folder of a deleted account, or Recently Deleted), so \(single ? "its" : "their") notes count as "
+        + "Recently Deleted notes. \(remedy) to select them."
+}
+
+/// Apply CLI/MCP/Shortcuts note selection. `hiddenFolders` lets a filter
+/// name a hidden folder by id; its notes (all Recently Deleted) are selected
+/// only when deleted notes are kept.
 func applyNoteSelection(
     notes: [NotesNote],
     folders: [NotesFolder],
@@ -1374,17 +1420,27 @@ func applyNoteSelection(
     matchContains: Bool,
     includeSubfolders: Bool,
     includeDeleted: Bool,
-    noteIds: [String]
+    noteIds: [String],
+    hiddenFolders: [NotesFolder] = []
 ) -> [NotesNote] {
     let tokens = parseListArgument(folderFilters)
     let wantsTrash = tokens.contains { isRecentlyDeletedFolderName($0) }
     let keepDeleted = includeDeleted || wantsTrash
-    let folderIds = matchingFolderIds(
+    var folderIds = matchingFolderIds(
         filters: tokens,
         folders: folders,
         matchContains: matchContains,
         includeDescendants: includeSubfolders
     )
+    if keepDeleted && !hiddenFolders.isEmpty {
+        folderIds.formUnion(matchingFolderIds(
+            filters: hiddenFolderFilters(filters: tokens, folders: folders,
+                                         hiddenFolders: hiddenFolders, matchContains: matchContains),
+            folders: hiddenFolders,
+            includeDescendants: includeSubfolders,
+            matchNames: false
+        ))
+    }
     return selectedNotes(
         from: notes,
         folderIds: folderIds,

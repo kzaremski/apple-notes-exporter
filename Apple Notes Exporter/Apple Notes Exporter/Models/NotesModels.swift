@@ -177,6 +177,12 @@ struct FolderVisibilityReport {
     let visibilityAvailable: Bool
     /// Which folder state columns ZICCLOUDSYNCINGOBJECT has.
     let columns: [String: Bool]
+
+    /// The folders Apple Notes does not show. Their notes are Recently
+    /// Deleted notes, and a folder filter may name one by id.
+    var hiddenFolders: [NotesFolder] {
+        records.filter(\.isHidden).map(\.folder)
+    }
 }
 
 /// Name-free aggregates over a library's folders, for bug reports about
