@@ -95,6 +95,162 @@ struct NotesFolder: NotesItem {
     }
 }
 
+// MARK: - Folder Visibility
+
+/// Why Apple Notes does not show a folder. Mirrors the ANE_FOLDER_HIDDEN_*
+/// bits in AppleNotesKit.h. Only the bits in `hidingMask` hide a folder;
+/// the rest are recorded for diagnostics.
+struct FolderHiddenReason: OptionSet, Hashable {
+    let rawValue: Int
+
+    static let marked = FolderHiddenReason(rawValue: 1)
+    static let trash = FolderHiddenReason(rawValue: 2)
+    static let account = FolderHiddenReason(rawValue: 4)
+    static let placeholder = FolderHiddenReason(rawValue: 8)
+    static let ancestor = FolderHiddenReason(rawValue: 16)
+    static let smart = FolderHiddenReason(rawValue: 32)
+    static let encrypted = FolderHiddenReason(rawValue: 64)
+    static let minVersion = FolderHiddenReason(rawValue: 128)
+
+    /// The reasons that hide a folder and its notes (ANE_FOLDER_HIDING_MASK).
+    static let hidingMask: FolderHiddenReason = [.marked, .trash, .account, .ancestor]
+
+    /// Names in bit order, for diagnostics output.
+    static let named: [(FolderHiddenReason, String)] = [
+        (.marked, "marked"), (.trash, "trash"), (.account, "account"),
+        (.placeholder, "placeholder"), (.ancestor, "ancestor"), (.smart, "smart"),
+        (.encrypted, "encrypted"), (.minVersion, "minVersion"),
+    ]
+
+    var hidesFolder: Bool { !intersection(.hidingMask).isEmpty }
+
+    /// Names of the set bits in bit order. Unknown bits are named by value.
+    var names: [String] {
+        var result = Self.named.filter { self.contains($0.0) }.map { $0.1 }
+        let known = Self.named.reduce(0) { $0 | $1.0.rawValue }
+        let unknown = rawValue & ~known
+        if unknown != 0 { result.append("bits\(unknown)") }
+        return result
+    }
+
+    /// "none", or the set bit names joined with "+".
+    var label: String { isEmpty ? "none" : names.joined(separator: "+") }
+}
+
+/// State of a folder's owning account (ANE_FOLDER_OWNER_* in AppleNotesKit.h).
+enum FolderOwnerState: Int {
+    case unknown = 0
+    case none = 1
+    case live = 2
+    case deleted = 3
+    case missing = 4
+
+    var label: String {
+        switch self {
+        case .unknown: return "unknown"
+        case .none: return "none"
+        case .live: return "live"
+        case .deleted: return "deleted"
+        case .missing: return "missing"
+        }
+    }
+}
+
+/// One folder row with its visibility state.
+struct FolderVisibilityRecord {
+    let folder: NotesFolder
+    var hiddenReason: FolderHiddenReason = []
+    /// ZFOLDERTYPE, nil when NULL or when the schema has no such column.
+    var folderType: Int? = nil
+    var ownerState: FolderOwnerState = .unknown
+
+    var isHidden: Bool { hiddenReason.hidesFolder }
+}
+
+/// Every folder of a library with its visibility, plus the schema facts the
+/// diagnostics report needs.
+struct FolderVisibilityReport {
+    let records: [FolderVisibilityRecord]
+    /// Detected schema version (an ane_version raw value), nil when unknown.
+    let schemaVersion: Int?
+    /// False when the parser fell back to the minimal folder query.
+    let visibilityAvailable: Bool
+    /// Which folder state columns ZICCLOUDSYNCINGOBJECT has.
+    let columns: [String: Bool]
+}
+
+/// Name-free aggregates over a library's folders, for bug reports about
+/// folders the exporter shows that Apple Notes does not (`list-folders
+/// --diagnose`). Holds counts only: no folder titles or identifiers.
+struct FolderDiagnostics: Encodable, Equatable {
+    let schemaVersion: Int?
+    let visibilityAvailable: Bool
+    let columns: [String: Bool]
+    let totalFolders: Int
+    let visibleFolders: Int
+    let hiddenFolders: Int
+    /// Folder count per full reason combination ("none", "marked+ancestor").
+    let reasonCombinations: [String: Int]
+    /// Folder count per reason bit; a folder counts once for each bit set.
+    let reasonCounts: [String: Int]
+    /// Folder count per raw ZFOLDERTYPE value ("null" when unset).
+    let folderTypes: [String: Int]
+    /// Parent state: "none", "visible", "hidden" or "dangling" (the parent
+    /// is not a folder row, such as an account or a missing row).
+    let parentStates: [String: Int]
+    /// Owner state: see `FolderOwnerState.label`.
+    let ownerStates: [String: Int]
+    /// Folders whose title is shared with at least one other folder.
+    let foldersWithDuplicateTitles: Int
+
+    init(report: FolderVisibilityReport) {
+        let records = report.records
+        schemaVersion = report.schemaVersion
+        visibilityAvailable = report.visibilityAvailable
+        columns = report.columns
+        totalFolders = records.count
+        hiddenFolders = records.filter(\.isHidden).count
+        visibleFolders = totalFolders - hiddenFolders
+
+        var combinations: [String: Int] = [:]
+        var perBit: [String: Int] = [:]
+        var types: [String: Int] = [:]
+        var owners: [String: Int] = [:]
+        for record in records {
+            combinations[record.hiddenReason.label, default: 0] += 1
+            for name in record.hiddenReason.names { perBit[name, default: 0] += 1 }
+            types[record.folderType.map { String($0) } ?? "null", default: 0] += 1
+            owners[record.ownerState.label, default: 0] += 1
+        }
+        reasonCombinations = combinations
+        reasonCounts = perBit
+        folderTypes = types
+        ownerStates = owners
+
+        var byId: [String: FolderVisibilityRecord] = [:]
+        for record in records { byId[record.folder.id] = record }
+        var parents: [String: Int] = [:]
+        for record in records {
+            let state: String
+            if let parentId = record.folder.parentId {
+                if let parent = byId[parentId] {
+                    state = parent.isHidden ? "hidden" : "visible"
+                } else {
+                    state = "dangling"
+                }
+            } else {
+                state = "none"
+            }
+            parents[state, default: 0] += 1
+        }
+        parentStates = parents
+
+        var titleCounts: [String: Int] = [:]
+        for record in records { titleCounts[record.folder.name, default: 0] += 1 }
+        foldersWithDuplicateTitles = titleCounts.values.filter { $0 > 1 }.reduce(0, +)
+    }
+}
+
 // MARK: - Note
 
 /// Represents an individual note with all its content and metadata
@@ -110,8 +266,15 @@ struct NotesNote: NotesItem {
     let attachments: [NotesAttachment]
     /// ZIDENTIFIER UUID used in applenotes:note/ links. Empty for legacy notes.
     var identifier: String = ""
-    /// True when ZMARKEDFORDELETION is set (Recently Deleted).
+    /// True for a note in Recently Deleted: the note is marked for deletion
+    /// (ZMARKEDFORDELETION), or it sits in a folder Apple Notes does not show
+    /// (the Recently Deleted folder itself, a deleted folder or one under it,
+    /// or a folder of a deleted account). Such notes are left out unless
+    /// deleted notes are requested, and export under "Recently Deleted".
     var isDeleted: Bool = false
+    /// True when the note's folder is one Apple Notes does not show. Always
+    /// implies `isDeleted`; kept separately for diagnostics.
+    var isInHiddenFolder: Bool = false
 
     var name: String { title }
     var description: String { title }
@@ -258,6 +421,13 @@ struct NotesHierarchy {
         let accountIds = Set(accounts.map { $0.id })
         let folderIds = Set(folders.map { $0.id })
 
+        // Recently Deleted notes (only present when the caller fetched them)
+        // never go into a regular folder: their folder is hidden or they are
+        // marked for deletion. Each account shows them in one trailing
+        // "Recently Deleted" node, where the exporter writes them too.
+        let deletedNotes = notes.filter(\.isDeleted)
+        let notes = deletedNotes.isEmpty ? notes : notes.filter { !$0.isDeleted }
+
         // Infer a missing folder account from notes in that folder, then
         // the first real account. Treat a parent that is not a known folder
         // or account as a root (CloudKit often stores the parent only in
@@ -356,10 +526,34 @@ struct NotesHierarchy {
                 }
             }
 
+            let deletedInAccount = deletedNotes.filter { note in
+                note.accountId == account.id
+                    || (!accountIds.contains(note.accountId) && account.id == accounts.first?.id)
+            }
+            .sorted { sortNotes($0, $1, by: sortBy) }
+            if !deletedInAccount.isEmpty {
+                folderNodes.append(FolderNode(
+                    folder: NotesFolder(
+                        id: recentlyDeletedNodeId(forAccount: account.id),
+                        name: recentlyDeletedFolderName,
+                        parentId: nil,
+                        accountId: account.id
+                    ),
+                    subfolders: [],
+                    notes: deletedInAccount
+                ))
+            }
+
             return AccountNode(account: account, folders: folderNodes)
         }
 
         return NotesHierarchy(accounts: accountNodes)
+    }
+
+    /// Id of the synthetic Recently Deleted node of an account. Not a real
+    /// folder id, like the "unfiled-" placeholder.
+    static func recentlyDeletedNodeId(forAccount accountId: String) -> String {
+        "recently-deleted-\(accountId)"
     }
 
     private static func collectNoteIds(from node: FolderNode) -> Set<String> {

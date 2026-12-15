@@ -27,6 +27,7 @@
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -142,6 +143,28 @@ static void _att_map_free(_att_map *map)
     map->count = 0;
 }
 
+/* ── Folder visibility cache ───────────────────────────────── */
+/* Every ICFolder row, read once per handle. hidden_reason needs the */
+/* whole folder table (ancestors, owners), so it cannot be decided   */
+/* row by row inside one SELECT without a recursive CTE.             */
+
+typedef struct {
+    int64_t pk;
+    size_t  index;      /* into _folder_cache.rows */
+} _folder_pk_entry;
+
+typedef struct {
+    ane_folder       *rows;        /* every folder row, titled or not */
+    int              *has_title;   /* parallel to rows */
+    size_t            count;
+    _folder_pk_entry *by_pk;       /* rows sorted by pk, for bsearch */
+    int               loaded;
+} _folder_cache;
+
+/* Longest parent chain the ancestor walk follows. Real folder trees are a
+ * handful of levels deep; the cap also stops a cyclic ZPARENT chain. */
+#define ANE_FOLDER_MAX_DEPTH 64
+
 /* ── Internal database handle ──────────────────────────────── */
 
 struct ane_db {
@@ -167,6 +190,13 @@ struct ane_db {
 
     /* Contentless stub rows dropped by the last modern note fetch */
     size_t        last_skipped_stub_notes;
+
+    /* STMT_FOLDERS layout: 1 for the full visibility query, 0 when it did
+     * not fit or did not prepare and the minimal query is used instead. */
+    int           folders_full_query;
+
+    /* Folder visibility table, built once per handle on first use. */
+    _folder_cache folder_cache;
 };
 
 /* ── Watermark constants ───────────────────────────────────── */
@@ -358,7 +388,8 @@ static const char *_resolve_mergeable_data_col(const ane_db *db);
 static const char *_resolve_uti_col(const ane_db *db);
 static const char *_resolve_folder_title_col(const ane_db *db);
 static void _note_account_sql(const ane_db *db, const char *prefix, char *buf, size_t buflen);
-static void _folder_account_sql(const ane_db *db, char *buf, size_t buflen);
+static void _folder_account_sql(const ane_db *db, const char *prefix, char *buf, size_t buflen);
+static void _folder_cache_free(_folder_cache *cache);
 
 /* ── Prepared statement cache ───────────────────────────────── */
 /* Statements are prepared once at open() with schema-specific   */
@@ -375,8 +406,10 @@ static void _prepare_statements(ane_db *db)
     const char *folder_col = _resolve_folder_col(db);
     char note_account_expr[256];
     char folder_account_expr[256];
+    char folder_account_expr_f[256];
     _note_account_sql(db, "note.", note_account_expr, sizeof(note_account_expr));
-    _folder_account_sql(db, folder_account_expr, sizeof(folder_account_expr));
+    _folder_account_sql(db, "", folder_account_expr, sizeof(folder_account_expr));
+    _folder_account_sql(db, "f.", folder_account_expr_f, sizeof(folder_account_expr_f));
     const char *folder_account_col = folder_account_expr;
     const char *mergeable_col = _resolve_mergeable_data_col(db);
     const char *uti_col = _resolve_uti_col(db);
@@ -475,17 +508,88 @@ static void _prepare_statements(ane_db *db)
     /* STMT_FOLDERS -- uses folder_title_col which probes ICFolder entities
      * separately from the note title column, since on macOS 15+ folders use
      * ZTITLE2 while notes use ZTITLE1. Account is COALESCE(ZOWNER, ZACCOUNT, ...)
-     * so a NULL ZOWNER does not become PK 0. */
-    snprintf(sql, sizeof(sql),
-        "SELECT  Z_PK, %s AS TITLE, ZPARENT, %s AS ACCOUNT_ID%s "
-        "FROM ZICCLOUDSYNCINGOBJECT "
-        "WHERE 1=1 AND Z_ENT = (SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = 'ICFolder') "
-        "AND (ZMARKEDFORDELETION IS NULL OR ZMARKEDFORDELETION = 0) "
-        "AND %s IS NOT NULL /*ank*/;",
-        folder_title_col, folder_account_col,
-        _has_column(db, "ZIDENTIFIER") ? ", ZIDENTIFIER" : "",
-        folder_title_col);
-    sqlite3_prepare_v2(db->sqlite, sql, -1, &db->stmts[STMT_FOLDERS], NULL);
+     * so a NULL ZOWNER does not become PK 0.
+     *
+     * The full query reads every ICFolder row, deleted and untitled ones
+     * included, plus the state columns _folder_cache_load turns into
+     * hidden_reason. Fixed column layout:
+     *   0 Z_PK, 1 TITLE, 2 ZPARENT, 3 ACCOUNT_ID, 4 ZIDENTIFIER,
+     *   5 ZMARKEDFORDELETION, 6 ZFOLDERTYPE, 7 ZNEEDSINITIALFETCHFROMCLOUD,
+     *   8 encrypted, 9 smart, 10 ZMINIMUMSUPPORTEDNOTESVERSION,
+     *   11 OWNER_DELETED.
+     * Columns the schema lacks are selected as NULL or 0 literals. The outer
+     * table is aliased f, and the owner subselect uses the f.-prefixed
+     * account expression; unprefixed, ZOWNER would bind to the inner table
+     * a and compare the account row with itself. OWNER_DELETED is NULL when
+     * the folder names no owner or the owner row does not exist. */
+    {
+        char identifier_sel[32], marked_sel[64], type_sel[32], placeholder_sel[64];
+        char encrypted_sel[64], smart_sel[128], minver_sel[64];
+        snprintf(identifier_sel, sizeof(identifier_sel), "%s",
+            _has_column(db, "ZIDENTIFIER") ? "f.ZIDENTIFIER" : "NULL");
+        snprintf(marked_sel, sizeof(marked_sel), "%s",
+            _has_column(db, "ZMARKEDFORDELETION") ? "COALESCE(f.ZMARKEDFORDELETION, 0)" : "0");
+        snprintf(type_sel, sizeof(type_sel), "%s",
+            _has_column(db, "ZFOLDERTYPE") ? "f.ZFOLDERTYPE" : "NULL");
+        snprintf(placeholder_sel, sizeof(placeholder_sel), "%s",
+            _has_column(db, "ZNEEDSINITIALFETCHFROMCLOUD")
+                ? "COALESCE(f.ZNEEDSINITIALFETCHFROMCLOUD, 0)" : "0");
+        snprintf(encrypted_sel, sizeof(encrypted_sel), "%s",
+            _has_column(db, "ZUNAPPLIEDENCRYPTEDRECORDDATA")
+                ? "(f.ZUNAPPLIEDENCRYPTEDRECORDDATA IS NOT NULL)" : "0");
+        snprintf(smart_sel, sizeof(smart_sel), "%s",
+            _has_column(db, "ZSMARTFOLDERQUERYJSON")
+                ? "(f.ZSMARTFOLDERQUERYJSON IS NOT NULL AND length(f.ZSMARTFOLDERQUERYJSON) > 0)"
+                : "0");
+        snprintf(minver_sel, sizeof(minver_sel), "%s",
+            _has_column(db, "ZMINIMUMSUPPORTEDNOTESVERSION")
+                ? "f.ZMINIMUMSUPPORTEDNOTESVERSION" : "NULL");
+        char owner_sel[384];
+        if (strcmp(folder_account_expr_f, "NULL") == 0) {
+            snprintf(owner_sel, sizeof(owner_sel), "NULL");
+        } else {
+            snprintf(owner_sel, sizeof(owner_sel),
+                "(SELECT %s FROM ZICCLOUDSYNCINGOBJECT a WHERE a.Z_PK = %s)",
+                _has_column(db, "ZMARKEDFORDELETION")
+                    ? "COALESCE(a.ZMARKEDFORDELETION, 0)" : "0",
+                folder_account_expr_f);
+        }
+
+        int written = snprintf(sql, sizeof(sql),
+            "SELECT  f.Z_PK, f.%s AS TITLE, f.ZPARENT, %s AS ACCOUNT_ID, %s, "
+            "%s, %s, %s, %s, %s, %s, %s AS OWNER_DELETED "
+            "FROM ZICCLOUDSYNCINGOBJECT f "
+            "WHERE 1=1 AND f.Z_ENT = (SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = 'ICFolder') /*ank*/;",
+            folder_title_col, folder_account_expr_f, identifier_sel,
+            marked_sel, type_sel, placeholder_sel, encrypted_sel, smart_sel,
+            minver_sel, owner_sel);
+        db->folders_full_query = 0;
+        if (written > 0 && (size_t)written < sizeof(sql)
+            && sqlite3_prepare_v2(db->sqlite, sql, -1,
+                   &db->stmts[STMT_FOLDERS], NULL) == SQLITE_OK
+            && db->stmts[STMT_FOLDERS]) {
+            db->folders_full_query = 1;
+        } else {
+            /* Truncated or rejected SQL must not leave the folder list
+             * empty. Fall back to the minimal query: live titled folders,
+             * no visibility state. ane_folder_visibility_available reports
+             * the fallback so the caller can log it. */
+            if (db->stmts[STMT_FOLDERS]) {
+                sqlite3_finalize(db->stmts[STMT_FOLDERS]);
+                db->stmts[STMT_FOLDERS] = NULL;
+            }
+            snprintf(sql, sizeof(sql),
+                "SELECT  Z_PK, %s AS TITLE, ZPARENT, %s AS ACCOUNT_ID%s "
+                "FROM ZICCLOUDSYNCINGOBJECT "
+                "WHERE 1=1 AND Z_ENT = (SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = 'ICFolder') "
+                "AND (ZMARKEDFORDELETION IS NULL OR ZMARKEDFORDELETION = 0) "
+                "AND %s IS NOT NULL /*ank*/;",
+                folder_title_col, folder_account_col,
+                _has_column(db, "ZIDENTIFIER") ? ", ZIDENTIFIER" : "",
+                folder_title_col);
+            sqlite3_prepare_v2(db->sqlite, sql, -1, &db->stmts[STMT_FOLDERS], NULL);
+        }
+    }
 
     /* STMT_NOTES -- varies by iOS version */
     if (is_ios11) {
@@ -900,6 +1004,7 @@ void ane_close(ane_db *db)
 
     _finalize_statements(db);
     _att_map_free(&db->att_cache);
+    _folder_cache_free(&db->folder_cache);
 
     if (db->sqlite)
         sqlite3_close(db->sqlite);
@@ -1005,13 +1110,14 @@ static void _note_account_sql(const ane_db *db, const char *prefix,
     _sql_coalesce(db, buf, buflen, prefix, all, sizeof(all) / sizeof(all[0]));
 }
 
-static void _folder_account_sql(const ane_db *db, char *buf, size_t buflen)
+static void _folder_account_sql(const ane_db *db, const char *prefix,
+                                char *buf, size_t buflen)
 {
     const char *cols[] = {
         "ZOWNER", "ZACCOUNT", "ZACCOUNT4", "ZACCOUNT3",
         "ZACCOUNT2", "ZACCOUNT7"
     };
-    _sql_coalesce(db, buf, buflen, "", cols, sizeof(cols) / sizeof(cols[0]));
+    _sql_coalesce(db, buf, buflen, prefix, cols, sizeof(cols) / sizeof(cols[0]));
 }
 
 static const char *_resolve_title_col(const ane_db *db)
@@ -1168,33 +1274,130 @@ ane_account *ane_fetch_accounts(ane_db *db, size_t *count)
 
 /* ── Folder queries ────────────────────────────────────────── */
 
-ane_folder *ane_fetch_folders(ane_db *db, size_t *count)
+static void _folder_cache_free(_folder_cache *cache)
 {
-    if (!db || !count) return NULL;
-    *count = 0;
+    if (!cache) return;
+    if (cache->rows) {
+        for (size_t i = 0; i < cache->count; i++) {
+            free(cache->rows[i].title);
+            free(cache->rows[i].account_id);
+            free(cache->rows[i].identifier);
+        }
+    }
+    free(cache->rows);
+    free(cache->has_title);
+    free(cache->by_pk);
+    memset(cache, 0, sizeof(*cache));
+}
+
+static int _folder_pk_cmp(const void *a, const void *b)
+{
+    int64_t x = ((const _folder_pk_entry *)a)->pk;
+    int64_t y = ((const _folder_pk_entry *)b)->pk;
+    return (x > y) - (x < y);
+}
+
+/* Row in the cache with this pk, or NULL. */
+static const ane_folder *_folder_cache_find(const _folder_cache *cache, int64_t pk)
+{
+    if (!cache->by_pk || cache->count == 0) return NULL;
+    _folder_pk_entry key = { pk, 0 };
+    const _folder_pk_entry *hit = (const _folder_pk_entry *)bsearch(
+        &key, cache->by_pk, cache->count, sizeof(_folder_pk_entry), _folder_pk_cmp);
+    return hit ? &cache->rows[hit->index] : NULL;
+}
+
+/* 1 when an identifier names the Recently Deleted container. Apple uses
+ * "TrashFolder-<account>" the way it uses "DefaultFolder-<account>" for the
+ * default folder. Compared case-insensitively, like SQL LIKE. */
+static int _folder_identifier_is_trash(const char *identifier)
+{
+    return identifier && strncasecmp(identifier, "TrashFolder", 11) == 0;
+}
+
+/* Hiding reasons a row carries on its own, before the ancestor walk. Reads
+ * the full STMT_FOLDERS layout documented in _prepare_statements. */
+static int _folder_row_reasons(sqlite3_stmt *stmt, const char *identifier,
+                               int64_t account_pk, int *folder_type, int *owner_state)
+{
+    int reasons = 0;
+    *folder_type = sqlite3_column_type(stmt, 6) == SQLITE_NULL
+        ? -1 : sqlite3_column_int(stmt, 6);
+
+    if (sqlite3_column_int(stmt, 5) != 0)
+        reasons |= ANE_FOLDER_HIDDEN_MARKED;
+    if (*folder_type == 1 || _folder_identifier_is_trash(identifier))
+        reasons |= ANE_FOLDER_HIDDEN_TRASH;
+    if (sqlite3_column_int(stmt, 7) != 0)
+        reasons |= ANE_FOLDER_HIDDEN_PLACEHOLDER;
+    if (sqlite3_column_int(stmt, 8) != 0)
+        reasons |= ANE_FOLDER_HIDDEN_ENCRYPTED;
+    if (sqlite3_column_int(stmt, 9) != 0 || *folder_type == 3)
+        reasons |= ANE_FOLDER_HIDDEN_SMART;
+    if (sqlite3_column_type(stmt, 10) != SQLITE_NULL
+        && sqlite3_column_int64(stmt, 10) > 0)
+        reasons |= ANE_FOLDER_HIDDEN_MINVERSION;
+
+    /* A folder with no owner, or an owner that points at no row, stays
+     * visible: NotesHierarchy places such folders in an account anyway, and
+     * hiding them would hide real notes on a damaged store. */
+    if (account_pk < 0) {
+        *owner_state = ANE_FOLDER_OWNER_NONE;
+    } else if (sqlite3_column_type(stmt, 11) == SQLITE_NULL) {
+        *owner_state = ANE_FOLDER_OWNER_MISSING;
+    } else if (sqlite3_column_int(stmt, 11) != 0) {
+        *owner_state = ANE_FOLDER_OWNER_DELETED;
+        reasons |= ANE_FOLDER_HIDDEN_ACCOUNT;
+    } else {
+        *owner_state = ANE_FOLDER_OWNER_LIVE;
+    }
+    return reasons;
+}
+
+/*
+ * Read every folder row once and work out hidden_reason for each. Runs
+ * lazily on the first folder or note fetch and is cached until ane_close.
+ * The legacy and fallback layouts carry no state columns, so their rows all
+ * get hidden_reason 0.
+ */
+static void _folder_cache_load(ane_db *db)
+{
+    _folder_cache *cache = &db->folder_cache;
+    if (cache->loaded) return;
+    cache->loaded = 1;
 
     int is_legacy = (db->version == ANE_VERSION_LEGACY);
     sqlite3_stmt *stmt = is_legacy
         ? db->stmts[STMT_LEGACY_FOLDERS]
         : db->stmts[STMT_FOLDERS];
-    if (!stmt) return NULL;
+    if (!stmt) return;
+    int full = !is_legacy && db->folders_full_query;
 
     sqlite3_reset(stmt);
 
     size_t capacity = 64;
-    ane_folder *folders = (ane_folder *)calloc(capacity, sizeof(ane_folder));
-    if (!folders) return NULL;
+    cache->rows = (ane_folder *)calloc(capacity, sizeof(ane_folder));
+    cache->has_title = (int *)calloc(capacity, sizeof(int));
+    if (!cache->rows || !cache->has_title) {
+        _folder_cache_free(cache);
+        cache->loaded = 1;
+        return;
+    }
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
-        if (*count >= capacity) {
-            capacity *= 2;
-            ane_folder *nf = (ane_folder *)realloc(folders,
-                capacity * sizeof(ane_folder));
+        if (cache->count >= capacity) {
+            size_t ncap = capacity * 2;
+            ane_folder *nf = (ane_folder *)realloc(cache->rows, ncap * sizeof(ane_folder));
             if (!nf) break;
-            folders = nf;
+            cache->rows = nf;
+            int *nt = (int *)realloc(cache->has_title, ncap * sizeof(int));
+            if (!nt) break;
+            cache->has_title = nt;
+            capacity = ncap;
         }
 
-        ane_folder *f = &folders[*count];
+        ane_folder *f = &cache->rows[cache->count];
+        memset(f, 0, sizeof(*f));
         f->pk = sqlite3_column_int64(stmt, 0);
         f->title = _strdup_col(stmt, 1);
         f->parent_pk = is_legacy ? -1
@@ -1208,16 +1411,117 @@ ane_folder *ane_fetch_folders(ane_db *db, size_t *count)
                 : sqlite3_column_int64(stmt, acct_col);
         }
         f->account_id = NULL;  /* resolved later by caller */
-        /* ZIDENTIFIER is appended last and only when the schema has it, so the
-         * column count tells us whether it is there without tracking flags. */
-        f->identifier = (!is_legacy && sqlite3_column_count(stmt) > 4)
-            ? _strdup_col(stmt, 4)
-            : NULL;
+        f->folder_type = -1;
+        f->owner_state = ANE_FOLDER_OWNER_UNKNOWN;
+        if (full) {
+            f->identifier = _strdup_col(stmt, 4);
+            f->hidden_reason = _folder_row_reasons(stmt, f->identifier, f->account_pk,
+                &f->folder_type, &f->owner_state);
+        } else {
+            /* Minimal layout: ZIDENTIFIER is appended last and only when
+             * the schema has it. */
+            f->identifier = (!is_legacy && sqlite3_column_count(stmt) > 4)
+                ? _strdup_col(stmt, 4)
+                : NULL;
+        }
+        cache->has_title[cache->count] = (f->title != NULL);
 
+        cache->count++;
+    }
+    sqlite3_reset(stmt);
+
+    if (cache->count == 0) return;
+
+    cache->by_pk = (_folder_pk_entry *)malloc(cache->count * sizeof(_folder_pk_entry));
+    if (!cache->by_pk) return;
+    for (size_t i = 0; i < cache->count; i++) {
+        cache->by_pk[i].pk = cache->rows[i].pk;
+        cache->by_pk[i].index = i;
+    }
+    qsort(cache->by_pk, cache->count, sizeof(_folder_pk_entry), _folder_pk_cmp);
+
+    if (!full) return;
+
+    /* A folder under a hidden folder is hidden too. Walk each parent chain
+     * and look at the ancestors' own reasons (not inherited ones), so the
+     * result does not depend on row order. A parent that is not a folder
+     * row (an account, or a dangling pk) ends the chain. The depth cap and
+     * the return-to-start check stop a cyclic chain. */
+    const int own_hiding = ANE_FOLDER_HIDING_MASK & ~ANE_FOLDER_HIDDEN_ANCESTOR;
+    for (size_t i = 0; i < cache->count; i++) {
+        ane_folder *f = &cache->rows[i];
+        int64_t parent = f->parent_pk;
+        for (int depth = 0; depth < ANE_FOLDER_MAX_DEPTH && parent >= 0; depth++) {
+            if (parent == f->pk) break;
+            const ane_folder *p = _folder_cache_find(cache, parent);
+            if (!p) break;
+            if (p->hidden_reason & own_hiding) {
+                f->hidden_reason |= ANE_FOLDER_HIDDEN_ANCESTOR;
+                break;
+            }
+            parent = p->parent_pk;
+        }
+    }
+}
+
+/* 1 when the folder with this pk is hidden by ANE_FOLDER_HIDING_MASK. A pk
+ * that is not a known folder row is not hidden. */
+static int _folder_pk_is_hidden(ane_db *db, int64_t pk)
+{
+    if (pk < 0) return 0;
+    _folder_cache_load(db);
+    const ane_folder *f = _folder_cache_find(&db->folder_cache, pk);
+    return f && (f->hidden_reason & ANE_FOLDER_HIDING_MASK) != 0;
+}
+
+/* Copy titled cache rows into a caller-owned array. With only_visible,
+ * rows hidden by ANE_FOLDER_HIDING_MASK are left out. */
+static ane_folder *_folder_cache_copy(ane_db *db, int only_visible, size_t *count)
+{
+    *count = 0;
+    _folder_cache_load(db);
+    const _folder_cache *cache = &db->folder_cache;
+    if (!cache->rows || cache->count == 0) return NULL;
+
+    ane_folder *out = (ane_folder *)calloc(cache->count, sizeof(ane_folder));
+    if (!out) return NULL;
+
+    for (size_t i = 0; i < cache->count; i++) {
+        const ane_folder *src = &cache->rows[i];
+        if (!cache->has_title[i]) continue;
+        if (only_visible && (src->hidden_reason & ANE_FOLDER_HIDING_MASK)) continue;
+        ane_folder *dst = &out[*count];
+        *dst = *src;
+        dst->title = src->title ? strdup(src->title) : NULL;
+        dst->account_id = src->account_id ? strdup(src->account_id) : NULL;
+        dst->identifier = src->identifier ? strdup(src->identifier) : NULL;
         (*count)++;
     }
+    return out;
+}
 
-    return folders;
+ane_folder *ane_fetch_folders(ane_db *db, size_t *count)
+{
+    if (!db || !count) return NULL;
+    return _folder_cache_copy(db, 1, count);
+}
+
+ane_folder *ane_fetch_all_folders(ane_db *db, size_t *count)
+{
+    if (!db || !count) return NULL;
+    return _folder_cache_copy(db, 0, count);
+}
+
+int ane_folder_visibility_available(ane_db *db)
+{
+    if (!db || db->version == ANE_VERSION_LEGACY) return 0;
+    return db->folders_full_query;
+}
+
+int ane_schema_has_column(const ane_db *db, const char *name)
+{
+    if (!db || !name) return 0;
+    return _has_column(db, name);
 }
 
 /* ── Note queries ──────────────────────────────────────────── */
@@ -1339,6 +1643,10 @@ static ane_note *_fetch_notes_impl(ane_db *db, sqlite3_stmt *stmt,
         n->identifier = _strdup_col(stmt, has_password ? 9 : 8);
         /* MARKED_DELETED is always the last selected column. */
         n->marked_for_deletion = sqlite3_column_int(stmt, sqlite3_column_count(stmt) - 1);
+        /* Notes in a folder Apple Notes does not show (the Recently Deleted
+         * container, a deleted folder or one under it, a folder of a deleted
+         * account). The folder table is read once per handle. */
+        n->in_hidden_folder = _folder_pk_is_hidden(db, n->folder_pk);
 
         (*count)++;
     }

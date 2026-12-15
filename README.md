@@ -211,6 +211,19 @@ notes-export export --output ~/Desktop/notes --format markdown --account iCloud
 
 Built with Swift ArgumentParser. JSON output on stdout for piping into other tools, progress and errors on stderr. `--zip` and `--tar` deliver the export as one archive and `--concatenate` as one file; in all three cases `--output` may name the file itself or a directory to receive the default name. Note dates are preserved inside archives. `--folder` takes an exact name or id (repeat or comma-separate for several) and includes subfolders; `--folder-contains` restores substring match; `--no-subfolders` turns descendants off. Combine `--folder` and `--notes` as a union. `--include-deleted` (or `--folder "Recently Deleted"`) exports trash. `--shared-attachments` dumps every file under `Attachments/` instead of a folder beside each note.
 
+#### Hidden folders and Recently Deleted
+
+The exporter only shows folders that Apple Notes shows. Deleted folders, folders inside a deleted folder, folders of a deleted account and the Recently Deleted folder itself are left out of the GUI note selector, `list-folders`, the MCP `list_folders` tool and Shortcuts. Notes inside those folders count as Recently Deleted: they are exported only when deleted notes are requested (`--include-deleted` or `--folder "Recently Deleted"` in the CLI, `include_deleted` in MCP, or **Include Recently Deleted** in the Shortcuts actions and the GUI note selector), and they go to `<Account>/Recently Deleted`.
+
+Earlier versions could export notes from the Notes trash by default, filed under the account's default folder. The first incremental sync after upgrading prunes those files, the same way it prunes any other note that is no longer part of the export.
+
+```sh
+notes-export list-folders --include-hidden   # also list hidden folders, with the reason each is hidden
+notes-export list-folders --diagnose         # counts only, no folder names: safe to paste into a bug report
+```
+
+If the exporter shows a folder that Apple Notes does not (or the other way round), please attach the output of `notes-export list-folders --diagnose` to the issue.
+
 ### Apple Shortcuts (App Intents)
 
 Five actions are available in the Shortcuts app under "Apple Notes Exporter":
@@ -234,7 +247,7 @@ An MCP server so AI assistants like Claude Desktop can read and export your note
 | Tool | Purpose |
 |------|---------|
 | `list_accounts` | Available note accounts. |
-| `list_folders` | Folders, optionally filtered by account. |
+| `list_folders` | Folders, optionally filtered by account. `include_hidden` adds the folders Apple Notes does not show, with the reason each is hidden. |
 | `list_notes` | Notes with folder, account, title and date filtering. `include_content` embeds plaintext. |
 | `get_note` | One note's full content by id, rendered as Markdown, HTML, or any other text format, plus its attachment list. |
 | `export_notes` | Run a partial or full export with every option the CLI supports, including `zip`, `tar`, `concatenate` and `incremental`. |

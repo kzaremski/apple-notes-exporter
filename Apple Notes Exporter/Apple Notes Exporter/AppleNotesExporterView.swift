@@ -81,7 +81,8 @@ struct AppleNotesExporterView: View {
                 toDirectory: outputURL!,
                 format: format,
                 includeAttachments: exportViewModel.configurations.includeAttachments,
-                newNoteScope: notesViewModel.newNoteSelectionScope
+                newNoteScope: notesViewModel.newNoteSelectionScope,
+                includeDeleted: notesViewModel.includeRecentlyDeleted
             )
         }
     }

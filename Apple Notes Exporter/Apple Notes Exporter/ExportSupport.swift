@@ -280,7 +280,13 @@ func refreshSelection(
 
     for note in library
     where (includeDeleted || !note.isDeleted) && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
-        if scope.accountIds.contains(note.accountId) || folderIsCovered(note.folderId) {
+        // The GUI shows a deleted note only in its account's Recently Deleted
+        // node, never in its stored folder, so that node is the folder that
+        // covers it.
+        let covered = note.isDeleted
+            ? scope.folderIds.contains(NotesHierarchy.recentlyDeletedNodeId(forAccount: note.accountId))
+            : folderIsCovered(note.folderId)
+        if scope.accountIds.contains(note.accountId) || covered {
             seen.insert(note.id)
             result.append(note)
         }
@@ -609,6 +615,10 @@ func sanitizeExportFilename(_ name: String) -> String {
 /// reached on libraries with no ZIDENTIFIER column and no folder named "Notes".
 let fallbackNotesFolderName = "Notes"
 
+/// Folder name Recently Deleted notes export under, inside their account.
+/// The GUI tree shows them under a folder of the same name.
+let recentlyDeletedFolderName = "Recently Deleted"
+
 /// The folder Apple Notes files an account's loose notes into: its default
 /// folder. Prefers Apple's "DefaultFolder" ZIDENTIFIER marker so this keeps
 /// working on localized libraries where the folder is called "Notizen" or
@@ -650,7 +660,7 @@ private func folderPath(for folder: NotesFolder, in folderLookup: [String: Notes
 /// Build a relative folder path by walking up the parent folder chain.
 func buildExportFolderPath(folderId: String, folderLookup: [String: NotesFolder], accountId: String? = nil, isDeleted: Bool = false) -> String {
     if isDeleted {
-        return sanitizeExportFilename("Recently Deleted")
+        return sanitizeExportFilename(recentlyDeletedFolderName)
     }
     if let folder = folderLookup[folderId] {
         return folderPath(for: folder, in: folderLookup)
@@ -1256,9 +1266,9 @@ func parseListArgument(_ value: String?) -> [String] {
     return parseListArgument([value])
 }
 
-/// True when a filter refers to Apple Notes' Recently Deleted smart folder.
+/// True when a filter refers to Apple Notes' Recently Deleted folder.
 func isRecentlyDeletedFolderName(_ name: String) -> Bool {
-    name.compare("Recently Deleted", options: .caseInsensitive) == .orderedSame
+    name.compare(recentlyDeletedFolderName, options: .caseInsensitive) == .orderedSame
 }
 
 /// Folder IDs matching `filters` (comma-separated or repeated).
@@ -1315,8 +1325,8 @@ func matchingFolderIds(filter: String, folders: [NotesFolder]) -> Set<String> {
 /// An empty match set is indistinguishable from "no filter requested" once it
 /// reaches `selectedNotes`, so a mistyped `--folder` would otherwise select the
 /// whole library instead of nothing. Callers use this to fail loudly instead.
-/// The Recently Deleted smart folder is not a real folder row, so it never
-/// counts as unmatched.
+/// Recently Deleted is never in the folder list (on stores that keep it as a
+/// folder row, that row is hidden), so it never counts as unmatched.
 func unmatchedFolderFilters(
     filters: [String],
     folders: [NotesFolder],
@@ -1362,7 +1372,7 @@ func applyNoteSelection(
 
 /// Apply CLI/MCP note selection: listed note ids UNION notes in matching folders.
 /// `includeDeleted` keeps Recently Deleted notes in the pool.
-/// `selectAllTrash` is set when a filter is the Recently Deleted smart folder.
+/// `selectAllTrash` is set when a filter is the Recently Deleted folder.
 func selectedNotes(
     from notes: [NotesNote],
     folderIds: Set<String>,
