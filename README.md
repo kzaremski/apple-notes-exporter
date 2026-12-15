@@ -213,14 +213,16 @@ Built with Swift ArgumentParser. JSON output on stdout for piping into other too
 
 #### Hidden folders and Recently Deleted
 
-The exporter only shows folders that Apple Notes shows. Deleted folders, folders inside a deleted folder, folders of a deleted account and the Recently Deleted folder itself are left out of the GUI note selector, `list-folders`, the MCP `list_folders` tool and Shortcuts. Notes inside those folders count as Recently Deleted: they are exported only when deleted notes are requested (`--include-deleted` or `--folder "Recently Deleted"` in the CLI, `include_deleted` in MCP, or **Include Recently Deleted** in the Shortcuts actions and the GUI note selector), and they go to `<Account>/Recently Deleted`.
+The exporter only shows folders that Apple Notes shows. Deleted folders, folders inside a deleted folder, folders of a deleted account and the Recently Deleted folder itself are left out of the GUI note selector, `list-folders`, the MCP `list_folders` tool and Shortcuts. Notes inside those folders count as Recently Deleted: they are exported only when deleted notes are requested (`--include-deleted` or `--folder "Recently Deleted"` in the CLI, `include_deleted` in MCP, or **Include Recently Deleted** in the Shortcuts actions and the GUI note selector), and they go to `<Account>/Recently Deleted` (`Unknown Account/Recently Deleted` for a note whose account was deleted).
 
-Earlier versions could export notes from the Notes trash by default, filed under the account's default folder. The first incremental sync after upgrading prunes those files, the same way it prunes any other note that is no longer part of the export.
+Earlier versions could include Recently Deleted notes in exports by default. The first incremental sync after upgrading prunes those files, the same way it prunes any other note that is no longer part of the export.
 
 ```sh
 notes-export list-folders --include-hidden   # also list hidden folders, with the reason each is hidden
 notes-export list-folders --diagnose         # counts only, no folder names: safe to paste into a bug report
 ```
+
+A hidden folder's id from `--include-hidden` works as a `--folder` filter together with `--include-deleted` (`include_deleted` in MCP, **Include Recently Deleted** in Shortcuts), and selects that folder's Recently Deleted notes. Without it the command stops and says the folder is hidden.
 
 If the exporter shows a folder that Apple Notes does not (or the other way round), please attach the output of `notes-export list-folders --diagnose` to the issue.
 
