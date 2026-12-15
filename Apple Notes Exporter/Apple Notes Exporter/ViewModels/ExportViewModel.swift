@@ -163,7 +163,8 @@ class ExportViewModel: ObservableObject {
         toDirectory destinationURL: URL,
         format: ExportFormat,
         includeAttachments: Bool = true,
-        newNoteScope: NewNoteSelectionScope? = nil
+        newNoteScope: NewNoteSelectionScope? = nil,
+        includeDeleted: Bool = false
     ) async {
         var notes = notes
         // Reset state and clear log for new export
@@ -270,8 +271,13 @@ class ExportViewModel: ObservableObject {
                         )
                     }
                 }
+                // With Recently Deleted included (the note selector toggle), a
+                // note trashed since it was selected is still exported, and a
+                // new note already in Recently Deleted can join a wholesale
+                // selection, as with --include-deleted in the CLI.
                 let refreshed = refreshSelection(
-                    notes, from: library, newNoteScope: newNoteScope, folders: refreshedFolders ?? []
+                    notes, from: library, newNoteScope: newNoteScope, folders: refreshedFolders ?? [],
+                    includeDeleted: includeDeleted
                 )
                 let refreshedIds = Set(refreshed.map(\.id))
                 let originalIds = Set(notes.map(\.id))
@@ -285,7 +291,10 @@ class ExportViewModel: ObservableObject {
                 }
                 notes = refreshed
                 if isSync {
-                    libraryNoteIds = Set(library.filter { !$0.isDeleted }.map(\.id))
+                    // Same pool the CLI, MCP and Shortcuts prune against: with
+                    // Recently Deleted included, its notes are still part of
+                    // the library and their files are kept.
+                    libraryNoteIds = Set(library.filter { includeDeleted || !$0.isDeleted }.map(\.id))
                 }
             } catch {
                 libraryNoteIds = nil

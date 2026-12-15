@@ -280,7 +280,13 @@ func refreshSelection(
 
     for note in library
     where (includeDeleted || !note.isDeleted) && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
-        if scope.accountIds.contains(note.accountId) || folderIsCovered(note.folderId) {
+        // The GUI shows a deleted note only in its account's Recently Deleted
+        // node, never in its stored folder, so that node is the folder that
+        // covers it.
+        let covered = note.isDeleted
+            ? scope.folderIds.contains(NotesHierarchy.recentlyDeletedNodeId(forAccount: note.accountId))
+            : folderIsCovered(note.folderId)
+        if scope.accountIds.contains(note.accountId) || covered {
             seen.insert(note.id)
             result.append(note)
         }
