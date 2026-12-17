@@ -151,6 +151,37 @@ struct AppleNotesExporterView: View {
     /// on the next launch even if Folder is now selected, and the export then
     /// tries to create a directory where that .zip file already sits. A folder
     /// path under ZIP is fine, since the archive is named inside it.
+    /// Show the saved destination only while it can be reached. One that
+    /// cannot is set aside rather than forgotten, and comes back on a later
+    /// launch when it can.
+    func restoreReachableOutputPath() {
+        if outputPath.isEmpty, !unavailableOutputPath.isEmpty,
+           Self.isReachableDestination(unavailableOutputPath) {
+            outputPath = unavailableOutputPath
+            unavailableOutputPath = ""
+        }
+        guard !outputPath.isEmpty, !Self.isReachableDestination(outputPath) else { return }
+        unavailableOutputPath = outputPath
+        outputPath = ""
+        outputURL = nil
+    }
+
+    /// A destination folder must exist and be writable. A destination file
+    /// (an archive or a Single File name, which need not exist yet) needs its
+    /// containing folder to.
+    static func isReachableDestination(_ path: String) -> Bool {
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return fileManager.isWritableFile(atPath: path)
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        guard fileManager.fileExists(atPath: parent, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return false
+        }
+        return fileManager.isWritableFile(atPath: parent)
+    }
+
     func normalizeOutputPathForContainer() {
         guard !outputPath.isEmpty else { return }
         let ext = (outputPath as NSString).pathExtension.lowercased()
@@ -207,6 +238,7 @@ struct AppleNotesExporterView: View {
                 if response == .OK, let exportURL = savePanel.url {
                     self.outputURL = exportURL
                     self.outputPath = exportURL.path
+                    self.unavailableOutputPath = ""
                 }
             }
             return
@@ -224,6 +256,7 @@ struct AppleNotesExporterView: View {
             if response == .OK, let exportURL = openPanel.url {
                 self.outputURL = exportURL
                 self.outputPath = exportURL.path as String
+                self.unavailableOutputPath = ""
             }
         }
     }
@@ -243,6 +276,10 @@ struct AppleNotesExporterView: View {
     // Preferences (persisted across launches)
     @AppStorage("outputFormat") private var outputFormat = "HTML"
     @AppStorage("outputPath") private var outputPath: String = ""
+    /// A saved destination that could not be reached at launch (a drive that
+    /// is not mounted, a folder since deleted). Kept so it comes back on a
+    /// later launch once it can be reached again.
+    @AppStorage("unavailableOutputPath") private var unavailableOutputPath: String = ""
     @State private var outputURL: URL? = nil
     // Show/hide different views.
     // Show license/permissions view on first launch OR when Full Disk Access has been
@@ -683,7 +720,8 @@ struct AppleNotesExporterView: View {
                 outputFormat = ExportFormat.html.rawValue
             }
             // Restore output URL from persisted path, discarding one the
-            // current container cannot use.
+            // current container cannot use or that cannot be reached.
+            restoreReachableOutputPath()
             normalizeOutputPathForContainer()
             if !outputPath.isEmpty {
                 outputURL = URL(fileURLWithPath: outputPath)
