@@ -3,7 +3,7 @@
 
 .PHONY: help build run clean logs test test-ui test-cli test-all test-formats rebuild install icon \
         release release-archive release-export release-notarize release-zip release-verify release-clean \
-        sparkle-keys release-appcast
+        sparkle-keys release-appcast check-licenses
 
 # Configuration
 PROJECT = Apple Notes Exporter/Apple Notes Exporter.xcodeproj
@@ -80,6 +80,8 @@ help:
 	@echo "                      Needs Full Disk Access on the terminal."
 	@echo "  make install      - Build and install to /Applications"
 	@echo "  make icon         - Generate app icon from icon/icon.svg"
+	@echo "  make check-licenses - Check every package's license (and NOTICE) is bundled,"
+	@echo "                      current and listed on the license screen."
 	@echo ""
 	@echo "Release flow:"
 	@echo "  make release         - Archive, export, notarize, staple, and produce a"
@@ -538,3 +540,9 @@ release-appcast:
 	fi
 	@cp "$(APPCAST_STAGING)/appcast.xml" "$(APPCAST)"
 	@echo "✅ Updated $(APPCAST). Commit it to main; GitHub Pages serves it to the app."
+
+# Every resolved package's license (and Apache NOTICE file) bundled, current
+# and listed on the license screen. Compares text against the package
+# sources when a build has fetched them; CI runs it after its Debug build.
+check-licenses:
+	@python3 scripts/check-licenses.py

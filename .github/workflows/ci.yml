@@ -75,6 +75,13 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
           build
 
+      # Every resolved package needs its license bundled and listed on the
+      # license screen, matching the package's own text, plus its Apache
+      # NOTICE file when it has one. Runs after the build because that is
+      # when the package sources are in build/SourcePackages/checkouts.
+      - name: Third-party licenses
+        run: python3 scripts/check-licenses.py --checkouts build/SourcePackages/checkouts
+
       - name: Verify embedded tools
         run: |
           APP="build/Build/Products/Debug/Apple Notes Exporter.app"
