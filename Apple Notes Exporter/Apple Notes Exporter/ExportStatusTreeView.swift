@@ -196,6 +196,16 @@ private struct ExportContainerRow: View {
             Text("\(counts.finished)/\(counts.total)")
                 .font(.caption.monospacedDigit())
                 .foregroundColor(.secondary)
+            // The same column as the notes' status, so a problem can be
+            // followed down the tree by eye.
+            Group {
+                if let status = counts.summaryStatus {
+                    ExportStatusGlyph(status: status)
+                        .help(status.containerLabel)
+                }
+            }
+            .padding([.leading], 5)
+            .frame(width: 23)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -227,21 +237,20 @@ private struct ExportNoteRow: View {
                     .font(.caption)
                     .foregroundColor(.orange)
             }
+            // Where the note selector has its checkbox. Clicking the status
+            // shows the note's details and log lines.
             Button {
                 showingDetails = true
             } label: {
-                Image(systemName: "info.circle")
+                ExportStatusGlyph(status: status)
             }
             .buttonStyle(BorderlessButtonStyle())
-            .help("Show details")
+            .padding([.leading], 5)
+            .frame(width: 23)
+            .help("\(status.label). Click for details.")
             .popover(isPresented: $showingDetails, arrowEdge: .trailing) {
                 ExportNoteDetails(title: node.name, status: status, messages: tree.messages(for: node.id))
             }
-            // Where the note selector has its checkbox.
-            ExportStatusGlyph(status: status)
-                .padding([.leading], 5)
-                .frame(width: 23)
-                .help(status.label)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -330,6 +339,21 @@ private struct ExportCountBadge: View {
     }
 }
 
+extension ExportStatusCounts {
+    /// One status standing for everything under an account or folder. A
+    /// failure shows first, then a warning, so they stand out while the rest
+    /// is still running; then work in progress; then the outcome. nil when
+    /// the container holds no notes.
+    var summaryStatus: ExportItemStatus? {
+        guard total > 0 else { return nil }
+        for status: ExportItemStatus in [.failed, .warning, .exporting, .processed, .pending, .cancelled]
+            where self[status] > 0 {
+            return status
+        }
+        return .succeeded
+    }
+}
+
 extension ExportItemStatus {
     /// How the status reads in a note's detail popover.
     var label: String {
@@ -341,6 +365,19 @@ extension ExportItemStatus {
         case .warning: return "Exported with warnings"
         case .failed: return "Failed"
         case .cancelled: return "Cancelled"
+        }
+    }
+
+    /// How a container's summary status reads on hover.
+    var containerLabel: String {
+        switch self {
+        case .pending: return "Waiting"
+        case .exporting: return "Exporting"
+        case .processed: return "Waiting for the combined file"
+        case .succeeded: return "All exported"
+        case .warning: return "Some exported with warnings"
+        case .failed: return "Some failed"
+        case .cancelled: return "Some cancelled"
         }
     }
 }

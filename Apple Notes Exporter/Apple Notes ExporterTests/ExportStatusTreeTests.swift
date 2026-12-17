@@ -77,6 +77,23 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertNil(tree.currentNoteId)
     }
 
+    func test_summaryStatus_putsProblemsFirstThenProgress() {
+        let tree = makeTree()
+        XCTAssertEqual(tree.counts(for: folderA).summaryStatus, .pending)
+        tree.setStatus("n1", .exporting)
+        XCTAssertEqual(tree.counts(for: folderA).summaryStatus, .exporting)
+        tree.setStatus("n3", .exporting)
+        tree.setStatus("n3", .failed)
+        // A failure deep down shows on every container above it, mid-run.
+        XCTAssertEqual(tree.counts(for: folderB).summaryStatus, .failed)
+        XCTAssertEqual(tree.counts(for: account).summaryStatus, .failed)
+        let otherAccount = ExportStatusTree.accountNodeId("On My Mac")
+        tree.setStatus("n4", .exporting)
+        tree.setStatus("n4", .succeeded)
+        XCTAssertEqual(tree.counts(for: otherAccount).summaryStatus, .succeeded)
+        XCTAssertNil(ExportStatusCounts().summaryStatus)
+    }
+
     func test_ancestorIds_runOutermostFirst() {
         let tree = makeTree()
         XCTAssertEqual(tree.ancestorIds(of: "n3"), [account, folderA, folderB])
