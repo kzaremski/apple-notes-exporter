@@ -188,6 +188,7 @@ struct AccountRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
 
             // Only show checkbox if account has notes
             let allNotes = collectAllNotes(from: accountNode.folders)
@@ -256,6 +257,7 @@ struct FolderRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
 
             // Only show checkbox if folder has notes
             let allNotes = collectAllNotes(from: folderNode)
@@ -273,6 +275,7 @@ struct FolderRow: View {
                     .italic()
                     .foregroundColor(.secondary)
                     .font(.caption)
+                    .fixedSize()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -306,6 +309,7 @@ struct NoteRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
 
             NativeCheckbox(
                 state: viewModel.isNoteSelected(note.id) ? .on : .off,

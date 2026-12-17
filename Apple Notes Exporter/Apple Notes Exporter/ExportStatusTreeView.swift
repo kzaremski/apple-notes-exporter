@@ -187,6 +187,7 @@ private struct ExportContainerRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
             if counts[.failed] > 0 {
                 ExportCountBadge(count: counts[.failed], color: .red, help: "Failed")
             }
@@ -196,6 +197,7 @@ private struct ExportContainerRow: View {
             Text("\(counts.finished)/\(counts.total)")
                 .font(.caption.monospacedDigit())
                 .foregroundColor(.secondary)
+                .fixedSize()
             // The same column as the notes' status, so a problem can be
             // followed down the tree by eye.
             Group {
@@ -232,10 +234,12 @@ private struct ExportNoteRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
             if failedAttachments > 0 {
                 Text("\(failedAttachments) attachment\(failedAttachments == 1 ? "" : "s") failed")
                     .font(.caption)
                     .foregroundColor(.orange)
+                    .fixedSize()
             }
             // Where the note selector has its checkbox. Clicking the status
             // shows the note's details and log lines.
@@ -338,6 +342,7 @@ private struct ExportCountBadge: View {
             .foregroundColor(.white)
             .padding(.horizontal, 5)
             .background(Capsule().fill(color))
+            .fixedSize()
             .help(help)
     }
 }
