@@ -309,7 +309,10 @@ private struct ExportStatusGlyph: View {
         case .pending:
             Image(systemName: "circle").foregroundColor(.secondary)
         case .exporting:
-            ProgressView().controlSize(.small).scaleEffect(0.7)
+            // Mini size rather than a scaled small one: scaleEffect inside the
+            // row's fixed frame gave the AppKit spinner a min/max size that
+            // rounding made unsatisfiable, logged on every update.
+            ProgressView().controlSize(.mini)
         case .processed:
             Image(systemName: "clock").foregroundColor(.secondary)
         case .succeeded:

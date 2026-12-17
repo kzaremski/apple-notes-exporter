@@ -22,6 +22,7 @@ import Foundation
 import SQLite3
 import OSLog
 import AppKit
+import ImageIO
 
 /// Processes HTML to replace attachment placeholders with inline content or links
 class HTMLAttachmentProcessor {
@@ -246,7 +247,8 @@ class HTMLAttachmentProcessor {
 
         // Try to fetch URL and title from database
         if let (url, title) = fetchURLLinkCard(uuid: uuid) {
-            Logger.noteQuery.debug("Successfully fetched URL link card: url=\(url), title=\(title ?? "nil")")
+            // No URL or title in the log: both are note content.
+            Logger.noteQuery.debug("Fetched URL link card \(uuid), title: \(title == nil ? "none" : "present")")
             let displayTitle = title ?? url
             return """
             <div style="border: 1px solid #ddd; border-radius: 8px; padding: 12px; margin: 8px 0; background: #f9f9f9; display: flex; align-items: center; font-size: 14px; font-weight: normal; font-style: normal; text-decoration: none;">
@@ -371,7 +373,7 @@ class HTMLAttachmentProcessor {
         let title = sqlite3_column_text(statement, 1).flatMap { String(cString: $0) }
             ?? sqlite3_column_text(statement, 2).flatMap { String(cString: $0) }
 
-        Logger.noteQuery.debug("URL link card \(uuid): url=\(urlString), title=\(title ?? "nil")")
+        Logger.noteQuery.debug("URL link card \(uuid): URL \(urlString.count) characters, title \(title == nil ? "none" : "present")")
 
         return (url: urlString, title: title)
     }
@@ -399,10 +401,10 @@ class HTMLAttachmentProcessor {
             for (index, entry) in objectData.mergeableDataObjectEntry.enumerated() {
                 if entry.hasNote {
                     let text = entry.note.noteText
-                    Logger.noteQuery.debug("Entry[\(index)] has Note with text: '\(text)'")
+                    Logger.noteQuery.debug("Entry[\(index)] has Note with \(text.count) characters of text")
                     // Check if it looks like a URL
                     if text.hasPrefix("http://") || text.hasPrefix("https://") {
-                        Logger.noteQuery.debug("Found URL in entry[\(index)]: \(text)")
+                        Logger.noteQuery.debug("Found URL in entry[\(index)]")
                         return text
                     }
                 }
@@ -504,28 +506,37 @@ class HTMLAttachmentProcessor {
     /// Convert HEIC image data to JPEG to avoid WebKit rendering issues
     /// Returns nil if conversion fails
     private func convertHEICToJPEG(_ heicData: Data) -> Data? {
-        guard let image = NSImage(data: heicData) else {
-            Logger.noteQuery.error("Failed to create NSImage from HEIC data")
+        Self.jpegData(fromHEIC: heicData)
+    }
+
+    /// Re-encode an image as JPEG (quality 0.9) with ImageIO, straight from
+    /// the source image.
+    ///
+    /// This used to draw through NSImage, a TIFF and a bitmap. For iPhone HDR
+    /// photos that path tone-mapped the HDR gain map through a pixel format
+    /// ImageIO does not support, filling the log with HDRImageConverter and
+    /// CGBitmapContext errors, and it decoded every photo twice. Copying from
+    /// the image source keeps the orientation and color profile as metadata.
+    static func jpegData(fromHEIC heicData: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(heicData as CFData, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            Logger.noteQuery.error("Could not read HEIC image data")
             return nil
         }
-
-        guard let tiffData = image.tiffRepresentation else {
-            Logger.noteQuery.error("Failed to get TIFF representation from NSImage")
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output, "public.jpeg" as CFString, 1, nil
+        ) else {
+            Logger.noteQuery.error("Could not create a JPEG encoder")
             return nil
         }
-
-        guard let bitmap = NSBitmapImageRep(data: tiffData) else {
-            Logger.noteQuery.error("Failed to create bitmap from TIFF data")
+        let options = [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+        CGImageDestinationAddImageFromSource(destination, source, 0, options)
+        guard CGImageDestinationFinalize(destination) else {
+            Logger.noteQuery.error("Failed to encode HEIC image as JPEG")
             return nil
         }
-
-        // Convert to JPEG with quality 0.9 (good balance between quality and size)
-        guard let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else {
-            Logger.noteQuery.error("Failed to convert bitmap to JPEG")
-            return nil
-        }
-
-        return jpegData
+        return output as Data
     }
 
     /// Convert UTI to MIME type

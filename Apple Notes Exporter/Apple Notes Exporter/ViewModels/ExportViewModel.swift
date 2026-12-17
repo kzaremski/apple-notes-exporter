@@ -698,7 +698,7 @@ class ExportViewModel: ObservableObject {
                 failedNotesCount += 1
                 log("✗ Failed to process note '\(note.title)': \(error.localizedDescription)", item: note.id)
                 statusTree.setStatus(note.id, .failed)
-                Logger.noteExport.error("Failed to process note for concatenation: \(note.title) - \(error.localizedDescription)")
+                Logger.noteExport.error("Failed to process note \(note.id) for concatenation: \(error.localizedDescription)")
             }
         }
 

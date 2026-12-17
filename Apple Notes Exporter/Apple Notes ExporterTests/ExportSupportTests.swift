@@ -19,6 +19,7 @@
 //
 
 import XCTest
+import ImageIO
 @testable import Apple_Notes_Exporter
 
 final class ExportSupportTests: XCTestCase {
@@ -2091,5 +2092,42 @@ final class ExportSupportTests: XCTestCase {
             outputRoot: root
         )
         XCTAssertTrue(healed.isEmpty)
+    }
+
+    // MARK: - HEIC to JPEG
+
+    func test_heicToJPEG_keepsSizeAndOrientation() throws {
+        // A 40x20 image written as HEIC, marked as rotated (EXIF orientation 6).
+        let width = 40, height = 20
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try XCTUnwrap(context.makeImage())
+
+        let heic = NSMutableData()
+        guard let encoder = CGImageDestinationCreateWithData(heic, "public.heic" as CFString, 1, nil) else {
+            throw XCTSkip("HEIC encoding is not available on this machine")
+        }
+        CGImageDestinationAddImage(encoder, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        guard CGImageDestinationFinalize(encoder) else {
+            throw XCTSkip("HEIC encoding is not available on this machine")
+        }
+
+        let jpeg = try XCTUnwrap(HTMLAttachmentProcessor.jpegData(fromHEIC: heic as Data))
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, "public.jpeg")
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(properties[kCGImagePropertyPixelWidth] as? Int, width)
+        XCTAssertEqual(properties[kCGImagePropertyPixelHeight] as? Int, height)
+        XCTAssertEqual(properties[kCGImagePropertyOrientation] as? Int, 6,
+                       "orientation travels as metadata instead of being lost")
+    }
+
+    func test_heicToJPEG_rejectsNonImageData() {
+        XCTAssertNil(HTMLAttachmentProcessor.jpegData(fromHEIC: Data("not an image".utf8)))
     }
 }
