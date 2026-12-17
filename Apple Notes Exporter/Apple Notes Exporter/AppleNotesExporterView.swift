@@ -810,6 +810,12 @@ struct AppleNotesExporterView: View {
                 sharedState.triggerMCPSetup = false
             }
         }
+        .onChange(of: sharedState.triggerLicenses) { trigger in
+            if trigger {
+                showLicensePermissionsView = true
+                sharedState.triggerLicenses = false
+            }
+        }
         .sheet(isPresented: $showFormatOptionsView) {
             if let format = ExportFormat(rawValue: outputFormat) {
                 FormatOptionsView(

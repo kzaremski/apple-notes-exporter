@@ -57,6 +57,7 @@ class AppleNotesExporterState: ObservableObject {
     @Published var triggerChooseFolder: Bool = false
     @Published var triggerExport: Bool = false
     @Published var triggerMCPSetup: Bool = false
+    @Published var triggerLicenses: Bool = false
 
     // References to the new ViewModels
     let notesViewModel: NotesViewModel
@@ -302,6 +303,11 @@ struct Apple_Notes_ExporterApp: App {
                 }
                 Button("Command Line & Automation") {
                     openDocumentation("https://github.com/kzaremski/apple-notes-exporter#scripting--automation")
+                }
+                // The license and third-party notices are otherwise only shown
+                // on first launch.
+                Button("Licenses & Acknowledgements") {
+                    sharedState.triggerLicenses = true
                 }
 
                 Divider()
