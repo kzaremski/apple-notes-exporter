@@ -711,4 +711,54 @@ final class EngineParityTests: XCTestCase {
         addTeardownBlock { defaults.removePersistentDomain(forName: name) }
         return defaults
     }
+
+    // MARK: - Progress messages
+
+    func test_progressMessage_saysAnEstimateIsComingThenGivesIt() {
+        XCTAssertEqual(ExportViewModel.progressMessage(completed: 1, total: 280, elapsed: 5),
+                       "Exporting notes 1 of 280 (estimating time remaining…)")
+        XCTAssertEqual(ExportViewModel.progressMessage(completed: 9, total: 280, elapsed: 1),
+                       "Exporting notes 9 of 280 (estimating time remaining…)")
+        // 3 notes in 3 s: 1 s each, 277 left.
+        XCTAssertEqual(ExportViewModel.progressMessage(completed: 3, total: 280, elapsed: 3),
+                       "Exporting notes 3 of 280 (4m remaining)")
+        XCTAssertEqual(ExportViewModel.progressMessage(completed: 280, total: 280, elapsed: 60),
+                       "Exporting notes 280 of 280")
+    }
+
+    /// The sheet shows ExportProgress.message under the bar, with the
+    /// estimated time remaining once a few notes are done.
+    func test_appExport_progressMessageEstimatesTimeRemaining() async throws {
+        let repository = MockNotesRepository()
+        repository.mockAccounts = [NotesAccount(id: "1", name: "iCloud", identifier: "A", accountType: .iCloud)]
+        repository.mockFolders = [NotesFolder(id: "11", name: "Work", parentId: nil, accountId: "1")]
+        repository.mockNotes = (1...30).map { i in
+            NotesNote(
+                id: "n\(i)", title: "Note \(i)", plaintext: "Body \(i)", htmlBody: "<p>Body \(i)</p>",
+                creationDate: Date(timeIntervalSince1970: 1_400_000_000),
+                modificationDate: Date(timeIntervalSince1970: 1_400_000_000),
+                folderId: "11", accountId: "1", attachments: [],
+                isDeleted: false, isInHiddenFolder: false
+            )
+        }
+        let viewModel = ExportViewModel(repository: repository)
+        viewModel.configurations = ExportConfigurations.default
+
+        var messages: [String] = []
+        let subscription = viewModel.$exportState.sink { state in
+            if case .exporting(let progress) = state { messages.append(progress.message) }
+        }
+        defer { subscription.cancel() }
+
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eta-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: output) }
+        await viewModel.exportNotes(repository.mockNotes, toDirectory: output, format: .txt)
+
+        if case .completed = viewModel.exportState {} else {
+            XCTFail("export did not complete: \(viewModel.exportState)")
+        }
+        XCTAssertTrue(messages.contains { $0.contains("remaining") },
+                      "no progress message carried an estimate: \(messages)")
+    }
 }

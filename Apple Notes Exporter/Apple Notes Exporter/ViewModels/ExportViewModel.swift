@@ -547,6 +547,9 @@ class ExportViewModel: ObservableObject {
         outputRootURL: URL? = nil
     ) async throws {
         let tracker = ExportProgressTracker()
+        // Time the notes themselves. startTime is when Export was clicked,
+        // which also counts the library re-read and inflates early estimates.
+        let notesStart = Date()
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             var iterator = notesWithPaths.makeIterator()
@@ -590,16 +593,11 @@ class ExportViewModel: ObservableObject {
                 failedNotesCount = stats.failedNotes
                 failedAttachmentsCount = stats.failedAttachments
 
-                // Calculate time remaining
-                let elapsedTime = Date().timeIntervalSince(startTime)
-                let timePerNote = elapsedTime / Double(completed)
-                let remainingNotes = totalNotes - completed
-                let estimatedRemaining = timePerNote * Double(remainingNotes)
-
-                // Update progress message
-                let message = completed >= 10
-                    ? "Exporting notes \(completed) of \(totalNotes) (\(formatTimeRemaining(estimatedRemaining)) remaining)"
-                    : "Exporting notes \(completed) of \(totalNotes)"
+                let message = Self.progressMessage(
+                    completed: completed,
+                    total: totalNotes,
+                    elapsed: Date().timeIntervalSince(notesStart)
+                )
 
                 exportState = .exporting(ExportProgress(
                     current: completed,
@@ -1307,8 +1305,21 @@ class ExportViewModel: ObservableObject {
         exportState = .exporting(ExportProgress(current: 0, total: notes.count, message: "Preparing export..."))
     }
 
+    /// The line under the progress bar. The estimate waits for a few notes
+    /// and a couple of seconds, so it is not a guess from one note; until then
+    /// the line says one is coming rather than leaving it out.
+    static func progressMessage(completed: Int, total: Int, elapsed: TimeInterval) -> String {
+        let base = "Exporting notes \(completed) of \(total)"
+        guard completed < total else { return base }
+        guard completed >= 3, elapsed >= 2 else {
+            return "\(base) (estimating time remaining…)"
+        }
+        let remaining = elapsed / Double(completed) * Double(total - completed)
+        return "\(base) (\(formatTimeRemaining(remaining)) remaining)"
+    }
+
     /// Format time remaining for display
-    private func formatTimeRemaining(_ seconds: TimeInterval) -> String {
+    private static func formatTimeRemaining(_ seconds: TimeInterval) -> String {
         if seconds < 60 {
             return "\(Int(seconds))s"
         } else if seconds < 3600 {
