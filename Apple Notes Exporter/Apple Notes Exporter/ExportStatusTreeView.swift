@@ -206,8 +206,7 @@ private struct ExportContainerRow: View {
                         .help(status.containerLabel)
                 }
             }
-            .padding([.leading], 5)
-            .frame(width: 23)
+            .frame(width: trailingColumnWidth)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -249,8 +248,7 @@ private struct ExportNoteRow: View {
                 ExportStatusGlyph(status: status)
             }
             .buttonStyle(BorderlessButtonStyle())
-            .padding([.leading], 5)
-            .frame(width: 23)
+            .frame(width: trailingColumnWidth)
             .help("\(status.label). Click for details.")
             .popover(isPresented: $showingDetails, arrowEdge: .trailing) {
                 ExportNoteDetails(title: node.name, status: status, messages: tree.messages(for: node.id))

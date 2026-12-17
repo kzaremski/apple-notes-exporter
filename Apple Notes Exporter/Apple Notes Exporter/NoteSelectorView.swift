@@ -87,6 +87,12 @@ extension View {
 
 // MARK: - Native Checkbox
 
+/// Width of the trailing column in the note selector and export tree rows:
+/// the native checkbox's own 16 pt (measured), with no padding around it, so
+/// a name can run right up to the checkbox or status icon.
+let trailingColumnWidth: CGFloat = 16
+
+
 /// AppKit's own checkbox, including the dash for a partly selected account or
 /// folder. SwiftUI's checkbox Toggle cannot show that mixed state before
 /// macOS 13, which is why these rows used to draw square SF Symbols instead.
@@ -198,12 +204,11 @@ struct AccountRow: View {
                     accessibilityLabel: "Select \(accountNode.account.name)",
                     action: toggleAccount
                 )
-                .padding([.leading], 5)
-                .frame(width: 23)
+                .frame(width: trailingColumnWidth)
             } else {
                 // Keep spacing consistent with other rows
                 Spacer()
-                    .frame(width: 23)
+                    .frame(width: trailingColumnWidth)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -267,8 +272,7 @@ struct FolderRow: View {
                     accessibilityLabel: "Select \(folderNode.folder.name)",
                     action: toggleFolder
                 )
-                .padding([.leading], 5)
-                .frame(width: 23)
+                .frame(width: trailingColumnWidth)
             } else {
                 // Show "empty" message where checkbox would be
                 Text("This folder is empty.")
@@ -316,8 +320,7 @@ struct NoteRow: View {
                 accessibilityLabel: "Select \(note.title)",
                 action: { viewModel.toggleNote(note.id) }
             )
-            .padding([.leading], 5)
-            .frame(width: 23)
+            .frame(width: trailingColumnWidth)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contextMenu {
