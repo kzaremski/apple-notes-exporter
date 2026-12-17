@@ -21,6 +21,14 @@
 import SwiftUI
 import OSLog
 
+/// One size for the sheets over the main window (the note selector, the
+/// format options and the export sheet), so moving between them does not
+/// resize the sheet.
+enum SheetSize {
+    static let width: CGFloat = 640
+    static let height: CGFloat = 520
+}
+
 struct ExportView: View {
     @ObservedObject var sharedState: AppleNotesExporterState
     @EnvironmentObject var exportViewModel: ExportViewModel
@@ -30,9 +38,6 @@ struct ExportView: View {
     /// Errors and warnings only, in the log text and what Copy copies.
     @State private var logErrorsOnly = false
 
-    /// Wide enough for long note titles next to their status.
-    private static let sheetWidth: CGFloat = 640
-    private static let listHeight: CGFloat = 360
 
     var body: some View {
         VStack(spacing: 10) {
@@ -50,7 +55,8 @@ struct ExportView: View {
                     ExportStatusTreeView(followsCurrentNote: true)
                 }
             }
-            .frame(height: Self.listHeight)
+            // Takes whatever height the status and buttons leave.
+            .frame(maxHeight: .infinity)
 
             // Export status
             VStack(alignment: .leading, spacing: 3) {
@@ -187,7 +193,7 @@ struct ExportView: View {
             }
         }
         .padding(15)
-        .frame(width: Self.sheetWidth)
+        .frame(width: SheetSize.width, height: SheetSize.height)
     }
 
     /// Copy the log as shown: all of it, or only errors and warnings.

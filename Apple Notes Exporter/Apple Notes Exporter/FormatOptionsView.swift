@@ -59,6 +59,10 @@ struct FormatOptionsView: View {
                 }
             }
 
+            // Keeps the buttons at the bottom of the fixed-height sheet when
+            // the options are shorter than it.
+            Spacer(minLength: 0)
+
             // Buttons
             HStack {
                 Spacer()
@@ -87,9 +91,8 @@ struct FormatOptionsView: View {
         .padding(.vertical, 20)
         .padding(.leading, 20)
         .padding(.trailing, 0)
-        .frame(width: 600)
-        .frame(maxHeight: 500)
-        .fixedSize(horizontal: false, vertical: true)
+        // The same size as the note selector and export sheets.
+        .frame(width: SheetSize.width, height: SheetSize.height)
         .onAppear {
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 if event.keyCode == 53 { // Escape key

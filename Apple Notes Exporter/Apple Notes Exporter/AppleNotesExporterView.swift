@@ -763,9 +763,8 @@ struct AppleNotesExporterView: View {
             ExportView(
                 sharedState: sharedState
             )
-            // The Details panel's tree observes the status tree directly.
+            // The sheet's tree observes the status tree directly.
             .environmentObject(exportViewModel.statusTree)
-            .fixedSize(horizontal: false, vertical: true)
             .allowsHitTesting(true)
             .onAppear {
                 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -799,7 +798,7 @@ struct AppleNotesExporterView: View {
             NoteSelectorView(
                 sharedState: sharedState,
                 showNoteSelectorView: $showNoteSelectorView
-            ).frame(width: 600, height: 400)
+            ).frame(width: SheetSize.width, height: SheetSize.height)
         }
         .sheet(isPresented: $showMCPSetupView) {
             MCPSetupView(showMCPSetupView: $showMCPSetupView)
