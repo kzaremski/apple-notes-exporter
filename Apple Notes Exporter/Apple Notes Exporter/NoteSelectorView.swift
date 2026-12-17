@@ -85,6 +85,57 @@ extension View {
     }
 }
 
+// MARK: - Native Checkbox
+
+/// AppKit's own checkbox, including the dash for a partly selected account or
+/// folder. SwiftUI's checkbox Toggle cannot show that mixed state before
+/// macOS 13, which is why these rows used to draw square SF Symbols instead.
+///
+/// The selection model owns the state. A click only reports it; the button is
+/// put straight back to the model's state, so AppKit's own off/on/mixed cycle
+/// never shows a state the model did not set.
+struct NativeCheckbox: NSViewRepresentable {
+    let state: NSControl.StateValue
+    var accessibilityLabel: String = ""
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(checkboxWithTitle: "", target: context.coordinator,
+                              action: #selector(Coordinator.clicked(_:)))
+        button.allowsMixedState = true
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.state = state
+        context.coordinator.action = action
+        button.state = state
+        button.setAccessibilityLabel(accessibilityLabel)
+    }
+
+    final class Coordinator: NSObject {
+        var state: NSControl.StateValue = .off
+        var action: () -> Void = {}
+
+        @objc func clicked(_ sender: NSButton) {
+            sender.state = state
+            action()
+        }
+    }
+}
+
+/// Checkbox state for a set of notes: on when all are selected, off when none
+/// are, mixed otherwise. An empty set is off.
+private func checkboxState(_ notes: [NotesNote], isSelected: (String) -> Bool) -> NSControl.StateValue {
+    guard !notes.isEmpty else { return .off }
+    let selected = notes.filter { isSelected($0.id) }.count
+    if selected == notes.count { return .on }
+    return selected == 0 ? .off : .mixed
+}
+
 // MARK: - Loading Indicator
 
 struct LoaderLine: View {
@@ -107,27 +158,6 @@ struct AccountRow: View {
     @EnvironmentObject var viewModel: NotesViewModel
     let accountNode: NotesHierarchy.AccountNode
     @Binding var isExpanded: Bool
-
-    private func getImage() -> String {
-        // Check if all notes in this account are selected
-        let allNotes = collectAllNotes(from: accountNode.folders)
-
-        // Empty accounts should show as unchecked
-        if allNotes.isEmpty {
-            return "square"
-        }
-
-        let allSelected = allNotes.allSatisfy { viewModel.isNoteSelected($0.id) }
-        let noneSelected = allNotes.allSatisfy { !viewModel.isNoteSelected($0.id) }
-
-        if allSelected {
-            return "checkmark.square"
-        } else if noneSelected {
-            return "square"
-        } else {
-            return "minus.square"
-        }
-    }
 
     private func collectAllNotes(from folders: [NotesHierarchy.FolderNode]) -> [NotesNote] {
         var notes: [NotesNote] = []
@@ -162,14 +192,13 @@ struct AccountRow: View {
             // Only show checkbox if account has notes
             let allNotes = collectAllNotes(from: accountNode.folders)
             if !allNotes.isEmpty {
-                Button {
-                    toggleAccount()
-                } label: {
-                    Image(systemName: getImage())
-                        .padding([.leading], 5)
-                        .frame(width: 23)
-                }
-                .buttonStyle(BorderlessButtonStyle())
+                NativeCheckbox(
+                    state: checkboxState(allNotes, isSelected: viewModel.isNoteSelected),
+                    accessibilityLabel: "Select \(accountNode.account.name)",
+                    action: toggleAccount
+                )
+                .padding([.leading], 5)
+                .frame(width: 23)
             } else {
                 // Keep spacing consistent with other rows
                 Spacer()
@@ -201,27 +230,6 @@ struct FolderRow: View {
     let folderNode: NotesHierarchy.FolderNode
     @Binding var isExpanded: Bool
 
-    private func getImage() -> String {
-        // Check selection state of all notes in this folder (including subfolders)
-        let allNotes = collectAllNotes(from: folderNode)
-
-        // Empty folders should show as unchecked
-        if allNotes.isEmpty {
-            return "square"
-        }
-
-        let allSelected = allNotes.allSatisfy { viewModel.isNoteSelected($0.id) }
-        let noneSelected = allNotes.allSatisfy { !viewModel.isNoteSelected($0.id) }
-
-        if allSelected {
-            return "checkmark.square"
-        } else if noneSelected {
-            return "square"
-        } else {
-            return "minus.square"
-        }
-    }
-
     private func collectAllNotes(from folder: NotesHierarchy.FolderNode) -> [NotesNote] {
         var notes = folder.notes
         for subfolder in folder.subfolders {
@@ -252,14 +260,13 @@ struct FolderRow: View {
             // Only show checkbox if folder has notes
             let allNotes = collectAllNotes(from: folderNode)
             if !allNotes.isEmpty {
-                Button {
-                    toggleFolder()
-                } label: {
-                    Image(systemName: getImage())
-                        .padding([.leading], 5)
-                        .frame(width: 23)
-                }
-                .buttonStyle(BorderlessButtonStyle())
+                NativeCheckbox(
+                    state: checkboxState(allNotes, isSelected: viewModel.isNoteSelected),
+                    accessibilityLabel: "Select \(folderNode.folder.name)",
+                    action: toggleFolder
+                )
+                .padding([.leading], 5)
+                .frame(width: 23)
             } else {
                 // Show "empty" message where checkbox would be
                 Text("This folder is empty.")
@@ -292,10 +299,6 @@ struct NoteRow: View {
     @EnvironmentObject var viewModel: NotesViewModel
     let note: NotesNote
 
-    private func getImage() -> String {
-        viewModel.isNoteSelected(note.id) ? "checkmark.square" : "square"
-    }
-
     var body: some View {
         HStack(spacing: 6) {
             FinderIconImage(image: FinderIcon.document)
@@ -304,14 +307,13 @@ struct NoteRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
 
-            Button {
-                viewModel.toggleNote(note.id)
-            } label: {
-                Image(systemName: getImage())
-                    .padding([.leading], 5)
-                    .frame(width: 23)
-            }
-            .buttonStyle(BorderlessButtonStyle())
+            NativeCheckbox(
+                state: viewModel.isNoteSelected(note.id) ? .on : .off,
+                accessibilityLabel: "Select \(note.title)",
+                action: { viewModel.toggleNote(note.id) }
+            )
+            .padding([.leading], 5)
+            .frame(width: 23)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contextMenu {
