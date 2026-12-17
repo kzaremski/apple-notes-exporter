@@ -161,6 +161,9 @@ final class ExportStatusTree: ObservableObject {
     /// A line shown above the tree, such as the unchanged-note count of an
     /// incremental sync. Unchanged notes get no rows of their own.
     private(set) var headerSummary: String?
+    /// The note that most recently started exporting, for the sheet's tree to
+    /// follow. Stays on the last one once it finishes; nil before the first.
+    private(set) var currentNoteId: String?
 
     private var statuses: [String: ExportItemStatus] = [:]
     private var counts: [String: ExportStatusCounts] = [:]
@@ -193,6 +196,13 @@ final class ExportStatusTree: ObservableObject {
 
     func failedAttachmentCount(for noteId: String) -> Int { attachmentFailures[noteId] ?? 0 }
 
+    /// The account and folders above an item, outermost first.
+    func ancestorIds(of id: String) -> [String] {
+        var ids: [String] = []
+        forEachAncestor(of: id) { ids.append($0) }
+        return ids.reversed()
+    }
+
     /// Totals over every note in the tree.
     var overallCounts: ExportStatusCounts {
         rootIds.reduce(ExportStatusCounts()) { $0.adding(counts(for: $1)) }
@@ -220,6 +230,7 @@ final class ExportStatusTree: ObservableObject {
         notesWithWarnings = []
         noteIds = []
         headerSummary = nil
+        currentNoteId = nil
         runStatus = .running
         publishNow()
     }
@@ -399,6 +410,9 @@ final class ExportStatusTree: ObservableObject {
 
     private func apply(_ status: ExportItemStatus, to noteId: String, from old: ExportItemStatus) {
         statuses[noteId] = status
+        if status == .exporting {
+            currentNoteId = noteId
+        }
         forEachAncestor(of: noteId) { id in
             counts[id, default: ExportStatusCounts()][old] -= 1
             counts[id, default: ExportStatusCounts()][status] += 1

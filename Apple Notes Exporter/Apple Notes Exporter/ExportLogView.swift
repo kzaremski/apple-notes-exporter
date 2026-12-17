@@ -21,65 +21,14 @@
 import SwiftUI
 import AppKit
 
-/// The Details panel of the export sheet: the per-note status tree or the
-/// flat log, chosen with a Tree/Log control that is remembered across
-/// launches. Tree is the default.
-///
-/// This view observes nothing that changes during an export: the log pane
-/// observes the view model and the tree pane observes only the status tree,
-/// so a log line redraws the log and nothing else.
-struct ExportDetailsView: View {
-    @AppStorage("exportDetailsViewMode") private var viewMode: ViewMode = .tree
-    @State private var errorsOnly = false
-
-    enum ViewMode: String, CaseIterable {
-        case tree = "Tree"
-        case log = "Log"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Picker("View", selection: $viewMode) {
-                    ForEach(ViewMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(SegmentedPickerStyle())
-                .labelsHidden()
-                .fixedSize()
-
-                ExportRunSummary()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                // Applies to both views.
-                Toggle("Errors only", isOn: $errorsOnly)
-                    .help("Show only notes that failed or exported with warnings")
-            }
-
-            Group {
-                switch viewMode {
-                case .log:
-                    ExportLogPane(errorsOnly: errorsOnly)
-                case .tree:
-                    ExportStatusTreeView(errorsOnly: errorsOnly)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // The tree draws its own border (see finderListStyle); the log
-            // needs one to match.
-            .border(viewMode == .log ? SwiftUI.Color(NSColor.separatorColor) : SwiftUI.Color.clear, width: 1)
-        }
-    }
-}
-
 // MARK: - Log Pane
 
-/// The flat log. The only part of the panel that observes the view model.
+/// The export log as text, shown in the export sheet when "View log text" is
+/// on. The only part of the sheet's list area that observes the view model.
 @MainActor
 struct ExportLogPane: View {
     @EnvironmentObject var exportViewModel: ExportViewModel
-    let errorsOnly: Bool
+    var errorsOnly = false
 
     /// Errors Only keeps failures and warnings, the same set the tree
     /// view shows in that mode.

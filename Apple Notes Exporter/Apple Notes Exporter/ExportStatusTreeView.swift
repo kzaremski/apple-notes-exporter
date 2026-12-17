@@ -21,22 +21,30 @@
 import SwiftUI
 import AppKit
 
-/// The Details panel's tree mode: every note of the current export under its
-/// account and folder, each with its status. Rows follow the note selector's
-/// layout: icon, name, then the status where the selector has its checkbox.
+/// The export sheet's tree: every note of the current export under its account
+/// and folder, each with its status. Rows follow the note selector's layout:
+/// icon, name, then the status where the selector has its checkbox.
 ///
 /// Observes only the status tree, which publishes at most a few times a
 /// second, never the view model, which publishes on every log line.
 /// Containers start collapsed. With `errorsOnly` the tree shows only items
 /// that failed or have a warning, and opens the containers that hold them.
+///
+/// With `followsCurrentNote` the tree opens the folders down to the note being
+/// exported and keeps it scrolled into view. Scrolling away from that row lets
+/// go; scrolling back until it is on screen picks the follow up again.
 @MainActor
 struct ExportStatusTreeView: View {
     @EnvironmentObject var tree: ExportStatusTree
-    let errorsOnly: Bool
+    var errorsOnly = false
+    var followsCurrentNote = false
 
     @State private var expanded: Set<String> = []
     /// Containers the user closed while Errors Only had opened them.
     @State private var collapsed: Set<String> = []
+    /// Whether the tree is keeping the current note in view. Cleared when the
+    /// current note's row scrolls out of view, set again when it scrolls back.
+    @State private var following = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -50,18 +58,47 @@ struct ExportStatusTreeView: View {
                 .frame(maxWidth: .infinity)
                 .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
             } else {
-                SwiftUI.List {
-                    ForEach(visibleRoots, id: \.self) { id in
-                        ExportStatusNodeView(
-                            id: id,
-                            errorsOnly: errorsOnly,
-                            isExpanded: isExpanded
-                        )
+                ScrollViewReader { proxy in
+                    SwiftUI.List {
+                        ForEach(visibleRoots, id: \.self) { id in
+                            ExportStatusNodeView(
+                                id: id,
+                                errorsOnly: errorsOnly,
+                                isExpanded: isExpanded,
+                                onNoteVisibility: noteVisibilityChanged
+                            )
+                        }
+                    }
+                    .finderListStyle()
+                    .onChange(of: tree.currentNoteId) { id in
+                        follow(id, with: proxy)
                     }
                 }
-                .finderListStyle()
             }
         }
+    }
+
+    /// Open the path to the current note and, while following, scroll to it.
+    /// The path opens even when not following, so the row is there to be
+    /// found when the user scrolls back down.
+    private func follow(_ id: String?, with proxy: ScrollViewProxy) {
+        guard followsCurrentNote, let id else { return }
+        for ancestor in tree.ancestorIds(of: id) {
+            expanded.insert(ancestor)
+            collapsed.remove(ancestor)
+        }
+        guard following else { return }
+        // Next turn of the run loop, once the opened folders have rows.
+        DispatchQueue.main.async {
+            proxy.scrollTo(id)
+        }
+    }
+
+    /// Only the current note's row matters: it leaving view means the user
+    /// scrolled away, and it coming back means they scrolled to it.
+    private func noteVisibilityChanged(_ id: String, _ visible: Bool) {
+        guard followsCurrentNote, id == tree.currentNoteId else { return }
+        following = visible
     }
 
     private var visibleRoots: [String] {
@@ -104,16 +141,25 @@ private struct ExportStatusNodeView: View {
     let id: String
     let errorsOnly: Bool
     let isExpanded: @MainActor (String) -> Binding<Bool>
+    let onNoteVisibility: @MainActor (String, Bool) -> Void
 
     var body: some View {
         if let node = tree.node(id) {
             switch node.kind {
             case .note:
                 ExportNoteRow(node: node)
+                    .id(id)
+                    .onAppear { onNoteVisibility(id, true) }
+                    .onDisappear { onNoteVisibility(id, false) }
             case .account, .folder:
                 DisclosureGroup(isExpanded: isExpanded(id)) {
                     ForEach(visibleChildren(of: node), id: \.self) { childId in
-                        ExportStatusNodeView(id: childId, errorsOnly: errorsOnly, isExpanded: isExpanded)
+                        ExportStatusNodeView(
+                            id: childId,
+                            errorsOnly: errorsOnly,
+                            isExpanded: isExpanded,
+                            onNoteVisibility: onNoteVisibility
+                        )
                     }
                 } label: {
                     ExportContainerRow(node: node, counts: tree.counts(for: id), isExpanded: isExpanded(id))
@@ -241,36 +287,6 @@ private struct ExportNoteDetails: View {
         }
         .padding(12)
         .frame(width: 380)
-    }
-}
-
-// MARK: - Run Summary
-
-/// Overall counts for the panel header. The sheet itself shows whether the
-/// run is going, finished or failed, so this only adds the numbers. A note
-/// about the run as a whole (sync totals, a failure after the notes went
-/// through) shows in full on hover.
-@MainActor
-struct ExportRunSummary: View {
-    @EnvironmentObject var tree: ExportStatusTree
-
-    var body: some View {
-        let counts = tree.overallCounts
-        let header = tree.headerSummary
-        Text(counts.total > 0 ? summary(counts) : (header ?? ""))
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .help(([counts.total > 0 ? summary(counts) : nil, header].compactMap { $0 }).joined(separator: "\n"))
-    }
-
-    private func summary(_ counts: ExportStatusCounts) -> String {
-        var parts = ["\(counts.finished) of \(counts.total) done"]
-        if counts[.warning] > 0 { parts.append("\(counts[.warning]) with warnings") }
-        if counts[.failed] > 0 { parts.append("\(counts[.failed]) failed") }
-        if counts[.cancelled] > 0 { parts.append("\(counts[.cancelled]) cancelled") }
-        return parts.joined(separator: ", ")
     }
 }
 

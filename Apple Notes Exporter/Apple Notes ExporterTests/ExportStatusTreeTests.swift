@@ -61,6 +61,29 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertEqual(tree.status(of: "n1"), .pending)
     }
 
+    // MARK: - Following the current note
+
+    func test_currentNote_isTheLastToStartExporting() {
+        let tree = makeTree()
+        XCTAssertNil(tree.currentNoteId)
+        tree.setStatus("n1", .exporting)
+        XCTAssertEqual(tree.currentNoteId, "n1")
+        tree.setStatus("n3", .exporting)
+        XCTAssertEqual(tree.currentNoteId, "n3")
+        // Finishing does not move it: the tree stays on the last one.
+        tree.setStatus("n3", .succeeded)
+        XCTAssertEqual(tree.currentNoteId, "n3")
+        tree.reset()
+        XCTAssertNil(tree.currentNoteId)
+    }
+
+    func test_ancestorIds_runOutermostFirst() {
+        let tree = makeTree()
+        XCTAssertEqual(tree.ancestorIds(of: "n3"), [account, folderA, folderB])
+        XCTAssertEqual(tree.ancestorIds(of: "n1"), [account, folderA])
+        XCTAssertEqual(tree.ancestorIds(of: account), [])
+    }
+
     func test_build_ignoresDuplicateNoteIds() {
         let tree = makeTree()
         tree.build(entries: [(noteId: "n1", title: "One", folderName: "A", accountName: "iCloud")])

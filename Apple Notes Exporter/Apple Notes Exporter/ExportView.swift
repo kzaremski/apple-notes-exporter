@@ -25,23 +25,33 @@ struct ExportView: View {
     @ObservedObject var sharedState: AppleNotesExporterState
     @EnvironmentObject var exportViewModel: ExportViewModel
     @AppStorage("outputPath") private var outputPath: String = ""
-    /// Whether the Details panel (status tree and log) is open. Remembered, so
-    /// someone who always watches the tree does not have to open it each time.
-    @AppStorage("exportShowDetails") private var showDetails = false
+    /// Show the plain log in place of the tree. Remembered across exports.
+    @AppStorage("exportShowLogText") private var showLogText = false
 
-    /// Sheet width with the panel closed and open. Open leaves room for long
-    /// note titles next to their status.
-    private static let compactWidth: CGFloat = 400
-    private static let expandedWidth: CGFloat = 640
-    private static let detailsHeight: CGFloat = 380
+    /// Wide enough for long note titles next to their status.
+    private static let sheetWidth: CGFloat = 640
+    private static let listHeight: CGFloat = 360
 
     var body: some View {
         VStack(spacing: 10) {
+            Text("Exporting Notes")
+                .font(.title)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            // The tree follows the note being exported; the log is the same
+            // run as text.
+            Group {
+                if showLogText {
+                    ExportLogPane()
+                        .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
+                } else {
+                    ExportStatusTreeView(followsCurrentNote: true)
+                }
+            }
+            .frame(height: Self.listHeight)
+
             // Export status
             VStack(alignment: .leading, spacing: 3) {
-                Text("Exporting Notes")
-                    .font(.title)
-
                 if case .exporting(let progress) = exportViewModel.exportState {
                     progressBar(value: progress.percentage, message: progress.message)
                 } else if case .idle = exportViewModel.exportState {
@@ -102,24 +112,10 @@ struct ExportView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if showDetails {
-                ExportDetailsView()
-                    .frame(height: Self.detailsHeight)
-                    .transition(.opacity)
-            }
-
             // Action buttons
             HStack {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showDetails.toggle()
-                    }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .rotationEffect(.degrees(showDetails ? 90 : 0))
-                    Text("Details")
-                }
-                .help(showDetails ? "Hide the per-note status and log" : "Show the per-note status and log")
+                Toggle("View log text", isOn: $showLogText)
+                    .help("Show the export log as plain text instead of the tree")
 
                 if case .completed = exportViewModel.exportState {
                     // Opening an archive hands it to Archive Utility, which
@@ -172,7 +168,7 @@ struct ExportView: View {
             }
         }
         .padding(15)
-        .frame(width: showDetails ? Self.expandedWidth : Self.compactWidth)
+        .frame(width: Self.sheetWidth)
     }
 
     private func progressBar(value: Double, message: String) -> some View {
