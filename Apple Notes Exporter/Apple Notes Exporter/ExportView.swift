@@ -25,6 +25,15 @@ struct ExportView: View {
     @ObservedObject var sharedState: AppleNotesExporterState
     @EnvironmentObject var exportViewModel: ExportViewModel
     @AppStorage("outputPath") private var outputPath: String = ""
+    /// Whether the Details panel (status tree and log) is open. Remembered, so
+    /// someone who always watches the tree does not have to open it each time.
+    @AppStorage("exportShowDetails") private var showDetails = false
+
+    /// Sheet width with the panel closed and open. Open leaves room for long
+    /// note titles next to their status.
+    private static let compactWidth: CGFloat = 400
+    private static let expandedWidth: CGFloat = 640
+    private static let detailsHeight: CGFloat = 380
 
     var body: some View {
         VStack(spacing: 10) {
@@ -34,13 +43,11 @@ struct ExportView: View {
                     .font(.title)
 
                 if case .exporting(let progress) = exportViewModel.exportState {
-                    ProgressView(value: progress.percentage) {
-                        Text(progress.message)
-                            .font(.headline)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-                    .progressViewStyle(LinearProgressViewStyle())
+                    progressBar(value: progress.percentage, message: progress.message)
+                } else if case .idle = exportViewModel.exportState {
+                    // The sheet opens a moment before the export task sets its
+                    // first state. Show an empty bar rather than nothing.
+                    progressBar(value: 0, message: "Preparing export...")
                 } else if case .completed(let stats) = exportViewModel.exportState {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -95,15 +102,24 @@ struct ExportView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer()
+            if showDetails {
+                ExportDetailsView()
+                    .frame(height: Self.detailsHeight)
+                    .transition(.opacity)
+            }
 
             // Action buttons
             HStack {
                 Button {
-                    sharedState.showExportLog()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showDetails.toggle()
+                    }
                 } label: {
-                    Text("View Export Log")
+                    Image(systemName: "chevron.right")
+                        .rotationEffect(.degrees(showDetails ? 90 : 0))
+                    Text("Details")
                 }
+                .help(showDetails ? "Hide the per-note status and log" : "Show the per-note status and log")
 
                 if case .completed = exportViewModel.exportState {
                     // Opening an archive hands it to Archive Utility, which
@@ -156,6 +172,17 @@ struct ExportView: View {
             }
         }
         .padding(15)
+        .frame(width: showDetails ? Self.expandedWidth : Self.compactWidth)
+    }
+
+    private func progressBar(value: Double, message: String) -> some View {
+        ProgressView(value: value) {
+            Text(message)
+                .font(.headline)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .progressViewStyle(LinearProgressViewStyle())
     }
 
     /// Whether the export landed as a folder rather than a single file, which

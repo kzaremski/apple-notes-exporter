@@ -21,8 +21,9 @@
 import SwiftUI
 import AppKit
 
-/// The Export Log window's tree mode: every note of the current export under
-/// its account and folder, each with its status.
+/// The Details panel's tree mode: every note of the current export under its
+/// account and folder, each with its status. Rows follow the note selector's
+/// layout: icon, name, then the status where the selector has its checkbox.
 ///
 /// Observes only the status tree, which publishes at most a few times a
 /// second, never the view model, which publishes on every log line.
@@ -39,11 +40,6 @@ struct ExportStatusTreeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ExportRunBanner()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-            Divider()
-
             if visibleRoots.isEmpty {
                 VStack {
                     Spacer()
@@ -72,7 +68,8 @@ struct ExportStatusTreeView: View {
 
     private var emptyMessage: String {
         if errorsOnly && !tree.rootIds.isEmpty { return "No errors or warnings" }
-        if case .idle = tree.runStatus { return "No export has run yet" }
+        // Idle here means the sheet is up but the export has not listed its notes yet.
+        if case .idle = tree.runStatus { return "Preparing export..." }
         return "No notes to show"
     }
 
@@ -117,7 +114,7 @@ private struct ExportStatusNodeView: View {
                         ExportStatusNodeView(id: childId, errorsOnly: errorsOnly, isExpanded: isExpanded)
                     }
                 } label: {
-                    ExportContainerRow(node: node, counts: tree.counts(for: id))
+                    ExportContainerRow(node: node, counts: tree.counts(for: id), isExpanded: isExpanded(id))
                 }
             }
         }
@@ -131,16 +128,17 @@ private struct ExportStatusNodeView: View {
 private struct ExportContainerRow: View {
     let node: ExportStatusTree.Node
     let counts: ExportStatusCounts
+    @Binding var isExpanded: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: node.kind == .account ? "person.crop.circle" : "folder")
-                .foregroundColor(.accentColor)
-                .frame(width: 16)
+        HStack {
+            Image(systemName: node.kind == .account ? "globe" : "folder")
+                .padding([.leading], 5)
+                .frame(width: 20)
             Text(node.name.isEmpty ? "Untitled" : node.name)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer()
+                .truncationMode(.tail)
             if counts[.failed] > 0 {
                 ExportCountBadge(count: counts[.failed], color: .red, help: "Failed")
             }
@@ -148,8 +146,14 @@ private struct ExportContainerRow: View {
                 ExportCountBadge(count: counts[.warning], color: .orange, help: "Exported with warnings")
             }
             Text("\(counts.finished)/\(counts.total)")
-                .font(.caption)
+                .font(.caption.monospacedDigit())
                 .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            // Double-click to expand/collapse, as in the note selector
+            isExpanded.toggle()
         }
     }
 }
@@ -164,18 +168,19 @@ private struct ExportNoteRow: View {
     var body: some View {
         let status = tree.status(of: node.id) ?? .pending
         let failedAttachments = tree.failedAttachmentCount(for: node.id)
-        HStack(spacing: 6) {
-            ExportStatusGlyph(status: status)
-                .frame(width: 16)
+        HStack {
+            Image(systemName: "doc")
+                .padding([.leading], 5)
+                .frame(width: 20)
             Text(node.name.isEmpty ? "Untitled" : node.name)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(.tail)
             if failedAttachments > 0 {
                 Text("\(failedAttachments) attachment\(failedAttachments == 1 ? "" : "s") failed")
                     .font(.caption)
                     .foregroundColor(.orange)
             }
-            Spacer()
             Button {
                 showingDetails = true
             } label: {
@@ -186,7 +191,13 @@ private struct ExportNoteRow: View {
             .popover(isPresented: $showingDetails, arrowEdge: .trailing) {
                 ExportNoteDetails(title: node.name, status: status, messages: tree.messages(for: node.id))
             }
+            // Where the note selector has its checkbox.
+            ExportStatusGlyph(status: status)
+                .padding([.leading], 5)
+                .frame(width: 23)
+                .help(status.label)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -233,45 +244,25 @@ private struct ExportNoteDetails: View {
     }
 }
 
-// MARK: - Run Banner
+// MARK: - Run Summary
 
-/// The outcome of the run as a whole, plus overall counts. A failure after
-/// the notes went through (manifest, archive, Single File write) shows here.
+/// Overall counts for the panel header. The sheet itself shows whether the
+/// run is going, finished or failed, so this only adds the numbers. A note
+/// about the run as a whole (sync totals, a failure after the notes went
+/// through) shows in full on hover.
 @MainActor
-private struct ExportRunBanner: View {
+struct ExportRunSummary: View {
     @EnvironmentObject var tree: ExportStatusTree
 
     var body: some View {
         let counts = tree.overallCounts
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                ExportRunGlyph(runStatus: tree.runStatus, hasProblems: counts.problems > 0)
-                Text(title)
-                    .fontWeight(.medium)
-                    .lineLimit(2)
-                Spacer()
-                if counts.total > 0 {
-                    Text(summary(counts))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            if let header = tree.headerSummary {
-                Text(header)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-        }
-    }
-
-    private var title: String {
-        switch tree.runStatus {
-        case .idle: return "No export has run yet"
-        case .running: return "Exporting..."
-        case .completed: return "Export finished"
-        case .cancelled: return "Export cancelled"
-        case .failed(let message): return "Export failed: \(message)"
-        }
+        let header = tree.headerSummary
+        Text(counts.total > 0 ? summary(counts) : (header ?? ""))
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .help(([counts.total > 0 ? summary(counts) : nil, header].compactMap { $0 }).joined(separator: "\n"))
     }
 
     private func summary(_ counts: ExportStatusCounts) -> String {
@@ -284,30 +275,6 @@ private struct ExportRunBanner: View {
 }
 
 // MARK: - Small Pieces
-
-private struct ExportRunGlyph: View {
-    let runStatus: ExportRunStatus
-    let hasProblems: Bool
-
-    var body: some View {
-        switch runStatus {
-        case .idle:
-            Image(systemName: "circle").foregroundColor(.secondary)
-        case .running:
-            ProgressView().controlSize(.small)
-        case .completed:
-            if hasProblems {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
-            } else {
-                Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-            }
-        case .cancelled:
-            Image(systemName: "minus.circle").foregroundColor(.secondary)
-        case .failed:
-            Image(systemName: "xmark.octagon.fill").foregroundColor(.red)
-        }
-    }
-}
 
 private struct ExportStatusGlyph: View {
     let status: ExportItemStatus

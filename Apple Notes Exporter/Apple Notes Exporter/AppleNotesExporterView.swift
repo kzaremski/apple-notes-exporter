@@ -712,10 +712,12 @@ struct AppleNotesExporterView: View {
             }
         }
         .sheet(isPresented: $sharedState.showProgressWindow) {
+            // ExportView sets its own width, which grows when Details opens.
             ExportView(
                 sharedState: sharedState
             )
-            .frame(width: 400)
+            // The Details panel's tree observes the status tree directly.
+            .environmentObject(exportViewModel.statusTree)
             .fixedSize(horizontal: false, vertical: true)
             .allowsHitTesting(true)
             .onAppear {

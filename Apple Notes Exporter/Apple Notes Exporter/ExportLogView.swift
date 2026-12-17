@@ -21,22 +21,16 @@
 import SwiftUI
 import AppKit
 
-/// The Export Log window. Shows either the flat log or the per-note status
-/// tree, chosen with a Tree/Log control that is remembered across launches.
+/// The Details panel of the export sheet: the per-note status tree or the
+/// flat log, chosen with a Tree/Log control that is remembered across
+/// launches. Tree is the default.
 ///
 /// This view observes nothing that changes during an export: the log pane
 /// observes the view model and the tree pane observes only the status tree,
 /// so a log line redraws the log and nothing else.
-struct ExportLogView: View {
-    var onClose: () -> Void
-
-    @State private var logFilter: LogFilter = .all
-    @AppStorage("exportLogViewMode") private var viewMode: ViewMode = .log
-
-    enum LogFilter: String, CaseIterable {
-        case all = "Show All"
-        case errorsOnly = "Show Errors Only"
-    }
+struct ExportDetailsView: View {
+    @AppStorage("exportDetailsViewMode") private var viewMode: ViewMode = .tree
+    @State private var errorsOnly = false
 
     enum ViewMode: String, CaseIterable {
         case tree = "Tree"
@@ -44,13 +38,8 @@ struct ExportLogView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Export Log")
-                    .font(.title)
-
-                Spacer()
-
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
                 Picker("View", selection: $viewMode) {
                     ForEach(ViewMode.allCases, id: \.self) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -59,59 +48,33 @@ struct ExportLogView: View {
                 .pickerStyle(SegmentedPickerStyle())
                 .labelsHidden()
                 .fixedSize()
+
+                ExportRunSummary()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                // Applies to both views.
+                Toggle("Errors only", isOn: $errorsOnly)
+                    .help("Show only notes that failed or exported with warnings")
             }
 
             Group {
                 switch viewMode {
                 case .log:
-                    ExportLogPane(errorsOnly: logFilter == .errorsOnly)
+                    ExportLogPane(errorsOnly: errorsOnly)
                 case .tree:
-                    ExportStatusTreeView(errorsOnly: logFilter == .errorsOnly)
+                    ExportStatusTreeView(errorsOnly: errorsOnly)
                 }
             }
-            .cornerRadius(6)
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(SwiftUI.Color.gray.opacity(0.3), lineWidth: 1)
-            )
-
-            // Filter controls and close button below the log. The filter
-            // applies to both views.
-            HStack {
-                // Radio buttons horizontally on the left
-                HStack(spacing: 15) {
-                    ForEach(LogFilter.allCases, id: \.self) { filter in
-                        Button(action: {
-                            logFilter = filter
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: logFilter == filter ? "circle.inset.filled" : "circle")
-                                    .font(.system(size: 12))
-                                Text(filter.rawValue)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Spacer()
-
-                Button {
-                    onClose()
-                } label: {
-                    Text("Close")
-                }
-                .keyboardShortcut(.cancelAction)
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Same frame as the note selector's list.
+            .border(SwiftUI.Color.gray, width: 1)
         }
-        .padding(20)
-        .frame(minWidth: 500, minHeight: 400)
     }
 }
 
 // MARK: - Log Pane
 
-/// The flat log. The only part of the window that observes the view model.
+/// The flat log. The only part of the panel that observes the view model.
 @MainActor
 struct ExportLogPane: View {
     @EnvironmentObject var exportViewModel: ExportViewModel
@@ -127,59 +90,6 @@ struct ExportLogPane: View {
     var body: some View {
         // Use NSTextView for selectable text with color support
         SelectableLogView(logEntries: filteredLogEntries)
-    }
-}
-
-// MARK: - Esc Key Monitor
-
-/// Closes one window on Esc, even while its read-only log text view has focus.
-///
-/// The monitor used to be added on every appear of the view and never
-/// removed, so each reopening of the window stacked another one, and it
-/// swallowed Esc in every window of the app. It is now tied to the window
-/// itself: it only acts on key events aimed at that window (so Esc in the
-/// details popover, which has a window of its own, still closes just the
-/// popover), and it removes itself when the window closes. It does not rely
-/// on SwiftUI sending onDisappear for a hosting view in a closed window.
-/// Both callbacks run on the main thread: local event monitors always do,
-/// and willCloseNotification is posted on the main thread.
-final class EscKeyMonitor {
-    private var keyMonitor: Any?
-    private var closeObserver: NSObjectProtocol?
-
-    /// Install a monitor for `window`. The monitor keeps itself alive until
-    /// the window closes, so the caller does not need to hold on to it.
-    static func install(on window: NSWindow) {
-        let monitor = EscKeyMonitor()
-        monitor.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
-            guard event.keyCode == 53, // Esc key
-                  let window = window,
-                  event.window === window,
-                  window.attachedSheet == nil else {
-                return event
-            }
-            window.performClose(nil)
-            return nil
-        }
-        // The observer block owns the monitor until the window closes.
-        monitor.closeObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: window,
-            queue: nil
-        ) { _ in
-            monitor.remove()
-        }
-    }
-
-    private func remove() {
-        if let keyMonitor = keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-        }
-        keyMonitor = nil
-        if let closeObserver = closeObserver {
-            NotificationCenter.default.removeObserver(closeObserver)
-        }
-        closeObserver = nil
     }
 }
 
