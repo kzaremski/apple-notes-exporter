@@ -235,6 +235,32 @@ final class ExportStatusTree: ObservableObject {
         publishNow()
     }
 
+    /// Swap in a new layout for the same run. The sheet shows a layout from
+    /// the library as loaded before the export starts; once the export has
+    /// re-read the library, its own layout replaces that one, dropping notes
+    /// deleted since and adding notes created since. The run's state and
+    /// messages stay. Container ids come from names, so folders the user
+    /// opened stay open.
+    func replaceLayout(with placements: [NoteExportPlacement]) {
+        replaceLayout(entries: placements.map {
+            (noteId: $0.note.id, title: $0.note.title, folderName: $0.folderName, accountName: $0.accountName)
+        })
+    }
+
+    /// The same, without needing whole notes.
+    func replaceLayout(entries: [(noteId: String, title: String, folderName: String, accountName: String)]) {
+        nodes = [:]
+        rootIds = []
+        statuses = [:]
+        counts = [:]
+        attachmentFailures = [:]
+        notesWithWarnings = []
+        noteIds = []
+        currentNoteId = nil
+        build(entries: entries)
+        publishNow()
+    }
+
     /// Lay out the notes this run will export. Takes the output of
     /// `flattenExportHierarchy`, so the order matches the export order.
     func build(from placements: [NoteExportPlacement]) {

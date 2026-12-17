@@ -94,6 +94,23 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertNil(ExportStatusCounts().summaryStatus)
     }
 
+    func test_replaceLayout_swapsNotesButKeepsTheRun() {
+        let tree = makeTree()
+        tree.addMessage("library re-read", for: folderA)
+        // n2 deleted since the library loaded, n5 created since.
+        tree.replaceLayout(entries: [
+            (noteId: "n1", title: "One", folderName: "A", accountName: "iCloud"),
+            (noteId: "n5", title: "Five", folderName: "A", accountName: "iCloud"),
+        ])
+        XCTAssertEqual(tree.rootIds, [account])
+        XCTAssertEqual(tree.node(folderA)?.childIds, ["n1", "n5"])
+        XCTAssertNil(tree.node("n2"))
+        XCTAssertEqual(tree.counts(for: account).total, 2)
+        XCTAssertEqual(tree.status(of: "n5"), .pending)
+        XCTAssertEqual(tree.messages(for: folderA), ["library re-read"])
+        if case .running = tree.runStatus {} else { XCTFail("the run is still going") }
+    }
+
     func test_ancestorIds_runOutermostFirst() {
         let tree = makeTree()
         XCTAssertEqual(tree.ancestorIds(of: "n3"), [account, folderA, folderB])

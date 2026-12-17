@@ -71,6 +71,15 @@ struct AppleNotesExporterView: View {
         // Reset
         sharedState.update()
 
+        // Lay out the tree first, so the sheet opens with it in place.
+        exportViewModel.prepareStatusTree(
+            for: notesViewModel.selectedNotes,
+            accounts: notesViewModel.loadedAccounts,
+            folders: notesViewModel.loadedFolders,
+            // Only names matter for the tree; the paths are not used.
+            outputRoot: outputURL ?? URL(fileURLWithPath: outputPath)
+        )
+
         // Show the export progress window
         setProgressWindow(true)
 

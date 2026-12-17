@@ -27,6 +27,8 @@ struct ExportView: View {
     @AppStorage("outputPath") private var outputPath: String = ""
     /// Show the plain log in place of the tree. Remembered across exports.
     @AppStorage("exportShowLogText") private var showLogText = false
+    /// Errors and warnings only, in the log text and what Copy copies.
+    @State private var logErrorsOnly = false
 
     /// Wide enough for long note titles next to their status.
     private static let sheetWidth: CGFloat = 640
@@ -42,7 +44,7 @@ struct ExportView: View {
             // run as text.
             Group {
                 if showLogText {
-                    ExportLogPane()
+                    ExportLogPane(errorsOnly: logErrorsOnly)
                         .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
                 } else {
                     ExportStatusTreeView(followsCurrentNote: true)
@@ -117,6 +119,21 @@ struct ExportView: View {
                 Toggle("View log text", isOn: $showLogText)
                     .help("Show the export log as plain text instead of the tree")
 
+                if showLogText {
+                    Toggle("Only errors", isOn: $logErrorsOnly)
+                        .help("Show only errors and warnings")
+
+                    Button {
+                        copyLog()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                        Text(logErrorsOnly ? "Copy error log" : "Copy full log")
+                    }
+                    .help(logErrorsOnly ? "Copy the errors and warnings" : "Copy the whole export log")
+                }
+
+                Spacer()
+
                 if case .completed = exportViewModel.exportState {
                     // Opening an archive hands it to Archive Utility, which
                     // expands it right back into a folder, and opening a single
@@ -146,8 +163,6 @@ struct ExportView: View {
                     .disabled(artifact == nil)
                 }
 
-                Spacer()
-
                 if case .exporting = exportViewModel.exportState {
                     Button {
                         Logger.noteExport.info("User triggered export cancellation")
@@ -169,6 +184,15 @@ struct ExportView: View {
         }
         .padding(15)
         .frame(width: Self.sheetWidth)
+    }
+
+    /// Copy the log as shown: all of it, or only errors and warnings.
+    private func copyLog() {
+        let lines = logErrorsOnly
+            ? exportViewModel.exportLog.filter(ExportLogLine.isErrorOrWarning)
+            : exportViewModel.exportLog
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
     }
 
     private func progressBar(value: Double, message: String) -> some View {

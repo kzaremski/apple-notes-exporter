@@ -106,6 +106,10 @@ class NotesViewModel: ObservableObject {
     private var rawFolders: [NotesFolder] = []
     private var rawNotes: [NotesNote] = []
 
+    /// The accounts and folders as last loaded, for laying out an export.
+    var loadedAccounts: [NotesAccount] { rawAccounts }
+    var loadedFolders: [NotesFolder] { rawFolders }
+
     // MARK: - Initialization
 
     init(repository: NotesRepository = DatabaseNotesRepository(), defaults: UserDefaults = .standard) {

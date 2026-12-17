@@ -128,6 +128,10 @@ class ExportViewModel: ObservableObject {
 
     private let logLock = NSLock()  // Thread-safe logging
 
+    /// Set by prepareStatusTree, so exportNotes keeps that tree rather than
+    /// clearing it.
+    private var statusTreePrepared = false
+
     // MARK: - Dependencies
 
     private let repository: NotesRepository
@@ -170,7 +174,12 @@ class ExportViewModel: ObservableObject {
         // Reset state and clear log for new export
         shouldCancel = false
         exportLog = []
-        statusTree.reset()
+        // Keep a tree laid out by prepareStatusTree just before the sheet
+        // opened; the layout is replaced once the library is re-read.
+        if !statusTreePrepared {
+            statusTree.reset()
+        }
+        statusTreePrepared = false
         failedNotesCount = 0
         failedAttachmentsCount = 0
         lastExportArtifactURL = nil
@@ -407,7 +416,7 @@ class ExportViewModel: ObservableObject {
 
             // Flatten notes with their folder paths for concurrent export
             let notesWithPaths = flattenExportHierarchy(hierarchy, outputRoot: outputURL)
-            statusTree.build(from: notesWithPaths)
+            statusTree.replaceLayout(with: notesWithPaths)
             if isSync {
                 statusTree.setHeaderSummary(ExportStatusTree.unchangedSummary(notes.count - notesToExport.count))
             }
@@ -1254,10 +1263,18 @@ class ExportViewModel: ObservableObject {
 
     /// Organize notes by account and folder hierarchy
     private func organizeNotesByHierarchy(_ notes: [NotesNote]) async throws -> [String: [String: [NotesNote]]] {
-        var hierarchy: [String: [String: [NotesNote]]] = [:]
-
         let accounts = try await repository.fetchAccounts()
         let folders = try await repository.fetchFolders()
+        return Self.groupNotesForExport(notes, accounts: accounts, folders: folders)
+    }
+
+    /// Notes by account name, then export folder path.
+    static func groupNotesForExport(
+        _ notes: [NotesNote],
+        accounts: [NotesAccount],
+        folders: [NotesFolder]
+    ) -> [String: [String: [NotesNote]]] {
+        var hierarchy: [String: [String: [NotesNote]]] = [:]
 
         var accountLookup: [String: String] = [:]
         for account in accounts { accountLookup[account.id] = account.name }
@@ -1272,6 +1289,22 @@ class ExportViewModel: ObservableObject {
         }
 
         return hierarchy
+    }
+
+    /// Lay out the export tree and show the empty progress bar before the
+    /// export sheet opens, from the library as the note selector loaded it.
+    /// No database read, so the sheet opens with its tree already there.
+    func prepareStatusTree(
+        for notes: [NotesNote],
+        accounts: [NotesAccount],
+        folders: [NotesFolder],
+        outputRoot: URL
+    ) {
+        statusTree.reset()
+        let hierarchy = Self.groupNotesForExport(notes, accounts: accounts, folders: folders)
+        statusTree.build(from: flattenExportHierarchy(hierarchy, outputRoot: outputRoot))
+        statusTreePrepared = true
+        exportState = .exporting(ExportProgress(current: 0, total: notes.count, message: "Preparing export..."))
     }
 
     /// Format time remaining for display
