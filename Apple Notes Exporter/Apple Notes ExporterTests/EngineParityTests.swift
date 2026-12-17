@@ -715,14 +715,11 @@ final class EngineParityTests: XCTestCase {
     // MARK: - Progress messages
 
     func test_progressMessage_saysAnEstimateIsComingThenGivesIt() {
-        XCTAssertEqual(ExportViewModel.progressMessage(completed: 1, total: 280, elapsed: 5),
+        XCTAssertEqual(ExportViewModel.progressMessage(completed: 1, total: 280, remaining: nil),
                        "Exporting notes 1 of 280 (estimating time remaining…)")
-        XCTAssertEqual(ExportViewModel.progressMessage(completed: 9, total: 280, elapsed: 1),
-                       "Exporting notes 9 of 280 (estimating time remaining…)")
-        // 3 notes in 3 s: 1 s each, 277 left.
-        XCTAssertEqual(ExportViewModel.progressMessage(completed: 3, total: 280, elapsed: 3),
-                       "Exporting notes 3 of 280 (4m remaining)")
-        XCTAssertEqual(ExportViewModel.progressMessage(completed: 280, total: 280, elapsed: 60),
+        XCTAssertEqual(ExportViewModel.progressMessage(completed: 30, total: 280, remaining: 240),
+                       "Exporting notes 30 of 280 (about 4 min remaining)")
+        XCTAssertEqual(ExportViewModel.progressMessage(completed: 280, total: 280, remaining: nil),
                        "Exporting notes 280 of 280")
     }
 

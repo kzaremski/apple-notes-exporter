@@ -550,8 +550,16 @@ class ExportViewModel: ObservableObject {
         // Time the notes themselves. startTime is when Export was clicked,
         // which also counts the library re-read and inflates early estimates.
         let notesStart = Date()
+        // Each note's cost, known up front, so the estimate can weigh what is
+        // left rather than count it.
+        var costs: [String: Double] = [:]
+        for entry in notesWithPaths {
+            costs[entry.note.id] = ExportTimeEstimator.cost(of: entry.note, includeAttachments: includeAttachments)
+        }
+        var estimator = ExportTimeEstimator(totalWork: costs.values.reduce(0, +))
 
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        // Each task returns its note's id so the estimator can credit its cost.
+        try await withThrowingTaskGroup(of: String.self) { group in
             var iterator = notesWithPaths.makeIterator()
             var activeTaskCount = 0
 
@@ -571,12 +579,13 @@ class ExportViewModel: ObservableObject {
                         folderName: noteWithPath.folderName,
                         accountName: noteWithPath.accountName
                     )
+                    return noteWithPath.note.id
                 }
                 activeTaskCount += 1
             }
 
             // Process completed tasks and launch new ones
-            for try await _ in group {
+            for try await finishedId in group {
                 // Check for cancellation
                 if shouldCancel {
                     group.cancelAll()
@@ -593,10 +602,12 @@ class ExportViewModel: ObservableObject {
                 failedNotesCount = stats.failedNotes
                 failedAttachmentsCount = stats.failedAttachments
 
+                let elapsed = Date().timeIntervalSince(notesStart)
+                estimator.noteFinished(cost: costs[finishedId] ?? 1, elapsed: elapsed)
                 let message = Self.progressMessage(
                     completed: completed,
                     total: totalNotes,
-                    elapsed: Date().timeIntervalSince(notesStart)
+                    remaining: estimator.remaining(elapsed: elapsed)
                 )
 
                 exportState = .exporting(ExportProgress(
@@ -621,6 +632,7 @@ class ExportViewModel: ObservableObject {
                             folderName: noteWithPath.folderName,
                             accountName: noteWithPath.accountName
                         )
+                        return noteWithPath.note.id
                     }
                 }
             }
@@ -1305,31 +1317,13 @@ class ExportViewModel: ObservableObject {
         exportState = .exporting(ExportProgress(current: 0, total: notes.count, message: "Preparing export..."))
     }
 
-    /// The line under the progress bar. The estimate waits for a few notes
-    /// and a couple of seconds, so it is not a guess from one note; until then
-    /// the line says one is coming rather than leaving it out.
-    static func progressMessage(completed: Int, total: Int, elapsed: TimeInterval) -> String {
+    /// The line under the progress bar. Until the estimator has enough to
+    /// go on, the line says an estimate is coming rather than leaving it out.
+    static func progressMessage(completed: Int, total: Int, remaining: TimeInterval?) -> String {
         let base = "Exporting notes \(completed) of \(total)"
         guard completed < total else { return base }
-        guard completed >= 3, elapsed >= 2 else {
-            return "\(base) (estimating time remaining…)"
-        }
-        let remaining = elapsed / Double(completed) * Double(total - completed)
-        return "\(base) (\(formatTimeRemaining(remaining)) remaining)"
-    }
-
-    /// Format time remaining for display
-    private static func formatTimeRemaining(_ seconds: TimeInterval) -> String {
-        if seconds < 60 {
-            return "\(Int(seconds))s"
-        } else if seconds < 3600 {
-            let minutes = Int(seconds / 60)
-            return "\(minutes)m"
-        } else {
-            let hours = Int(seconds / 3600)
-            let minutes = Int((seconds.truncatingRemainder(dividingBy: 3600)) / 60)
-            return "\(hours)h \(minutes)m"
-        }
+        guard let remaining else { return "\(base) (estimating time remaining…)" }
+        return "\(base) (\(ExportTimeEstimator.describe(remaining)) remaining)"
     }
 
 }

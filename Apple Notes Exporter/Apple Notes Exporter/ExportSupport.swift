@@ -1920,3 +1920,117 @@ func generateExportTextContent(
         fatalError("Format \(format.rawValue) should not use generateExportTextContent()")
     }
 }
+
+// MARK: - Export time estimate
+
+/// Estimates the time left in an export from how fast work is getting done.
+///
+/// Two things make it better than notes-done over time-elapsed:
+///
+/// - It counts work, not notes. Each note gets a cost from what is known
+///   before it is exported (its attachments, weighted by type), so a run of
+///   photo-heavy notes ahead raises the estimate before the export reaches
+///   them, and a run of plain text notes lowers it.
+/// - It uses the recent rate, not the average since the start. Throughput is
+///   an exponentially weighted moving average with a time constant of about
+///   ten seconds, so a slowdown or speed-up shows within seconds.
+///
+/// The shown value is steadied: it changes at most once a second, drops
+/// straight to a lower estimate, and climbs only part of the way toward a
+/// higher one, so one heavy note does not make it jump.
+struct ExportTimeEstimator {
+    /// Rate samples are taken over at least this long.
+    static let sampleInterval: TimeInterval = 0.5
+    /// Time constant of the moving average.
+    static let timeConstant: TimeInterval = 10
+    /// How often the shown estimate may change.
+    static let displayInterval: TimeInterval = 1
+    /// Fraction of a rise in the estimate that is shown at each update.
+    static let riseFactor = 0.3
+
+    let totalWork: Double
+    private(set) var doneWork: Double = 0
+    private(set) var doneNotes = 0
+
+    private var rate: Double?
+    private var lastSample: (time: TimeInterval, work: Double) = (0, 0)
+    private var shown: (time: TimeInterval, seconds: TimeInterval)?
+
+    init(totalWork: Double) {
+        self.totalWork = max(totalWork, 0)
+    }
+
+    /// Relative cost of exporting a note. Text is 1; attachments add by
+    /// type, image conversion (HEIC to JPEG) being the slowest. Without
+    /// attachments only their placeholders are rendered, which is cheap.
+    static func cost(of note: NotesNote, includeAttachments: Bool) -> Double {
+        note.attachments.reduce(1) { total, attachment in
+            guard includeAttachments else { return total + 0.2 }
+            let uti = attachment.typeUTI.lowercased()
+            if uti.contains("heic") || uti.contains("heif") { return total + 6 }
+            if uti.hasPrefix("public.") && (uti.contains("jpeg") || uti.contains("png")
+                || uti.contains("image") || uti.contains("tiff") || uti.contains("gif")) {
+                return total + 3
+            }
+            if uti.contains("pdf") || uti.contains("movie") || uti.contains("video")
+                || uti.contains("audio") || uti.contains("mpeg") {
+                return total + 4
+            }
+            return total + 1.5
+        }
+    }
+
+    /// Record a finished note. `elapsed` is seconds since the first note
+    /// started.
+    mutating func noteFinished(cost: Double, elapsed: TimeInterval) {
+        doneWork += cost
+        doneNotes += 1
+        let interval = elapsed - lastSample.time
+        guard interval >= Self.sampleInterval else { return }
+        let sample = (doneWork - lastSample.work) / interval
+        if let current = rate {
+            let weight = 1 - exp(-interval / Self.timeConstant)
+            rate = current + weight * (sample - current)
+        } else {
+            // First sample: the average so far, which is all there is.
+            rate = doneWork / max(elapsed, Self.sampleInterval)
+        }
+        lastSample = (elapsed, doneWork)
+    }
+
+    /// Seconds left, or nil while there is too little to go on: fewer than
+    /// three notes or two seconds in, or the export finished.
+    mutating func remaining(elapsed: TimeInterval) -> TimeInterval? {
+        guard doneNotes >= 3, elapsed >= 2, doneWork < totalWork else { return nil }
+        let currentRate = rate ?? doneWork / elapsed
+        guard currentRate > 0 else { return nil }
+        let estimate = (totalWork - doneWork) / currentRate
+
+        guard let previous = shown else {
+            shown = (elapsed, estimate)
+            return estimate
+        }
+        // What the last shown value has counted down to by now.
+        let projected = max(previous.seconds - (elapsed - previous.time), 0)
+        guard elapsed - previous.time >= Self.displayInterval else { return projected }
+        let next = estimate <= projected ? estimate : projected + Self.riseFactor * (estimate - projected)
+        shown = (elapsed, next)
+        return next
+    }
+
+    /// "a few seconds", "about 40 sec", "about 4 min", "about 1 hr 20 min".
+    static func describe(_ seconds: TimeInterval) -> String {
+        switch seconds {
+        case ..<10:
+            return "a few seconds"
+        case ..<60:
+            return "about \(Int((seconds / 5).rounded()) * 5) sec"
+        case ..<3600:
+            return "about \(max(1, Int((seconds / 60).rounded()))) min"
+        default:
+            let minutes = Int((seconds / 60).rounded())
+            let hours = minutes / 60, rest = minutes % 60
+            return rest == 0 ? "about \(hours) hr" : "about \(hours) hr \(rest) min"
+        }
+    }
+}

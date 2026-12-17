@@ -2130,4 +2130,98 @@ final class ExportSupportTests: XCTestCase {
     func test_heicToJPEG_rejectsNonImageData() {
         XCTAssertNil(HTMLAttachmentProcessor.jpegData(fromHEIC: Data("not an image".utf8)))
     }
+
+    // MARK: - Export time estimate
+
+    private func estimateNote(attachments: [String]) -> NotesNote {
+        NotesNote(
+            id: UUID().uuidString, title: "n", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(), folderId: "1", accountId: "1",
+            attachments: attachments.enumerated().map { NotesAttachment(id: "a\($0.offset)", typeUTI: $0.element, filename: nil) },
+            isDeleted: false, isInHiddenFolder: false
+        )
+    }
+
+    func test_estimateCost_weighsAttachmentsByType() {
+        XCTAssertEqual(ExportTimeEstimator.cost(of: estimateNote(attachments: []), includeAttachments: true), 1)
+        let heic = ExportTimeEstimator.cost(of: estimateNote(attachments: ["public.heic"]), includeAttachments: true)
+        let jpeg = ExportTimeEstimator.cost(of: estimateNote(attachments: ["public.jpeg"]), includeAttachments: true)
+        let other = ExportTimeEstimator.cost(of: estimateNote(attachments: ["com.apple.notes.table"]), includeAttachments: true)
+        XCTAssertGreaterThan(heic, jpeg)
+        XCTAssertGreaterThan(jpeg, other)
+        XCTAssertGreaterThan(other, 1)
+        // Without attachments only placeholders are rendered.
+        XCTAssertLessThan(ExportTimeEstimator.cost(of: estimateNote(attachments: ["public.heic"]), includeAttachments: false), 1.5)
+    }
+
+    func test_estimate_waitsForEnoughToGoOn() {
+        var estimator = ExportTimeEstimator(totalWork: 100)
+        estimator.noteFinished(cost: 1, elapsed: 0.5)
+        estimator.noteFinished(cost: 1, elapsed: 1)
+        XCTAssertNil(estimator.remaining(elapsed: 1), "two notes is not enough")
+        estimator.noteFinished(cost: 1, elapsed: 1.5)
+        XCTAssertNil(estimator.remaining(elapsed: 1.5), "nor is under two seconds")
+        estimator.noteFinished(cost: 1, elapsed: 2)
+        XCTAssertNotNil(estimator.remaining(elapsed: 2))
+    }
+
+    func test_estimate_countsWorkLeftNotNotesLeft() {
+        // Same speed so far; one run has heavy notes left, the other light ones.
+        var light = ExportTimeEstimator(totalWork: 10 + 10)    // 10 light notes left
+        var heavy = ExportTimeEstimator(totalWork: 10 + 70)    // 10 photo notes left
+        for second in 1...10 {
+            light.noteFinished(cost: 1, elapsed: Double(second))
+            heavy.noteFinished(cost: 1, elapsed: Double(second))
+        }
+        let lightLeft = try! XCTUnwrap(light.remaining(elapsed: 10))
+        let heavyLeft = try! XCTUnwrap(heavy.remaining(elapsed: 10))
+        XCTAssertEqual(lightLeft, 10, accuracy: 1)
+        XCTAssertEqual(heavyLeft, 70, accuracy: 5)
+    }
+
+    func test_estimate_followsASlowdownWithinSeconds() {
+        // 60 s at 2 units/s, then the rate drops to 0.5 units/s.
+        var estimator = ExportTimeEstimator(totalWork: 1000)
+        var t = 0.0
+        while t < 60 { t += 0.5; estimator.noteFinished(cost: 1, elapsed: t) }
+        _ = estimator.remaining(elapsed: t)
+        let slowStart = t
+        while t < slowStart + 30 { t += 2; estimator.noteFinished(cost: 1, elapsed: t) }
+        // Let the shown value catch up through its once-a-second updates.
+        var shown = 0.0
+        for step in 1...40 { shown = estimator.remaining(elapsed: t + Double(step)) ?? 0 }
+        let left = 1000 - estimator.doneWork
+        // The average since the start (about 1.5 units/s) would say left / 1.5.
+        XCTAssertGreaterThan(shown, left / 1.5 * 1.5,
+                             "should reflect the recent 0.5 units/s, not the overall average")
+    }
+
+    func test_estimate_dropsAtOnceButRisesGradually() {
+        var estimator = ExportTimeEstimator(totalWork: 1000)
+        var t = 0.0
+        while t < 20 { t += 1; estimator.noteFinished(cost: 10, elapsed: t) }
+        let first = try! XCTUnwrap(estimator.remaining(elapsed: t))
+        // Within a second the shown value only counts down.
+        let sameSecond = try! XCTUnwrap(estimator.remaining(elapsed: t + 0.4))
+        XCTAssertEqual(sameSecond, first - 0.4, accuracy: 0.001)
+
+        // A sudden stall: one note in 5 s. The raw estimate jumps; the shown
+        // one rises only part of the way.
+        t += 5
+        estimator.noteFinished(cost: 1, elapsed: t)
+        let afterStall = try! XCTUnwrap(estimator.remaining(elapsed: t))
+        let projected = first - 5
+        // By hand: the rate falls from 10 to about 6.1 units/s, so the raw
+        // estimate is about 130 s; the shown one goes from 75 to about 91.
+        XCTAssertGreaterThan(afterStall, projected)
+        XCTAssertLessThan(afterStall, 100, "a single stall must not move it all the way")
+    }
+
+    func test_estimateDescription_roundsToReadableUnits() {
+        XCTAssertEqual(ExportTimeEstimator.describe(4), "a few seconds")
+        XCTAssertEqual(ExportTimeEstimator.describe(42), "about 40 sec")
+        XCTAssertEqual(ExportTimeEstimator.describe(227), "about 4 min")
+        XCTAssertEqual(ExportTimeEstimator.describe(3600), "about 1 hr")
+        XCTAssertEqual(ExportTimeEstimator.describe(4800), "about 1 hr 20 min")
+    }
 }
