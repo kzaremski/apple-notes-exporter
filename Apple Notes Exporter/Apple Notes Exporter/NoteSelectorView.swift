@@ -318,12 +318,12 @@ struct NoteSelectorView: View {
             .padding([.top, .bottom], 5)
 
             HStack {
-                HStack {
-                    Image(systemName: "info.circle")
-                    Text("Notes that are locked with a password cannot be exported.")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "info.circle")
+                Text("Notes that are locked with a password cannot be exported.")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
+            HStack {
                 // Recently Deleted notes are hidden from the tree (and the
                 // export) unless asked for, matching --include-deleted in the
                 // CLI. Turning it on reloads the library.
@@ -338,6 +338,8 @@ struct NoteSelectorView: View {
                 .disabled(sharedState.exporting || viewModel.loadingState.isLoading)
                 .help("Show notes from Recently Deleted under a Recently Deleted folder in each account, and export them there.")
 
+                Spacer()
+
                 Button {
                     sharedState.update() // Update counts before closing
                     showNoteSelectorView = false
@@ -346,7 +348,7 @@ struct NoteSelectorView: View {
                     Text("Done")
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .frame(maxWidth: .infinity)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
