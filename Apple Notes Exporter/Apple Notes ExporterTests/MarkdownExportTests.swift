@@ -103,22 +103,13 @@ final class MarkdownExportTests: XCTestCase {
         XCTAssertTrue(note.toMarkdown().contains("[this](https://example.com)"))
         XCTAssertTrue(note.toPlainText().contains("this (https://example.com)"))
         XCTAssertTrue(note.toOrg().contains("[[https://example.com][this]]"))
-        XCTAssertTrue(note.toRST().contains("`this <https://example.com>`_"))
-        XCTAssertTrue(note.toAsciiDoc().contains("https://example.com[this]"))
-    }
-
-    func testColoredHeadingKeepsRSTUnderline() {
-        let note = sampleNote(html: "<html><body><h1><span style=\"color: #FF0000\">Title</span></h1></body></html>")
-        let rst = note.toRST()
-        XCTAssertTrue(rst.contains("Title\n====="))
-        XCTAssertFalse(rst.contains("<h1>"))
     }
 
     func testColorSpansDoNotLeakIntoTextFormats() {
         let note = sampleNote(html: coloredLinkHTML)
         for (name, output) in [
             ("markdown", note.toMarkdown()), ("text", note.toPlainText()), ("org", note.toOrg()),
-            ("rst", note.toRST()), ("asciidoc", note.toAsciiDoc()), ("rtf", note.toRTF()), ("latex", note.toLatex()),
+            ("rtf", note.toRTF()), ("latex", note.toLatex()),
         ] {
             XCTAssertFalse(output.contains("span"), "\(name) leaked a span")
             XCTAssertFalse(output.contains("color:"), "\(name) leaked a color style")
@@ -149,8 +140,6 @@ final class MarkdownExportTests: XCTestCase {
         for (name, output) in [("markdown", note.toMarkdown()),
                                ("anytype", note.toAnytypeMarkdown()),
                                ("org", note.toOrg()),
-                               ("rst", note.toRST()),
-                               ("asciidoc", note.toAsciiDoc()),
                                ("plaintext", note.toPlainText())] {
             XCTAssertTrue(output.contains("Keep"), "\(name) lost the note text")
             XCTAssertFalse(output.contains("DOCTYPE"), "\(name) leaked the document wrapper")

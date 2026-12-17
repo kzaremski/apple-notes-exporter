@@ -89,8 +89,6 @@ extension ExportFormat {
         case "csv":                  self = .csv
         case "opml":                 self = .opml
         case "org":                  self = .org
-        case "rst":                  self = .rst
-        case "adoc", "asciidoc":     self = .adoc
         case "docx", "word":         self = .docx
         case "odt":                  self = .odt
         case "epub":                 self = .epub

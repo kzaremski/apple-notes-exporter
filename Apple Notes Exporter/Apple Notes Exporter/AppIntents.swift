@@ -41,8 +41,6 @@ enum ExportFormatOption: String, AppEnum {
     case csv = "CSV"
     case opml = "OPML"
     case org = "ORG"
-    case rst = "RST"
-    case adoc = "ADOC"
     case docx = "DOCX"
     case odt = "ODT"
     case epub = "EPUB"
@@ -65,8 +63,6 @@ enum ExportFormatOption: String, AppEnum {
         .csv: "CSV",
         .opml: "OPML",
         .org: "Org Mode",
-        .rst: "reStructuredText",
-        .adoc: "AsciiDoc",
         .docx: "Word (DOCX)",
         .odt: "OpenDocument (ODT)",
         .epub: "EPUB",

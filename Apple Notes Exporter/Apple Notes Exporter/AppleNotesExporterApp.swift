@@ -58,9 +58,6 @@ class AppleNotesExporterState: ObservableObject {
     @Published var triggerExport: Bool = false
     @Published var triggerMCPSetup: Bool = false
 
-    // Export Log Window reference
-    var exportLogWindow: NSWindow?
-
     // References to the new ViewModels
     let notesViewModel: NotesViewModel
     let exportViewModel: ExportViewModel
@@ -71,42 +68,6 @@ class AppleNotesExporterState: ObservableObject {
 
         // Update counts from ViewModel
         updateCounts()
-    }
-
-    func showExportLog() {
-        // Check if window already exists and bring to front
-        if let window = exportLogWindow, window.isVisible {
-            window.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        // Create new window
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Export Log"
-        window.minSize = NSSize(width: 500, height: 400)
-        window.isReleasedWhenClosed = false
-        window.collectionBehavior = [.managed, .fullScreenDisallowsTiling]
-
-        // Create content view with close handler. The window is captured
-        // weakly: its hosting view holds this closure, so a strong capture
-        // would keep the window alive after it closes.
-        let contentView = ExportLogView(onClose: { [weak window] in
-            window?.close()
-        })
-        .environmentObject(exportViewModel)
-        .environmentObject(exportViewModel.statusTree)
-
-        window.contentView = NSHostingView(rootView: contentView)
-        EscKeyMonitor.install(on: window)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-
-        exportLogWindow = window
     }
 
     func update() {
@@ -276,11 +237,8 @@ struct Apple_Notes_ExporterApp: App {
 
                 Divider()
 
-                // Row 3: RST, ADOC, DOCX, ODT, EPUB, ENEX
-                Button("reStructuredText (RST)") { UserDefaults.standard.set("RST", forKey: "outputFormat") }
-                    .keyboardShortcut("1", modifiers: [.command, .control]).disabled(!canInteract)
-                Button("AsciiDoc (ADOC)") { UserDefaults.standard.set("ADOC", forKey: "outputFormat") }
-                    .keyboardShortcut("2", modifiers: [.command, .control]).disabled(!canInteract)
+                // Row 3: DOCX, ODT, EPUB, ENEX. Cmd+Ctrl+1 and 2 belonged to
+                // RST and AsciiDoc, which were removed; the rest keep their keys.
                 Button("Word (DOCX)") { UserDefaults.standard.set("DOCX", forKey: "outputFormat") }
                     .keyboardShortcut("3", modifiers: [.command, .control]).disabled(!canInteract)
                 Button("OpenDocument (ODT)") { UserDefaults.standard.set("ODT", forKey: "outputFormat") }
@@ -311,16 +269,6 @@ struct Apple_Notes_ExporterApp: App {
                 .disabled(!canInteract)
 
                 Divider()
-            }
-
-            CommandGroup(after: .windowArrangement) {
-                Button(action: {
-                    sharedState.showExportLog()
-                }) {
-                    Text("Show Export Log")
-                }
-                .keyboardShortcut("L", modifiers: [.command, .shift])
-                .disabled(!sharedState.licenseAccepted)
             }
 
             // The app ships no .help bundle, so the stock Help item raises

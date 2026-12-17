@@ -937,7 +937,7 @@ final class ExportSupportTests: XCTestCase {
     func test_supportsConcatenation_excludesPackagedFormatsAndAnytype() {
         let blocked = ExportFormat.allCases.filter { !$0.supportsConcatenation }
         XCTAssertEqual(Set(blocked), Set([.pdf, .pdfVector, .docx, .odt, .epub, .anytype]))
-        XCTAssertEqual(ExportFormat.allCases.filter(\.supportsConcatenation).count, 14)
+        XCTAssertEqual(ExportFormat.allCases.filter(\.supportsConcatenation).count, 12)
         for format in blocked {
             XCTAssertNotNil(format.concatenationUnavailableReason, format.rawValue)
         }

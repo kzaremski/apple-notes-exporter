@@ -27,7 +27,7 @@ import zipfile
 
 # Formats the CLI advertises, and whether each can be joined into one file.
 TEXT_FORMATS = ["html", "markdown", "rtf", "txt", "tex", "json", "jsonl",
-                "xml", "csv", "opml", "org", "rst", "adoc", "enex", "anytype"]
+                "xml", "csv", "opml", "org", "enex", "anytype"]
 PACKAGED_FORMATS = ["pdf", "pdf-vector", "docx", "odt", "epub"]
 ALL_FORMATS = TEXT_FORMATS + PACKAGED_FORMATS
 # Formats the CLI refuses to join. Anytype is text, but its importer creates

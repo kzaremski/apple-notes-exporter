@@ -174,6 +174,13 @@ class ExportViewModel: ObservableObject {
         failedNotesCount = 0
         failedAttachmentsCount = 0
         lastExportArtifactURL = nil
+        // Show an empty bar while the library is re-read and the selection is
+        // resolved, which can take a few seconds before the first note starts.
+        exportState = .exporting(ExportProgress(
+            current: 0,
+            total: notes.count,
+            message: "Preparing export..."
+        ))
         let startTime = Date()
 
         // A zip export writes the tree into a staging folder next to where the

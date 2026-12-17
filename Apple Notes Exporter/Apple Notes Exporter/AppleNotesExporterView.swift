@@ -189,7 +189,7 @@ struct AppleNotesExporterView: View {
         guard exportViewModel.configurations.concatenateOutput,
               let format = ExportFormat(rawValue: outputFormat) else { return nil }
         let ext = format.fileExtension
-        // Not every export extension maps to a registered type (adoc, enex and
+        // Not every export extension maps to a registered type (enex, org and
         // friends); leaving it unset just means the panel does not filter.
         return ("\(concatenatedFileBaseName).\(ext)", UTType(filenameExtension: ext))
     }
@@ -405,6 +405,15 @@ struct AppleNotesExporterView: View {
                     .frame(width: 240, height: 60)
                 }
             }
+
+            // Vector PDF writes only the handwriting canvases (see
+            // writePaperVectorPDF), so say up front what it leaves out.
+            VStack {
+                if outputFormat == ExportFormat.pdfVector.rawValue {
+                    WarningBanner(text: "Vector PDF keeps only the handwriting. Typed text, inline images and other attachments are left out. Notes without handwriting export as a regular PDF.")
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: outputFormat)
 
             Text("Step 3: Choose Output Options")
                 .font(.title)
@@ -626,26 +635,7 @@ struct AppleNotesExporterView: View {
             // Sync overwrite warning
             VStack {
                 if showSyncWarning {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.yellow)
-                        Text("Sync will overwrite previously exported files. Apple Notes is the source of truth.")
-                            .font(.caption)
-                            .foregroundColor(.primary)
-                    }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(SwiftUI.Color.orange.opacity(0.12))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(SwiftUI.Color.orange.opacity(0.35), lineWidth: 1)
-                    )
-                    // Fade only. A .move transition slides this banner, and
-                    // everything below it, every time the option is toggled.
-                    .transition(.opacity)
+                    WarningBanner(text: "Sync will overwrite previously exported files. Apple Notes is the source of truth.")
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: showSyncWarning)
@@ -687,6 +677,11 @@ struct AppleNotesExporterView: View {
         .onAppear {
             // Initialize sync warning state from persisted config
             showSyncWarning = exportViewModel.configurations.incrementalSync
+            // A saved format that has since been removed (RST and AsciiDoc
+            // were) would leave no tile selected and Export doing nothing.
+            if ExportFormat(rawValue: outputFormat) == nil {
+                outputFormat = ExportFormat.html.rawValue
+            }
             // Restore output URL from persisted path, discarding one the
             // current container cannot use.
             normalizeOutputPathForContainer()
@@ -717,10 +712,12 @@ struct AppleNotesExporterView: View {
             }
         }
         .sheet(isPresented: $sharedState.showProgressWindow) {
+            // ExportView sets its own width, which grows when Details opens.
             ExportView(
                 sharedState: sharedState
             )
-            .frame(width: 400)
+            // The Details panel's tree observes the status tree directly.
+            .environmentObject(exportViewModel.statusTree)
             .fixedSize(horizontal: false, vertical: true)
             .allowsHitTesting(true)
             .onAppear {
@@ -838,6 +835,37 @@ private extension View {
         } else {
             transformEffect(.identity)
         }
+    }
+}
+
+// MARK: - Warning banner
+
+/// Yellow-triangle notice used under the format selector and the output
+/// options. Fades in and out; a .move transition would slide everything
+/// below it each time it toggles.
+private struct WarningBanner: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(.yellow)
+            Text(text)
+                .font(.caption)
+                .foregroundColor(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(SwiftUI.Color.orange.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(SwiftUI.Color.orange.opacity(0.35), lineWidth: 1)
+        )
+        .transition(.opacity)
     }
 }
 
