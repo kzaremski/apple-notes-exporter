@@ -361,7 +361,7 @@ final class EngineParityTests: XCTestCase {
 
     func test_notesViewModelReload_seesChangesMadeSinceLaunch() async throws {
         let db = try makeFixtureDatabase()
-        let viewModel = NotesViewModel(repository: DatabaseNotesRepository(databasePath: db))
+        let viewModel = NotesViewModel(repository: DatabaseNotesRepository(databasePath: db), defaults: isolatedDefaults())
         await viewModel.loadNotes()
         XCTAssertEqual(viewModel.allNotes.count, 3)
 
@@ -379,7 +379,7 @@ final class EngineParityTests: XCTestCase {
         let db = try makeFixtureDatabase()
         let output = try makeOutputDirectory()
         let repository = DatabaseNotesRepository(databasePath: db)
-        let notesViewModel = NotesViewModel(repository: repository)
+        let notesViewModel = NotesViewModel(repository: repository, defaults: isolatedDefaults())
         await notesViewModel.loadNotes()
         adjustSelection(notesViewModel)
         let selection = notesViewModel.selectedNotes
@@ -427,7 +427,7 @@ final class EngineParityTests: XCTestCase {
         try runSQLite("INSERT INTO ZSTORE VALUES (3, 'Work', 1);", on: db)
         let output = try makeOutputDirectory()
         let repository = DatabaseNotesRepository(databasePath: db)
-        let notesViewModel = NotesViewModel(repository: repository)
+        let notesViewModel = NotesViewModel(repository: repository, defaults: isolatedDefaults())
         await notesViewModel.loadNotes()
         // Deselect a note outside Work so the account is not selected
         // wholesale and only the folder rule can admit the new note.
@@ -700,5 +700,15 @@ final class EngineParityTests: XCTestCase {
             parts.append("  same lines, different order or whitespace")
         }
         return parts.joined(separator: "\n")
+    }
+
+    /// A preferences store of the test's own. NotesViewModel restores the
+    /// remembered note selection from its store, and the standard one belongs
+    /// to the app hosting the tests.
+    private func isolatedDefaults() -> UserDefaults {
+        let name = "EngineParityTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        return defaults
     }
 }
