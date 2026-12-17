@@ -66,8 +66,9 @@ struct ExportDetailsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // Same frame as the note selector's list.
-            .border(SwiftUI.Color.gray, width: 1)
+            // The tree draws its own border (see finderListStyle); the log
+            // needs one to match.
+            .border(viewMode == .log ? SwiftUI.Color(NSColor.separatorColor) : SwiftUI.Color.clear, width: 1)
         }
     }
 }

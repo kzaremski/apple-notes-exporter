@@ -18,7 +18,72 @@
 //  along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Finder Look
+
+/// Finder's own full-color icons, for the note selector and the export
+/// status tree.
+enum FinderIcon {
+    static let folder: NSImage = NSWorkspace.shared.icon(for: .folder)
+    /// The blank document Finder shows for a file of no particular kind.
+    static let document: NSImage = NSWorkspace.shared.icon(for: .data)
+
+    private static let network: NSImage =
+        NSImage(named: NSImage.networkName) ?? NSWorkspace.shared.icon(for: .folder)
+
+    /// The computer for On My Mac, the iCloud Drive icon for iCloud, and
+    /// the network globe for everything else, including an unknown type.
+    static func account(_ type: NotesAccount.AccountType?) -> NSImage {
+        switch type {
+        case .local:
+            return NSImage(named: NSImage.computerName) ?? network
+        case .iCloud:
+            return iCloud
+        case .exchange, .imap, .google, nil:
+            return network
+        }
+    }
+
+    private static let iCloud: NSImage = {
+        let drive = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
+        guard FileManager.default.fileExists(atPath: drive.path) else { return network }
+        return NSWorkspace.shared.icon(forFile: drive.path)
+    }()
+}
+
+/// A Finder icon at Finder's list-view size.
+struct FinderIconImage: View {
+    let image: NSImage
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: 16, height: 16)
+    }
+}
+
+extension View {
+    /// Finder list-view look: alternating row stripes and Finder's row
+    /// height. The stripes need macOS 12; macOS 11 keeps the plain list in
+    /// a border.
+    @ViewBuilder
+    func finderListStyle() -> some View {
+        if #available(macOS 12.0, *) {
+            self
+                .listStyle(.bordered(alternatesRowBackgrounds: true))
+                .environment(\.defaultMinListRowHeight, 20)
+        } else {
+            self
+                .environment(\.defaultMinListRowHeight, 20)
+                .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
+        }
+    }
+}
 
 // MARK: - Loading Indicator
 
@@ -87,10 +152,8 @@ struct AccountRow: View {
     }
 
     var body: some View {
-        HStack {
-            Image(systemName: accountNode.account.icon)
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            FinderIconImage(image: FinderIcon.account(accountNode.account.accountType))
             Text(accountNode.account.name)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
@@ -179,10 +242,8 @@ struct FolderRow: View {
     }
 
     var body: some View {
-        HStack {
-            Image(systemName: folderNode.folder.icon)
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            FinderIconImage(image: FinderIcon.folder)
             Text(folderNode.folder.name)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
@@ -236,10 +297,8 @@ struct NoteRow: View {
     }
 
     var body: some View {
-        HStack {
-            Image(systemName: note.icon)
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            FinderIconImage(image: FinderIcon.document)
             Text(note.title)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
@@ -289,6 +348,10 @@ struct NoteSelectorView: View {
     @EnvironmentObject var viewModel: NotesViewModel
     @Binding var showNoteSelectorView: Bool
 
+    private var showsList: Bool {
+        !viewModel.loadingState.isLoading && viewModel.accountsCount > 0
+    }
+
     var body: some View {
         VStack {
             Text("Select the accounts, folders, and notes that you would like to include in the export.")
@@ -310,11 +373,14 @@ struct NoteSelectorView: View {
                             AccountDisclosureGroup(accountNode: accountNode)
                         }
                     }
+                    .finderListStyle()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            .border(SwiftUI.Color.gray, width: 1)
+            // The list draws its own border; the loading and empty states
+            // need one to show the same frame.
+            .border(showsList ? SwiftUI.Color.clear : SwiftUI.Color(NSColor.separatorColor), width: 1)
             .padding([.top, .bottom], 5)
 
             HStack {

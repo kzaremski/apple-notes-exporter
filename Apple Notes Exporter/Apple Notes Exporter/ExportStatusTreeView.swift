@@ -48,6 +48,7 @@ struct ExportStatusTreeView: View {
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
+                .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
             } else {
                 SwiftUI.List {
                     ForEach(visibleRoots, id: \.self) { id in
@@ -58,6 +59,7 @@ struct ExportStatusTreeView: View {
                         )
                     }
                 }
+                .finderListStyle()
             }
         }
     }
@@ -131,10 +133,10 @@ private struct ExportContainerRow: View {
     @Binding var isExpanded: Bool
 
     var body: some View {
-        HStack {
-            Image(systemName: node.kind == .account ? "globe" : "folder")
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            // The tree knows accounts by name only, so every account gets
+            // the network icon here.
+            FinderIconImage(image: node.kind == .account ? FinderIcon.account(nil) : FinderIcon.folder)
             Text(node.name.isEmpty ? "Untitled" : node.name)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
@@ -168,10 +170,8 @@ private struct ExportNoteRow: View {
     var body: some View {
         let status = tree.status(of: node.id) ?? .pending
         let failedAttachments = tree.failedAttachmentCount(for: node.id)
-        HStack {
-            Image(systemName: "doc")
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            FinderIconImage(image: FinderIcon.document)
             Text(node.name.isEmpty ? "Untitled" : node.name)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
