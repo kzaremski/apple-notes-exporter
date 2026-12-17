@@ -26,6 +26,31 @@ import OSLog
 /// UserDefaults key for `NotesViewModel.includeRecentlyDeleted`.
 let includeRecentlyDeletedDefaultsKey = "includeRecentlyDeleted"
 
+/// The note selection as it is remembered between launches.
+///
+/// Fully checked accounts and folders are stored as such rather than as their
+/// notes, so a note added to one since comes back checked, the same rule an
+/// export uses for notes created after the library loaded. `noteIds` holds the
+/// checked notes outside those. Ids that no longer exist simply match nothing.
+struct SavedNoteSelection: Codable, Equatable {
+    var accountIds: Set<String> = []
+    var folderIds: Set<String> = []
+    var noteIds: Set<String> = []
+
+    static let defaultsKey = "savedNoteSelection"
+
+    static func load(from defaults: UserDefaults = .standard) -> SavedNoteSelection? {
+        guard let data = defaults.data(forKey: defaultsKey) else { return nil }
+        return try? JSONDecoder().decode(SavedNoteSelection.self, from: data)
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: Self.defaultsKey)
+        }
+    }
+}
+
 @MainActor
 class NotesViewModel: ObservableObject {
     // MARK: - Published Properties
@@ -74,6 +99,7 @@ class NotesViewModel: ObservableObject {
     // MARK: - Dependencies
 
     private let repository: NotesRepository
+    private let defaults: UserDefaults
 
     // Store raw data for rebuilding hierarchy
     private var rawAccounts: [NotesAccount] = []
@@ -82,8 +108,9 @@ class NotesViewModel: ObservableObject {
 
     // MARK: - Initialization
 
-    init(repository: NotesRepository = DatabaseNotesRepository()) {
+    init(repository: NotesRepository = DatabaseNotesRepository(), defaults: UserDefaults = .standard) {
         self.repository = repository
+        self.defaults = defaults
     }
 
     // MARK: - Data Loading
@@ -132,12 +159,17 @@ class NotesViewModel: ObservableObject {
 
             loadingState = .loaded
 
-            // Automatically select all notes after loading
-            selectAll()
+            // Bring back the selection from the last session, or select
+            // everything when there is none (the first launch).
+            if let saved = SavedNoteSelection.load(from: defaults) {
+                restoreSelection(saved)
+            } else {
+                selectAll()
+            }
 
             Logger.noteQuery.info("Raw fetch: \(accounts.count) accounts, \(folders.count) folders, \(notes.count) notes")
             Logger.noteQuery.info("Loaded \(self.allNotes.count) notes from \(self.accountsCount) accounts (tree)")
-            Logger.noteQuery.info("Automatically selected all \(self.selectedCount) notes")
+            Logger.noteQuery.info("Selected \(self.selectedCount) notes")
 
         } catch let error as RepositoryError {
             loadingState = .error(error.localizedDescription)
@@ -165,6 +197,9 @@ class NotesViewModel: ObservableObject {
 
     /// Reload notes from database (useful after permissions granted)
     func reload() async {
+        // The reload restores the remembered selection, so remember the
+        // current one first or a check made since the last save is lost.
+        saveSelection()
         selectionState.clearAll()
         // The repository keeps one NoteStore snapshot for its lifetime. Without
         // dropping it, a reload re-reads that same old copy and never shows
@@ -235,6 +270,53 @@ class NotesViewModel: ObservableObject {
             deselectFolder(folderNode)
         } else {
             selectFolder(folderNode)
+        }
+    }
+
+    // MARK: - Remembered Selection
+
+    /// The current selection in its remembered form.
+    var savedSelection: SavedNoteSelection {
+        let scope = newNoteSelectionScope
+        var noteIds: Set<String> = []
+
+        func collect(_ node: NotesHierarchy.FolderNode) {
+            // A fully checked folder is stored as the folder.
+            guard scope.folderIds.isDisjoint(with: node.allFolderIds) else { return }
+            for note in node.notes where selectionState.isNoteSelected(note.id) {
+                noteIds.insert(note.id)
+            }
+            node.subfolders.forEach(collect)
+        }
+        for account in hierarchy.accounts where !scope.accountIds.contains(account.account.id) {
+            account.folders.forEach(collect)
+        }
+        return SavedNoteSelection(accountIds: scope.accountIds, folderIds: scope.folderIds, noteIds: noteIds)
+    }
+
+    /// Remember the current selection for the next launch.
+    func saveSelection() {
+        guard case .loaded = loadingState else { return }
+        savedSelection.save(to: defaults)
+    }
+
+    /// Apply a remembered selection to the library as loaded now.
+    func restoreSelection(_ saved: SavedNoteSelection) {
+        selectionState.clearAll()
+
+        func apply(_ node: NotesHierarchy.FolderNode, covered: Bool) {
+            if covered || !saved.folderIds.isDisjoint(with: node.allFolderIds) {
+                selectionState.selectFolder(node)
+                return
+            }
+            for note in node.notes where saved.noteIds.contains(note.id) {
+                selectionState.selectNote(note.id)
+            }
+            node.subfolders.forEach { apply($0, covered: false) }
+        }
+        for account in hierarchy.accounts {
+            let wholeAccount = saved.accountIds.contains(account.account.id)
+            account.folders.forEach { apply($0, covered: wholeAccount) }
         }
     }
 

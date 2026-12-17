@@ -424,6 +424,10 @@ struct NoteSelectorView: View {
             // Update counts when the selector opens
             sharedState.update()
         }
+        .onDisappear {
+            // The selector is the only place the selection changes.
+            viewModel.saveSelection()
+        }
     }
 }
 

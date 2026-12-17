@@ -607,7 +607,10 @@ final class FolderVisibilityTests: XCTestCase {
             }
         }
 
-        let viewModel = NotesViewModel(repository: DatabaseNotesRepository(databasePath: try makeTrashLibrary()))
+        // Its own store, so the remembered selection of the app hosting the
+        // tests is neither read nor overwritten.
+        let viewModel = NotesViewModel(repository: DatabaseNotesRepository(databasePath: try makeTrashLibrary()),
+                                       defaults: isolatedDefaults())
         viewModel.includeRecentlyDeleted = false
         await viewModel.loadNotes()
         XCTAssertEqual(viewModel.allNotes.map(\.id), ["100"])
@@ -622,5 +625,89 @@ final class FolderVisibilityTests: XCTestCase {
         XCTAssertEqual(trashNode.folder.id, NotesHierarchy.recentlyDeletedNodeId(forAccount: "1"))
         XCTAssertEqual(trashNode.notes.map(\.id), ["101"])
         XCTAssertTrue(viewModel.newNoteSelectionScope.folderIds.contains(trashNode.folder.id))
+    }
+
+    // MARK: - Remembered selection
+
+    private func isolatedDefaults() -> UserDefaults {
+        let name = "FolderVisibilityTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    private func liveNote(_ id: String, in folderId: String) -> NotesNote {
+        NotesNote(
+            id: id, title: "Note \(id)", plaintext: "", htmlBody: nil,
+            creationDate: Date(timeIntervalSinceReferenceDate: march15),
+            modificationDate: Date(timeIntervalSinceReferenceDate: june20),
+            folderId: folderId, accountId: "1", attachments: [],
+            isDeleted: false, isInHiddenFolder: false
+        )
+    }
+
+    /// iCloud with Work (w1, w2) and Home (h1, h2).
+    private func selectionLibrary() -> MockNotesRepository {
+        let repository = MockNotesRepository()
+        repository.mockAccounts = [NotesAccount(id: "1", name: "iCloud", identifier: "A", accountType: .iCloud)]
+        repository.mockFolders = [
+            NotesFolder(id: "11", name: "Work", parentId: nil, accountId: "1"),
+            NotesFolder(id: "12", name: "Home", parentId: nil, accountId: "1"),
+        ]
+        repository.mockNotes = [liveNote("w1", in: "11"), liveNote("w2", in: "11"),
+                                liveNote("h1", in: "12"), liveNote("h2", in: "12")]
+        return repository
+    }
+
+    @MainActor
+    func test_selection_selectsEverythingWhenNothingIsRemembered() async {
+        let viewModel = NotesViewModel(repository: selectionLibrary(), defaults: isolatedDefaults())
+        await viewModel.loadNotes()
+        XCTAssertEqual(Set(viewModel.selectedNotes.map(\.id)), ["w1", "w2", "h1", "h2"])
+    }
+
+    @MainActor
+    func test_selection_comesBackAndFullFoldersPickUpNewNotes() async throws {
+        let defaults = isolatedDefaults()
+        let repository = selectionLibrary()
+        let first = NotesViewModel(repository: repository, defaults: defaults)
+        await first.loadNotes()
+        first.toggleNote("h1")
+        first.saveSelection()
+
+        let saved = try XCTUnwrap(SavedNoteSelection.load(from: defaults))
+        XCTAssertEqual(saved.accountIds, [])
+        XCTAssertEqual(saved.folderIds, ["11"])
+        XCTAssertEqual(saved.noteIds, ["h2"], "notes of a fully checked folder are stored as the folder")
+
+        // Since then: a note added to each folder, and w2 deleted.
+        repository.mockNotes = [liveNote("w1", in: "11"), liveNote("w3", in: "11"),
+                                liveNote("h1", in: "12"), liveNote("h2", in: "12"), liveNote("h3", in: "12")]
+        let second = NotesViewModel(repository: repository, defaults: defaults)
+        await second.loadNotes()
+        XCTAssertEqual(Set(second.selectedNotes.map(\.id)), ["w1", "w3", "h2"],
+                       "Work was fully checked, so w3 joins; Home was hand-picked, so h3 does not")
+    }
+
+    @MainActor
+    func test_selection_wholeAccountAndEmptySelectionAreKept() async throws {
+        let defaults = isolatedDefaults()
+        let repository = selectionLibrary()
+        let first = NotesViewModel(repository: repository, defaults: defaults)
+        await first.loadNotes()
+        first.saveSelection()
+        XCTAssertEqual(try XCTUnwrap(SavedNoteSelection.load(from: defaults)).accountIds, ["1"])
+
+        repository.mockNotes.append(liveNote("h3", in: "12"))
+        let second = NotesViewModel(repository: repository, defaults: defaults)
+        await second.loadNotes()
+        XCTAssertTrue(second.isNoteSelected("h3"))
+
+        // Unchecking everything is remembered too, not taken as "nothing saved".
+        second.clearSelections()
+        second.saveSelection()
+        let third = NotesViewModel(repository: repository, defaults: defaults)
+        await third.loadNotes()
+        XCTAssertEqual(third.selectedCount, 0)
     }
 }

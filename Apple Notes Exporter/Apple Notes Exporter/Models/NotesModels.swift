@@ -698,6 +698,11 @@ struct NotesSelectionState {
         selectedFolderIds.contains(folderId)
     }
 
+    /// Select one note
+    mutating func selectNote(_ noteId: String) {
+        selectedNoteIds.insert(noteId)
+    }
+
     /// Toggle note selection
     mutating func toggleNote(_ noteId: String) {
         if selectedNoteIds.contains(noteId) {
