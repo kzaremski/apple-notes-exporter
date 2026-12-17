@@ -126,7 +126,11 @@ struct ExportView: View {
                     Button {
                         copyLog()
                     } label: {
+                        // Small scale: the full-size clipboard glyph is taller
+                        // than the text and stretched this button above the
+                        // others in the row.
                         Image(systemName: "doc.on.clipboard")
+                            .imageScale(.small)
                         Text(logErrorsOnly ? "Copy error log" : "Copy full log")
                     }
                     .help(logErrorsOnly ? "Copy the errors and warnings" : "Copy the whole export log")
