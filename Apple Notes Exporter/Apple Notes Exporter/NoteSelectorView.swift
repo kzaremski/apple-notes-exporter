@@ -394,13 +394,15 @@ struct NoteSelectorView: View {
             HStack {
                 // Recently Deleted notes are hidden from the tree (and the
                 // export) unless asked for, matching --include-deleted in the
-                // CLI. Turning it on reloads the library.
+                // CLI. The tree is rebuilt in place rather than reloaded, so
+                // it stays open where it was.
                 Toggle("Include Recently Deleted", isOn: Binding(
                     get: { viewModel.includeRecentlyDeleted },
                     set: { newValue in
-                        guard newValue != viewModel.includeRecentlyDeleted else { return }
-                        viewModel.includeRecentlyDeleted = newValue
-                        sharedState.reload()
+                        Task {
+                            await viewModel.setIncludeRecentlyDeleted(newValue)
+                            sharedState.update()
+                        }
                     }
                 ))
                 .disabled(sharedState.exporting || viewModel.loadingState.isLoading)

@@ -63,11 +63,12 @@ class NotesViewModel: ObservableObject {
     @Published var sortOption: NoteSortOption = .dateModified
     @Published var foldersOnTop: Bool = true
 
-    /// Load Recently Deleted notes too (notes marked for deletion, and notes
+    /// Show Recently Deleted notes too (notes marked for deletion, and notes
     /// in the Recently Deleted folder or another folder Notes does not show).
     /// They appear under a "Recently Deleted" folder in each account and
     /// export there. Off by default, like --include-deleted in the CLI.
-    /// Changing it takes effect on the next load.
+    /// The library is always read with them, so changing this only rebuilds
+    /// the tree; use setIncludeRecentlyDeleted(_:) to change it.
     @Published var includeRecentlyDeleted: Bool =
         UserDefaults.standard.bool(forKey: includeRecentlyDeletedDefaultsKey) {
         didSet {
@@ -101,10 +102,16 @@ class NotesViewModel: ObservableObject {
     private let repository: NotesRepository
     private let defaults: UserDefaults
 
-    // Store raw data for rebuilding hierarchy
+    // Store raw data for rebuilding hierarchy. rawNotes includes Recently
+    // Deleted notes whether or not they are shown.
     private var rawAccounts: [NotesAccount] = []
     private var rawFolders: [NotesFolder] = []
     private var rawNotes: [NotesNote] = []
+
+    /// The notes the tree shows: all of them, or all but Recently Deleted.
+    private var visibleRawNotes: [NotesNote] {
+        includeRecentlyDeleted ? rawNotes : rawNotes.filter { !$0.isDeleted }
+    }
 
     /// The accounts and folders as last loaded, for laying out an export.
     var loadedAccounts: [NotesAccount] { rawAccounts }
@@ -123,7 +130,9 @@ class NotesViewModel: ObservableObject {
     func loadNotes() async {
         loadingState = .loading(message: "Loading notes from database...")
 
-        let includeDeleted = includeRecentlyDeleted
+        // Always read Recently Deleted notes; whether they are shown is a
+        // filter on the tree, so the toggle does not need another read.
+        let includeDeleted = true
         do {
             // Fetch raw data from repository
             async let accountsTask = repository.fetchAccounts()
@@ -156,7 +165,7 @@ class NotesViewModel: ObservableObject {
             hierarchy = NotesHierarchy.build(
                 accounts: accounts,
                 folders: folders,
-                notes: notes,
+                notes: visibleRawNotes,
                 sortBy: sortOption,
                 foldersOnTop: foldersOnTop
             )
@@ -191,12 +200,25 @@ class NotesViewModel: ObservableObject {
         hierarchy = NotesHierarchy.build(
             accounts: rawAccounts,
             folders: rawFolders,
-            notes: rawNotes,
+            notes: visibleRawNotes,
             sortBy: sortOption,
             foldersOnTop: foldersOnTop
         )
 
         Logger.noteQuery.debug("Rebuilt hierarchy with sort: \(self.sortOption.rawValue), foldersOnTop: \(self.foldersOnTop)")
+    }
+
+    /// Show or hide Recently Deleted notes without reading the library again.
+    /// The tree is rebuilt in place, so it stays on screen and open folders
+    /// stay open. The selection carries over by the remembered-selection
+    /// rules: a fully checked account or folder takes in the notes that
+    /// appear, and notes that are hidden drop out.
+    func setIncludeRecentlyDeleted(_ include: Bool) async {
+        guard include != includeRecentlyDeleted else { return }
+        let selection = savedSelection
+        includeRecentlyDeleted = include
+        await rebuildHierarchy()
+        restoreSelection(selection)
     }
 
     /// Reload notes from database (useful after permissions granted)

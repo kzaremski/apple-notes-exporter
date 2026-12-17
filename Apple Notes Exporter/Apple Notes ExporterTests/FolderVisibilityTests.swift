@@ -710,4 +710,36 @@ final class FolderVisibilityTests: XCTestCase {
         await third.loadNotes()
         XCTAssertEqual(third.selectedCount, 0)
     }
+
+    @MainActor
+    func test_recentlyDeletedToggle_rebuildsInPlaceAndCarriesTheSelection() async throws {
+        let standard = UserDefaults.standard
+        let previous = standard.object(forKey: includeRecentlyDeletedDefaultsKey)
+        addTeardownBlock {
+            if let previous { standard.set(previous, forKey: includeRecentlyDeletedDefaultsKey) }
+            else { standard.removeObject(forKey: includeRecentlyDeletedDefaultsKey) }
+        }
+
+        let repository = selectionLibrary()
+        repository.mockNotes.append(deletedNote(id: "d1", folderId: "11", inHiddenFolder: false))
+        let viewModel = NotesViewModel(repository: repository, defaults: isolatedDefaults())
+        viewModel.includeRecentlyDeleted = false
+        await viewModel.loadNotes()
+        XCTAssertFalse(viewModel.allNotes.contains { $0.id == "d1" }, "hidden while the toggle is off")
+        XCTAssertEqual(viewModel.selectedCount, 4)
+
+        // Whole library checked: the notes that appear join the selection.
+        await viewModel.setIncludeRecentlyDeleted(true)
+        XCTAssertTrue(viewModel.includeRecentlyDeleted)
+        XCTAssertTrue(viewModel.allNotes.contains { $0.id == "d1" })
+        XCTAssertTrue(viewModel.isNoteSelected("d1"))
+        XCTAssertEqual(viewModel.selectedCount, 5)
+
+        // Hiding them again takes them out of the selection and the count.
+        await viewModel.setIncludeRecentlyDeleted(false)
+        XCTAssertFalse(viewModel.allNotes.contains { $0.id == "d1" })
+        XCTAssertFalse(viewModel.isNoteSelected("d1"))
+        XCTAssertEqual(viewModel.selectedCount, 4)
+        XCTAssertEqual(Set(viewModel.selectedNotes.map(\.id)), ["w1", "w2", "h1", "h2"])
+    }
 }
