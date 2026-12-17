@@ -197,6 +197,13 @@ struct LicensePermissionsView: View {
                                 filename: "FullDiskAccess-LICENSE"
                             )
                             LicenseEntryView(
+                                name: "Sparkle",
+                                licenseType: "MIT License (includes BSD, MIT and zlib licensed components)",
+                                copyright: "Copyright (c) 2006-2013 Andy Matuschak and the Sparkle project contributors",
+                                url: "https://github.com/sparkle-project/Sparkle",
+                                filename: "Sparkle-LICENSE"
+                            )
+                            LicenseEntryView(
                                 name: "swift-html-to-pdf",
                                 licenseType: "Apache 2.0 License (with Runtime Library Exception)",
                                 copyright: "Copyright coenttb",
