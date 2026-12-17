@@ -150,6 +150,8 @@ struct Apple_Notes_ExporterApp: App {
 
     @ObservedObject var sharedState: AppleNotesExporterState
 
+    @StateObject private var updater: AppUpdater
+
     /// True when the app process was launched as a host for an XCTest run.
     /// In that case we render an empty scene so the FDA / license dialog
     /// never opens; the unit-test bundle loads into the same process and
@@ -174,6 +176,12 @@ struct Apple_Notes_ExporterApp: App {
         self.sharedState = state
         self._notesViewModel = StateObject(wrappedValue: notesVM)
         self._exportViewModel = StateObject(wrappedValue: exportVM)
+
+        // Keep Sparkle from checking for updates or showing a prompt during
+        // test runs.
+        self._updater = StateObject(
+            wrappedValue: AppUpdater(startingUpdater: !Self.isRunningUnderXCTest)
+        )
     }
 
     var body: some Scene {
@@ -192,6 +200,10 @@ struct Apple_Notes_ExporterApp: App {
             }
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesButton(updater: updater)
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button(action: {
                     sharedState.reload()

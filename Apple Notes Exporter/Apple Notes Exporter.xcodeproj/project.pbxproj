@@ -11,6 +11,8 @@
 		250816942F527B6400CD5778 /* AppleNotesKit.c in Sources */ = {isa = PBXBuildFile; fileRef = 2508168E2F527B6400CD5778 /* AppleNotesKit.c */; };
 		250816962F527BBB00CD5778 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 250816952F527BBB00CD5778 /* libsqlite3.tbd */; };
 		2519EE842E3AEA7200CC5D3C /* LicensePermissionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2519EE832E3AEA7200CC5D3C /* LicensePermissionsView.swift */; };
+		SP000000000000000001SPKB /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = SP000000000000000002SPKP /* Sparkle */; };
+		SP000000000000000003SPUB /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = SP000000000000000004SPUF /* AppUpdater.swift */; };
 		2519EE892E3BD57E00CC5D3C /* FullDiskAccess in Frameworks */ = {isa = PBXBuildFile; productRef = 2519EE882E3BD57E00CC5D3C /* FullDiskAccess */; };
 		2519EE8B2E3BDE5E00CC5D3C /* HtmlToPdf in Frameworks */ = {isa = PBXBuildFile; productRef = 2519EE8A2E3BDE5E00CC5D3C /* HtmlToPdf */; };
 		257242462BF18F7700BD9A67 /* utilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 257242452BF18F7700BD9A67 /* utilities.swift */; };
@@ -188,6 +190,7 @@
 		250816912F527B6400CD5778 /* AppleNotesKit-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "AppleNotesKit-Bridging-Header.h"; sourceTree = "<group>"; };
 		250816952F527BBB00CD5778 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		2519EE832E3AEA7200CC5D3C /* LicensePermissionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LicensePermissionsView.swift; sourceTree = "<group>"; };
+		SP000000000000000004SPUF /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
 		257242452BF18F7700BD9A67 /* utilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = utilities.swift; sourceTree = "<group>"; };
 		257E911E2BF26FC10052606E /* ExportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportView.swift; sourceTree = "<group>"; };
 		257E91202BF26FD30052606E /* NoteSelectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteSelectorView.swift; sourceTree = "<group>"; };
@@ -266,6 +269,7 @@
 				2519EE892E3BD57E00CC5D3C /* FullDiskAccess in Frameworks */,
 				2519EE8B2E3BDE5E00CC5D3C /* HtmlToPdf in Frameworks */,
 				25A01F102E8F3F6600C7D9FA /* SwiftProtobuf in Frameworks */,
+				SP000000000000000001SPKB /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -372,6 +376,7 @@
 				257E911E2BF26FC10052606E /* ExportView.swift */,
 				257E91202BF26FD30052606E /* NoteSelectorView.swift */,
 				2519EE832E3AEA7200CC5D3C /* LicensePermissionsView.swift */,
+				SP000000000000000004SPUF /* AppUpdater.swift */,
 				0BEA79757FF1A8D4F96AC83E /* ViewModels */,
 				27C38E5382C319F20E10CA04 /* Repository */,
 				9E354112F2D9F31877DBB428 /* Models */,
@@ -526,6 +531,7 @@
 				2519EE882E3BD57E00CC5D3C /* FullDiskAccess */,
 				2519EE8A2E3BDE5E00CC5D3C /* HtmlToPdf */,
 				25A01F0F2E8F3F6600C7D9FA /* SwiftProtobuf */,
+				SP000000000000000002SPKP /* Sparkle */,
 			);
 			productName = "Apple Notes Exporter";
 			productReference = 258D3A8F29A7CC2E00858CE1 /* Apple Notes Exporter.app */;
@@ -653,6 +659,7 @@
 				25A01F0E2E8F3F6600C7D9FA /* XCRemoteSwiftPackageReference "swift-protobuf" */,
 				HH000000000000000001ARGP /* XCRemoteSwiftPackageReference "swift-argument-parser" */,
 				HH000000000000000002SDKP /* XCRemoteSwiftPackageReference "swift-sdk" */,
+				SP000000000000000005SPKR /* XCRemoteSwiftPackageReference "Sparkle" */,
 			);
 			productRefGroup = 258D3A9029A7CC2E00858CE1 /* Products */;
 			projectDirPath = "";
@@ -708,6 +715,7 @@
 				258D3A9329A7CC2E00858CE1 /* AppleNotesExporterApp.swift in Sources */,
 				257E911F2BF26FC10052606E /* ExportView.swift in Sources */,
 				2519EE842E3AEA7200CC5D3C /* LicensePermissionsView.swift in Sources */,
+				SP000000000000000003SPUB /* AppUpdater.swift in Sources */,
 				A4F0225E1D3DAA18CE0DE934 /* NotesViewModel.swift in Sources */,
 				A8F32496C70C760F63A553A8 /* ExportViewModel.swift in Sources */,
 				8A94616573DA263AAD9AA0FB /* NotesRepository.swift in Sources */,
@@ -1285,6 +1293,14 @@
 				minimumVersion = 0.9.0;
 			};
 		};
+		SP000000000000000005SPKR /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMinorVersion;
+				minimumVersion = 2.9.6;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1332,6 +1348,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 25479E582E1C5D08003E49E6 /* XCRemoteSwiftPackageReference "swift-html-to-pdf" */;
 			productName = HtmlToPdf;
+		};
+		SP000000000000000002SPKP /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = SP000000000000000005SPKR /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
