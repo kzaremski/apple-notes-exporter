@@ -64,8 +64,6 @@ Many choose to do all of their note taking and planning through Apple Notes beca
 ### Outline / documentation formats
 * **OPML** - Outline format for RSS readers and outliners.
 * **ORG** - Emacs Org-mode format for notes and task management.
-* **RST** - reStructuredText for Sphinx and Python documentation.
-* **ADOC** - AsciiDoc format for technical documentation.
 
 ### Interchange formats
 * **ENEX** - Evernote export format for import into Evernote, Joplin, and similar apps. Attachments travel inside the file as `<resource>` elements referenced by `<en-media>` - images, and also PDFs, audio and any other file the note links to - so nothing depends on a sibling file surviving the import, and note content stays within Evernote's 5 MB `EDAM_NOTE_CONTENT_LEN_MAX`. Output validates against `enml2.dtd` and `evernote-export3.dtd`.
@@ -134,7 +132,7 @@ needs, applied once rather than per note: JSON becomes one array, CSV gets a
 single header row, and ENEX becomes one `<en-export>` containing every `<note>`
 with its attachments embedded, so the result is one importable file.
 
-Available for 14 text formats. The packaged formats (PDF, Vector PDF, DOCX,
+Available for 12 text formats. The packaged formats (PDF, Vector PDF, DOCX,
 ODT, EPUB) are containers with their own internal structure, so there is
 nothing to join. Anytype is text, but its importer creates one object per file,
 so a joined file would arrive as a single object. The option is disabled for

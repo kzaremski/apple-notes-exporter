@@ -933,7 +933,7 @@ func htmlConfiguration(for format: ExportFormat, base: HTMLConfiguration) -> HTM
         config.embedImagesInline = false
         config.linkEmbeddedImages = true
     case .html, .pdf, .pdfVector, .rtf, .tex, .json, .jsonl, .xml, .csv,
-         .opml, .org, .rst, .adoc, .enex, .docx, .odt, .epub:
+         .opml, .org, .enex, .docx, .odt, .epub:
         break
     }
     return config
@@ -1038,10 +1038,6 @@ enum ConcatenatedExport {
             return ",\n"                                    // array elements
         case .org:
             return "\n\n" + String(repeating: "-", count: 72) + "\n\n"
-        case .rst:
-            return "\n\n" + String(repeating: "=", count: 72) + "\n\n"
-        case .adoc:
-            return "\n\n'''\n\n"                            // thematic break
         case .jsonl, .xml, .csv, .opml, .enex:
             return "\n"
         case .pdfVector, .docx, .odt, .epub, .anytype:
@@ -1071,7 +1067,7 @@ enum ConcatenatedExport {
         case .opml:
             return OPMLDocument.wrap(joined)
         case .html, .txt, .markdown, .rtf, .tex, .jsonl,
-             .org, .rst, .adoc:
+             .org:
             return joined                       // no wrapper: notes just abut
         case .pdf, .pdfVector, .docx, .odt, .epub, .anytype:
             return joined                       // never concatenated; see supportsConcatenation
@@ -1916,8 +1912,6 @@ func generateExportTextContent(
     case .opml:
         return concatenating ? note.toOPMLOutline() : note.toOPML()
     case .org:      return note.toOrg()
-    case .rst:      return note.toRST()
-    case .adoc:     return note.toAsciiDoc()
     case .enex:
         return concatenating
             ? note.toENEXNoteElement(attachmentResources: attachmentResources)

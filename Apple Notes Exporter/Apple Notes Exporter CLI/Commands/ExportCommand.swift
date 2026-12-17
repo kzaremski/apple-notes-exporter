@@ -35,7 +35,7 @@ struct ExportCommand: AsyncParsableCommand {
         Supported formats (\(ExportFormat.allCases.count)):
           Documents:  html, pdf, pdf-vector, markdown, rtf, txt, tex, docx, odt, epub
           Data:       json, jsonl, xml, csv
-          Outlines:   opml, org, rst, adoc
+          Outlines:   opml, org
           Interchange: enex, anytype
         PDF uses headless WebKit and may take a few seconds per note.
         PDF-VECTOR redraws Apple Pencil handwriting as vector art instead of

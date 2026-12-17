@@ -769,8 +769,6 @@ enum ExportFormat: String, CaseIterable {
     case csv = "CSV"
     case opml = "OPML"
     case org = "ORG"
-    case rst = "RST"
-    case adoc = "ADOC"
     case docx = "DOCX"
     case odt = "ODT"
     case epub = "EPUB"
@@ -787,7 +785,7 @@ enum ExportFormat: String, CaseIterable {
             // Anytype's Markdown importer reads plain .md files.
             return "md"
         case .html, .pdf, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml,
-             .csv, .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+             .csv, .opml, .org, .docx, .odt, .epub, .enex:
             return rawValue.lowercased()
         }
     }
@@ -801,7 +799,7 @@ enum ExportFormat: String, CaseIterable {
         case .anytype:
             return "Anytype"
         case .html, .pdf, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml,
-             .csv, .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+             .csv, .opml, .org, .docx, .odt, .epub, .enex:
             return rawValue
         }
     }
@@ -826,7 +824,7 @@ enum ExportFormat: String, CaseIterable {
             // Its extension is "md", which already names Markdown.
             return "anytype"
         case .html, .pdf, .rtf, .txt, .tex, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+             .opml, .org, .docx, .odt, .epub, .enex:
             return fileExtension
         }
     }
@@ -857,8 +855,6 @@ enum ExportFormat: String, CaseIterable {
         case .csv:      return "Flat table format for spreadsheets and databases."
         case .opml:     return "Outline format for RSS readers and outliners."
         case .org:      return "Emacs Org-mode format for notes and task management."
-        case .rst:      return "reStructuredText for Sphinx and Python documentation."
-        case .adoc:     return "AsciiDoc format for technical documentation."
         case .docx:     return "Microsoft Word format for Office and Google Docs."
         case .odt:      return "OpenDocument text for LibreOffice and open-source editors."
         case .epub:     return "E-book format for Kindle, Apple Books, and readers."
@@ -885,8 +881,6 @@ enum ExportFormat: String, CaseIterable {
         case .csv:      return "rectangle.split.3x3"
         case .opml:     return "list.bullet.indent"
         case .org:      return "leaf"
-        case .rst:      return "text.book.closed"
-        case .adoc:     return "doc.plaintext"
         case .docx:     return "doc.fill"
         case .odt:      return "doc.text.fill"
         case .epub:     return "book"
@@ -901,7 +895,7 @@ enum ExportFormat: String, CaseIterable {
         case .html, .pdf, .pdfVector, .tex, .rtf, .docx:
             return true
         case .markdown, .anytype, .txt, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .odt, .epub, .enex:
+             .opml, .org, .odt, .epub, .enex:
             return false
         }
     }
@@ -929,7 +923,7 @@ enum ExportFormat: String, CaseIterable {
         case .anytype:
             return "Anytype imports one object per file, so each note has to stay in its own file."
         case .html, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .enex:
+             .opml, .org, .enex:
             return nil
         }
     }
@@ -942,7 +936,7 @@ enum ExportFormat: String, CaseIterable {
         case .pdf, .pdfVector, .docx, .odt, .epub:
             return true
         case .html, .txt, .markdown, .anytype, .rtf, .tex, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .enex:
+             .opml, .org, .enex:
             return false
         }
     }

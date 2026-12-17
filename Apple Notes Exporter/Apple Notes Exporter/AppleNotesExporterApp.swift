@@ -276,11 +276,8 @@ struct Apple_Notes_ExporterApp: App {
 
                 Divider()
 
-                // Row 3: RST, ADOC, DOCX, ODT, EPUB, ENEX
-                Button("reStructuredText (RST)") { UserDefaults.standard.set("RST", forKey: "outputFormat") }
-                    .keyboardShortcut("1", modifiers: [.command, .control]).disabled(!canInteract)
-                Button("AsciiDoc (ADOC)") { UserDefaults.standard.set("ADOC", forKey: "outputFormat") }
-                    .keyboardShortcut("2", modifiers: [.command, .control]).disabled(!canInteract)
+                // Row 3: DOCX, ODT, EPUB, ENEX. Cmd+Ctrl+1 and 2 belonged to
+                // RST and AsciiDoc, which were removed; the rest keep their keys.
                 Button("Word (DOCX)") { UserDefaults.standard.set("DOCX", forKey: "outputFormat") }
                     .keyboardShortcut("3", modifiers: [.command, .control]).disabled(!canInteract)
                 Button("OpenDocument (ODT)") { UserDefaults.standard.set("ODT", forKey: "outputFormat") }

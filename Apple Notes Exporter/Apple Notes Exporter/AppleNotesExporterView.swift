@@ -189,7 +189,7 @@ struct AppleNotesExporterView: View {
         guard exportViewModel.configurations.concatenateOutput,
               let format = ExportFormat(rawValue: outputFormat) else { return nil }
         let ext = format.fileExtension
-        // Not every export extension maps to a registered type (adoc, enex and
+        // Not every export extension maps to a registered type (enex, org and
         // friends); leaving it unset just means the panel does not filter.
         return ("\(concatenatedFileBaseName).\(ext)", UTType(filenameExtension: ext))
     }
@@ -687,6 +687,11 @@ struct AppleNotesExporterView: View {
         .onAppear {
             // Initialize sync warning state from persisted config
             showSyncWarning = exportViewModel.configurations.incrementalSync
+            // A saved format that has since been removed (RST and AsciiDoc
+            // were) would leave no tile selected and Export doing nothing.
+            if ExportFormat(rawValue: outputFormat) == nil {
+                outputFormat = ExportFormat.html.rawValue
+            }
             // Restore output URL from persisted path, discarding one the
             // current container cannot use.
             normalizeOutputPathForContainer()
