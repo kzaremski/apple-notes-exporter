@@ -34,8 +34,9 @@ struct FormatOptionsView: View {
             // Only wrap non-LaTeX views in ScrollView
             if format == .tex {
                 LaTeXOptionsView(config: $exportViewModel.configurations.latex)
-                    .padding(.trailing, 20)
             } else {
+                // A bordered box like the note selector's list, so options
+                // below the fold read as scrollable rather than cut off.
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         switch format {
@@ -54,9 +55,12 @@ struct FormatOptionsView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
-                    .padding(.trailing, 20)
-                    .padding(.bottom, 20)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(SwiftUI.Color(NSColor.controlBackgroundColor))
+                .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
             }
 
             // Keeps the buttons at the bottom of the fixed-height sheet when
@@ -86,11 +90,8 @@ struct FormatOptionsView: View {
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.top, 10)
-            .padding(.trailing, 20)
         }
-        .padding(.vertical, 20)
-        .padding(.leading, 20)
-        .padding(.trailing, 0)
+        .padding(20)
         // The same size as the note selector and export sheets.
         .frame(width: SheetSize.width, height: SheetSize.height)
         .onAppear {
