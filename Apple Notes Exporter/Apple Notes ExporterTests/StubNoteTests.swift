@@ -195,9 +195,27 @@ final class StubNoteTests: XCTestCase {
 
     // MARK: - Snapshot cleanup
 
-    /// ane-notestore-* directories in the temporary directory, by name.
-    private func snapshotDirectories() throws -> Set<String> {
-        let names = try FileManager.default.contentsOfDirectory(atPath: NSTemporaryDirectory())
+    /// Point the C parser's snapshots (it reads TMPDIR) at a fresh directory
+    /// for this test, so snapshots other test processes open in the shared
+    /// temporary directory can neither fail these checks nor satisfy them.
+    /// XCTest runs one test at a time per process, so changing the variable
+    /// for the test's duration does not affect another test.
+    private func isolateSnapshotDirectory() throws -> String {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ane-snapshot-test-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let saved = getenv("TMPDIR").map { String(cString: $0) }
+        setenv("TMPDIR", dir, 1)
+        addTeardownBlock {
+            if let saved { setenv("TMPDIR", saved, 1) } else { unsetenv("TMPDIR") }
+            try? FileManager.default.removeItem(atPath: dir)
+        }
+        return dir
+    }
+
+    /// ane-notestore-* directories in `dir`, by name.
+    private func snapshotDirectories(in dir: String) throws -> Set<String> {
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir)
         return Set(names.filter { $0.hasPrefix("ane-notestore-") })
     }
 
@@ -229,63 +247,147 @@ final class StubNoteTests: XCTestCase {
         return path
     }
 
-    /// Open the snapshot through the repository, note the directories that
-    /// appeared, close it with `close`, and assert those directories are gone.
-    /// Other test processes share the temporary directory, so only the
-    /// directories seen while this snapshot was open are checked.
-    private func assertSnapshotRemoved(path: String, expectWALFiles: Bool,
+    /// Open the snapshot through the repository, check it made exactly one
+    /// directory in the isolated `tmp`, close it with `close`, and assert
+    /// `tmp` holds no snapshot directory afterward.
+    private func assertSnapshotRemoved(path: String, tmp: String, expectWALFiles: Bool,
                                        close: (DatabaseNotesRepository) -> Void,
                                        file: StaticString = #filePath, line: UInt = #line) async throws {
-        let before = try snapshotDirectories()
         let repository = DatabaseNotesRepository(databasePath: path)
         let notes = try await repository.fetchNotes(includeDeleted: false)
         XCTAssertEqual(notes.map(\.id), ["10"], file: file, line: line)
 
-        let created = try snapshotDirectories().subtracting(before)
-        XCTAssertFalse(created.isEmpty, "the open made no ane-notestore-* directory in NSTemporaryDirectory()",
+        let created = try snapshotDirectories(in: tmp)
+        XCTAssertEqual(created.count, 1, "expected one ane-notestore-* directory in TMPDIR, found \(created.sorted())",
                        file: file, line: line)
-        if expectWALFiles {
+        if expectWALFiles, let name = created.first {
             // The case that used to leak: SQLite's -shm sits beside the copy.
-            let shmSeen = created.contains { name in
-                FileManager.default.fileExists(atPath: (NSTemporaryDirectory() as NSString)
-                    .appendingPathComponent(name + "/NoteStore.sqlite-shm"))
-            }
-            XCTAssertTrue(shmSeen, "expected a WAL-mode snapshot with a -shm file", file: file, line: line)
+            let shm = (tmp as NSString).appendingPathComponent(name + "/NoteStore.sqlite-shm")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: shm),
+                          "expected a WAL-mode snapshot with a -shm file", file: file, line: line)
         }
 
         close(repository)
 
-        let remaining = created.intersection(try snapshotDirectories())
+        let remaining = try snapshotDirectories(in: tmp)
         XCTAssertTrue(remaining.isEmpty, "snapshot directories left behind: \(remaining.sorted())",
                       file: file, line: line)
     }
 
     func test_closingSnapshot_removesTempDirectory_walStore() async throws {
+        let tmp = try isolateSnapshotDirectory()
         let path = try makeSnapshotLibrary(wal: true)
         for _ in 0..<3 {
-            try await assertSnapshotRemoved(path: path, expectWALFiles: true) { $0.invalidateCache() }
+            try await assertSnapshotRemoved(path: path, tmp: tmp, expectWALFiles: true) { $0.invalidateCache() }
         }
     }
 
     func test_closingSnapshot_removesTempDirectory_rollbackJournalStore() async throws {
+        let tmp = try isolateSnapshotDirectory()
         let path = try makeSnapshotLibrary(wal: false)
         for _ in 0..<3 {
-            try await assertSnapshotRemoved(path: path, expectWALFiles: false) { $0.invalidateCache() }
+            try await assertSnapshotRemoved(path: path, tmp: tmp, expectWALFiles: false) { $0.invalidateCache() }
         }
     }
 
     func test_releasingRepository_removesTempDirectory() async throws {
         // deinit is the other place the snapshot is closed.
+        let tmp = try isolateSnapshotDirectory()
         let path = try makeSnapshotLibrary(wal: true)
-        let before = try snapshotDirectories()
         for _ in 0..<3 {
             var repository: DatabaseNotesRepository? = DatabaseNotesRepository(databasePath: path)
             _ = try await repository?.fetchNotes(includeDeleted: false)
-            let created = try snapshotDirectories().subtracting(before)
-            XCTAssertFalse(created.isEmpty)
+            XCTAssertEqual(try snapshotDirectories(in: tmp).count, 1)
             repository = nil
-            XCTAssertTrue(created.intersection(try snapshotDirectories()).isEmpty)
+            XCTAssertTrue(try snapshotDirectories(in: tmp).isEmpty)
         }
+    }
+
+    /// Make an ane-notestore-* directory holding the files a snapshot leaves
+    /// (copy, -wal, -shm), with its modification time `age` seconds ago.
+    private func makeLeftoverSnapshot(in tmp: String, name: String, age: TimeInterval) throws -> String {
+        let dir = (tmp as NSString).appendingPathComponent(name)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: false)
+        for file in ["NoteStore.sqlite", "NoteStore.sqlite-wal", "NoteStore.sqlite-shm"] {
+            FileManager.default.createFile(atPath: (dir as NSString).appendingPathComponent(file),
+                                           contents: Data("x".utf8))
+        }
+        // Last, since adding files updates the directory's modification time.
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)],
+                                              ofItemAtPath: dir)
+        return dir
+    }
+
+    /// Hold an flock on `dir` until teardown, as a process with that
+    /// snapshot open does.
+    private func holdLock(on dir: String) throws {
+        let fd = open(dir, O_RDONLY | O_DIRECTORY)
+        guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if fd >= 0 { Darwin.close(fd) }
+            throw NoteStoreFixture.BuildError(description: "could not lock \(dir)")
+        }
+        addTeardownBlock { Darwin.close(fd) }
+    }
+
+    /// A GUI session that quits, crashes or is killed never closes its last
+    /// snapshot (Swift runs no deinit at exit). The next open removes such
+    /// leftovers, and only those: a recent directory may belong to a process
+    /// that has not locked it yet, and a locked one is in use.
+    func test_open_removesStaleUnlockedSnapshotDirectories() async throws {
+        let tmp = try isolateSnapshotDirectory()
+        let path = try makeSnapshotLibrary(wal: true)
+        let stale = try makeLeftoverSnapshot(in: tmp, name: "ane-notestore-stale1", age: 7200)
+        let staleToo = try makeLeftoverSnapshot(in: tmp, name: "ane-notestore-stale2", age: 3 * 86400)
+        _ = try makeLeftoverSnapshot(in: tmp, name: "ane-notestore-recent", age: 5)
+        let locked = try makeLeftoverSnapshot(in: tmp, name: "ane-notestore-locked", age: 7200)
+        try holdLock(on: locked)
+        // Not a snapshot directory by name: never touched.
+        _ = try makeLeftoverSnapshot(in: tmp, name: "other-notestore-old", age: 7200)
+
+        let repository = DatabaseNotesRepository(databasePath: path)
+        _ = try await repository.fetchNotes(includeDeleted: false)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleToo))
+        let names = try FileManager.default.contentsOfDirectory(atPath: tmp)
+        XCTAssertTrue(names.contains("ane-notestore-recent"))
+        XCTAssertTrue(names.contains("ane-notestore-locked"))
+        XCTAssertTrue(names.contains("other-notestore-old"))
+        XCTAssertEqual(try snapshotDirectories(in: tmp).count, 3, "recent, locked and the new snapshot")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: (locked as NSString).appendingPathComponent("NoteStore.sqlite")))
+
+        repository.invalidateCache()
+        XCTAssertEqual(try snapshotDirectories(in: tmp), ["ane-notestore-recent", "ane-notestore-locked"])
+    }
+
+    /// An open snapshot is locked, so another repository's open (the CLI or
+    /// MCP server running alongside the GUI) does not remove it, however old
+    /// its directory is.
+    func test_open_keepsAnotherRepositorysLiveSnapshot() async throws {
+        let tmp = try isolateSnapshotDirectory()
+        let path = try makeSnapshotLibrary(wal: true)
+
+        let first = DatabaseNotesRepository(databasePath: path)
+        _ = try await first.fetchNotes(includeDeleted: false)
+        let firstDirs = try snapshotDirectories(in: tmp)
+        XCTAssertEqual(firstDirs.count, 1)
+        let firstDir = (tmp as NSString).appendingPathComponent(firstDirs.first ?? "")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -7200)],
+                                              ofItemAtPath: firstDir)
+
+        let second = DatabaseNotesRepository(databasePath: path)
+        _ = try await second.fetchNotes(includeDeleted: false)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: (firstDir as NSString).appendingPathComponent("NoteStore.sqlite")))
+        XCTAssertEqual(try snapshotDirectories(in: tmp).count, 2)
+        // The first snapshot still reads.
+        let folders = try await first.fetchFolders()
+        XCTAssertEqual(folders.count, 1)
+
+        first.invalidateCache()
+        second.invalidateCache()
+        XCTAssertTrue(try snapshotDirectories(in: tmp).isEmpty)
     }
 
     // MARK: - Kept rows and their titles
