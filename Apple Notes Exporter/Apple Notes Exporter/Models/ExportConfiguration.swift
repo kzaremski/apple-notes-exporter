@@ -594,13 +594,13 @@ struct DOCXConfiguration: ExportConfigurable, Equatable {
         var updated = self
         if let font {
             guard let family = FontFamily(token: font) else {
-                return "Unknown DOCX font '\(font)'. Valid fonts: \(FontFamily.advertisedTokens)."
+                return "Unknown DOCX/ODT font '\(font)'. Valid fonts: \(FontFamily.advertisedTokens)."
             }
             updated.fontFamily = family
         }
         if let size {
             guard size.isFinite, Self.sizeRange.contains(size) else {
-                return "DOCX font size must be between \(Int(Self.sizeRange.lowerBound)) and \(Int(Self.sizeRange.upperBound)) points; got \(size)."
+                return "DOCX/ODT font size must be between \(Int(Self.sizeRange.lowerBound)) and \(Int(Self.sizeRange.upperBound)) points; got \(size)."
             }
             updated.fontSizePoints = size
         }

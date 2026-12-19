@@ -163,8 +163,8 @@ extension NotesNote {
 
     /// Convert note to ODT format (returns raw ZIP data)
     /// OpenDocument Text format for LibreOffice
-    func toODT() -> Data {
-        return HTMLToODTConverter.convert(self)
+    func toODT(configuration: DOCXConfiguration = .defaultConfiguration) -> Data {
+        return HTMLToODTConverter.convert(self, configuration: configuration)
     }
 
     /// Convert note to EPUB format (returns raw ZIP data)
@@ -1764,6 +1764,13 @@ enum DOCXStyles {
         return max(body + 2, scaled)
     }
 
+    /// H1-H3 sizes in half-points; ODT uses the same scale.
+    static func headingHalfPointSizes(for configuration: DOCXConfiguration) -> (h1: Int, h2: Int, h3: Int) {
+        (headingHalfPoints(base: headingBaseHalfPoints.h1, for: configuration),
+         headingHalfPoints(base: headingBaseHalfPoints.h2, for: configuration),
+         headingHalfPoints(base: headingBaseHalfPoints.h3, for: configuration))
+    }
+
     static func stylesXML(for configuration: DOCXConfiguration) -> String {
         // rFonts sets ascii, hAnsi and cs only. eastAsia is left out on
         // purpose: forcing a Latin font there would override the CJK
@@ -2317,8 +2324,44 @@ private struct HTMLToWordMLParser {
 
 // MARK: - ODT Converter
 
+/// styles.xml and heading sizes for ODT output, from the same font setting
+/// as DOCX: the two are the same kind of document and share one setting.
+/// Internal so tests can check the typography without unzipping a package.
+enum ODTStyles {
+    /// A size in points as ODF writes it: "11pt", "10.5pt".
+    static func points(halfPoints: Int) -> String {
+        halfPoints % 2 == 0 ? "\(halfPoints / 2)pt" : "\(halfPoints / 2).5pt"
+    }
+
+    /// Heading sizes, scaled with the body exactly as DOCX does (24/18/14pt
+    /// at the default 11pt body).
+    static func headingSizes(for configuration: DOCXConfiguration) -> (h1: String, h2: String, h3: String) {
+        let sizes = DOCXStyles.headingHalfPointSizes(for: configuration)
+        return (points(halfPoints: sizes.h1), points(halfPoints: sizes.h2), points(halfPoints: sizes.h3))
+    }
+
+    /// The default paragraph style carries the body font and size, so every
+    /// paragraph and span inherits them.
+    static func stylesXML(for configuration: DOCXConfiguration) -> String {
+        let font = HTMLToXMLConverter.escapeXML(configuration.fontFamily.wordFontName)
+        let size = points(halfPoints: DOCXStyles.bodyHalfPoints(for: configuration))
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2">
+        <office:font-face-decls>
+        <style:font-face style:name="\(font)" svg:font-family="&apos;\(font)&apos;"/>
+        </office:font-face-decls>
+        <office:styles>
+        <style:default-style style:family="paragraph"><style:text-properties style:font-name="\(font)" fo:font-family="&apos;\(font)&apos;" fo:font-size="\(size)"/></style:default-style>
+        </office:styles>
+        </office:document-styles>
+        """
+    }
+}
+
 private struct HTMLToODTConverter {
-    static func convert(_ note: NotesNote) -> Data {
+    static func convert(_ note: NotesNote, configuration: DOCXConfiguration = .defaultConfiguration) -> Data {
+        let headings = ODTStyles.headingSizes(for: configuration)
         // Parse HTML body and convert to ODF content with formatting
         let html = note.htmlBody ?? "<p>\(HTMLToXMLConverter.escapeXML(note.plaintext))</p>"
 
@@ -2342,9 +2385,9 @@ private struct HTMLToODTConverter {
         <?xml version="1.0" encoding="UTF-8"?>
         <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" office:version="1.2">
         <office:automatic-styles>
-        <style:style style:name="H1" style:family="paragraph"><style:text-properties fo:font-size="24pt" fo:font-weight="bold"/></style:style>
-        <style:style style:name="H2" style:family="paragraph"><style:text-properties fo:font-size="18pt" fo:font-weight="bold"/></style:style>
-        <style:style style:name="H3" style:family="paragraph"><style:text-properties fo:font-size="14pt" fo:font-weight="bold"/></style:style>
+        <style:style style:name="H1" style:family="paragraph"><style:text-properties fo:font-size="\(headings.h1)" fo:font-weight="bold"/></style:style>
+        <style:style style:name="H2" style:family="paragraph"><style:text-properties fo:font-size="\(headings.h2)" fo:font-weight="bold"/></style:style>
+        <style:style style:name="H3" style:family="paragraph"><style:text-properties fo:font-size="\(headings.h3)" fo:font-weight="bold"/></style:style>
         <style:style style:name="Bold" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>
         <style:style style:name="Italic" style:family="text"><style:text-properties fo:font-style="italic"/></style:style>
         <style:style style:name="Underline" style:family="text"><style:text-properties style:text-underline-style="solid" style:text-underline-width="auto"/></style:style>
@@ -2388,6 +2431,7 @@ private struct HTMLToODTConverter {
         <manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
         <manifest:file-entry manifest:full-path="/" manifest:version="1.2" manifest:media-type="application/vnd.oasis.opendocument.text"/>
         <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+        <manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>
         <manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>
         \(pictureManifest)
         </manifest:manifest>
@@ -2399,6 +2443,7 @@ private struct HTMLToODTConverter {
             .init(path: "mimetype", data: mimetypeData, compress: false),
             .init(path: "META-INF/manifest.xml", data: Data(manifestXML.utf8), compress: true),
             .init(path: "content.xml", data: Data(contentXML.utf8), compress: true),
+            .init(path: "styles.xml", data: Data(ODTStyles.stylesXML(for: configuration).utf8), compress: true),
             .init(path: "meta.xml", data: Data(metaXML.utf8), compress: true),
         ]
 

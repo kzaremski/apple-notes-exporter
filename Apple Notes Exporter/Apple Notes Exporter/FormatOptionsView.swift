@@ -48,7 +48,9 @@ struct FormatOptionsView: View {
                             PDFVectorOptionsView(config: $exportViewModel.configurations.pdfVector)
                         case .rtf:
                             RTFOptionsView(config: $exportViewModel.configurations.rtf)
-                        case .docx:
+                        case .docx, .odt:
+                            // One setting for both: they are the same kind of
+                            // document, so the font follows from one to the other.
                             DOCXOptionsView(config: $exportViewModel.configurations.docx)
                         default:
                             Text("No configuration options available for this format.")
@@ -527,7 +529,7 @@ struct DOCXOptionsView: View {
                 Text("pt")
             }
 
-            Text("Headings scale with the body size. Bold, italic, headings and lists are kept. Text colors are not yet exported. Word substitutes fonts that are not installed.")
+            Text("Headings scale with the body size. Bold, italic, headings and lists are kept. Text colors are not yet exported. Shared by Word (DOCX) and OpenDocument (ODT). Word and LibreOffice substitute fonts that are not installed.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

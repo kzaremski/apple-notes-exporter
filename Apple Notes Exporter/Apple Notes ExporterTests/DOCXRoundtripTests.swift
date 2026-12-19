@@ -266,6 +266,34 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertTrue(body.contains("</text:p>"))
     }
 
+    func test_odt_usesTheSharedFontSetting() throws {
+        let note = sampleNote(html: "<h1>Title</h1><p>Body</p>")
+        let configuration = DOCXConfiguration(fontFamily: .georgia, fontSizePoints: 14)
+        let data = note.toODT(configuration: configuration)
+
+        let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(styles.contains("style:font-name=\"Georgia\""))
+        XCTAssertTrue(styles.contains("fo:font-size=\"14pt\""))
+
+        // Headings scale with the body exactly as DOCX does.
+        let docx = DOCXStyles.headingHalfPointSizes(for: configuration)
+        let content = String(data: try XCTUnwrap(readZIPEntry(data, named: "content.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(content.contains("fo:font-size=\"\(ODTStyles.points(halfPoints: docx.h1))\""))
+
+        // styles.xml is declared, or LibreOffice ignores it.
+        let manifest = String(data: try XCTUnwrap(readZIPEntry(data, named: "META-INF/manifest.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(manifest.contains("manifest:full-path=\"styles.xml\""))
+    }
+
+    func test_odt_defaultTypographyMatchesThePreviousHeadings() {
+        // At the default 11pt the headings stay 24/18/14pt, as before.
+        let sizes = ODTStyles.headingSizes(for: .defaultConfiguration)
+        XCTAssertEqual(sizes.h1, "24pt")
+        XCTAssertEqual(sizes.h2, "18pt")
+        XCTAssertEqual(sizes.h3, "14pt")
+        XCTAssertEqual(ODTStyles.points(halfPoints: 21), "10.5pt")
+    }
+
     func test_odt_lists_inside_paragraphs() throws {
         let note = sampleNote(html: "<ul><li>one</li><li>two</li></ul>")
         let data = note.toODT()

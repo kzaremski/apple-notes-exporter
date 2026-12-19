@@ -897,10 +897,10 @@ enum ExportFormat: String, CaseIterable {
     /// written out twice, three lines apart, in the view.
     var hasOptionsSheet: Bool {
         switch self {
-        case .html, .pdf, .pdfVector, .tex, .rtf, .docx:
+        case .html, .pdf, .pdfVector, .tex, .rtf, .docx, .odt:
             return true
         case .markdown, .anytype, .txt, .json, .jsonl, .xml, .csv,
-             .opml, .org, .odt, .epub, .enex:
+             .opml, .org, .epub, .enex:
             return false
         }
     }

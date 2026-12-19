@@ -160,12 +160,12 @@ enum MCPToolHandlers {
                         "description": .string("Font size in points (default: 14).")]),
                     "docx_font": .object([
                         "type": .string("string"),
-                        "description": .string("Body font for docx output (default: calibri). Unknown values are rejected."),
+                        "description": .string("Body font for docx and odt output (default: calibri). Unknown values are rejected."),
                         "enum": .array(DOCXConfiguration.FontFamily.allCases.map { .string($0.cliToken) })
                     ]),
                     "docx_font_size": .object([
                         "type": .string("number"),
-                        "description": .string("Body font size in points for docx output (default: 11). Headings scale with it."),
+                        "description": .string("Body font size in points for docx and odt output (default: 11). Headings scale with it."),
                         "minimum": .double(DOCXConfiguration.sizeRange.lowerBound),
                         "maximum": .double(DOCXConfiguration.sizeRange.upperBound)
                     ]),

@@ -1151,7 +1151,7 @@ class ExportViewModel: ObservableObject {
         case .docx:
             return noteWithHTML.toDOCX(configuration: configurations.docx)
         case .odt:
-            return noteWithHTML.toODT()
+            return noteWithHTML.toODT(configuration: configurations.docx)
         case .epub:
             return noteWithHTML.toEPUB()
         default:
