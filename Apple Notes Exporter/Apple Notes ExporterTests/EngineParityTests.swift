@@ -621,26 +621,34 @@ final class EngineParityTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: json).write(to: url)
     }
 
-    private func syncViaCLI(format: ExportFormat, db: String, to output: URL) async throws -> CLIExportEngine.ExportResult {
+    /// Sync the notes `select` keeps; the rest of the library still counts as
+    /// present, as with a narrower --folder or a partial selection in the app.
+    private func syncViaCLI(
+        format: ExportFormat, db: String, to output: URL,
+        select: (NotesNote) -> Bool = { _ in true }
+    ) async throws -> CLIExportEngine.ExportResult {
         var configs = ExportConfigurations.default
         configs.incrementalSync = true
         let engine = CLIExportEngine(databasePath: db, configurations: configs)
-        let notes = try await DatabaseNotesRepository(databasePath: db).fetchNotes(includeDeleted: false)
+        let library = try await DatabaseNotesRepository(databasePath: db).fetchNotes(includeDeleted: false)
         return try await engine.exportNotes(
-            notes, toDirectory: output, format: format,
+            library.filter(select), toDirectory: output, format: format,
             includeAttachments: true, verbose: false,
-            allKnownNoteIds: Set(notes.map(\.id)),
+            allKnownNoteIds: Set(library.map(\.id)),
             progressHandler: { _, _ in }
         )
     }
 
-    private func syncViaApp(format: ExportFormat, db: String, to output: URL) async throws -> ExportViewModel {
+    private func syncViaApp(
+        format: ExportFormat, db: String, to output: URL,
+        select: (NotesNote) -> Bool = { _ in true }
+    ) async throws -> ExportViewModel {
         let repository = DatabaseNotesRepository(databasePath: db)
         let viewModel = ExportViewModel(repository: repository)
         var configs = ExportConfigurations.default
         configs.incrementalSync = true
         viewModel.configurations = configs
-        let notes = try await repository.fetchNotes(includeDeleted: false)
+        let notes = try await repository.fetchNotes(includeDeleted: false).filter(select)
         await viewModel.exportNotes(notes, toDirectory: output, format: format, includeAttachments: true)
         assertNoExportError(viewModel)
         return viewModel
@@ -676,6 +684,12 @@ final class EngineParityTests: XCTestCase {
         let cliResult = try await syncViaCLI(format: .html, db: db, to: cliOut)
         XCTAssertEqual(successfulNotes(appVM), 3, "app must re-export every note in the new format")
         XCTAssertEqual(cliResult.exported, 3, "cli must re-export every note in the new format")
+        // MCP returns this struct and Shortcuts summarizes it, so the switch
+        // must be visible there, not only on stderr.
+        XCTAssertEqual(cliResult.formatChange, SyncFormatChangeReport(
+            previousFormat: "MD", newFormat: "HTML", reexportedNotes: 3, removedFiles: 3, notRemoved: [],
+            message: "Format changed from MD to HTML: re-exporting 3 note(s) and removing 3 old file(s)"
+        ))
         XCTAssertTrue(appVM.exportLog.contains {
             $0.contains("Format changed from MD to HTML: re-exporting 3 note(s) and removing 3 old file(s)")
         }, "\(appVM.exportLog)")
@@ -703,6 +717,7 @@ final class EngineParityTests: XCTestCase {
         let cliAgain = try await syncViaCLI(format: .html, db: db, to: cliOut)
         XCTAssertEqual(successfulNotes(appAgain), 0)
         XCTAssertEqual(cliAgain.exported, 0)
+        XCTAssertNil(cliAgain.formatChange)
         XCTAssertEqual(Set(filesUnder(appOut).keys), after["app"])
         XCTAssertEqual(Set(filesUnder(cliOut).keys), after["cli"])
     }
@@ -733,6 +748,124 @@ final class EngineParityTests: XCTestCase {
             XCTAssertEqual(json["format"] as? String, "MD", "\(engine): the format is recorded from now on")
             let entries = try XCTUnwrap(json["notes"] as? [String: [String: Any]])
             XCTAssertTrue(entries.values.allSatisfy { $0["format"] as? String == "MD" }, "\(engine)")
+        }
+    }
+
+    func test_sync_formatSwitchDoesNotOverwriteAFileWithTheNewName() async throws {
+        // Regression: a note re-exported after a format switch took the
+        // new-format name without checking the disk, so a hand-written
+        // "First Note.html" was replaced by the export.
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+
+        _ = try await syncViaApp(format: .markdown, db: db, to: appOut)
+        _ = try await syncViaCLI(format: .markdown, db: db, to: cliOut)
+        for output in [appOut, cliOut] {
+            let first = try XCTUnwrap(try manifestPaths(in: output).first { $0.hasSuffix("/First Note.md") })
+            let handWritten = output.appendingPathComponent(first).deletingPathExtension()
+                .appendingPathExtension("html")
+            try Data("USER-WRITTEN".utf8).write(to: handWritten)
+        }
+
+        let appVM = try await syncViaApp(format: .html, db: db, to: appOut)
+        let cliResult = try await syncViaCLI(format: .html, db: db, to: cliOut)
+        XCTAssertEqual(successfulNotes(appVM), 3)
+        XCTAssertEqual(cliResult.exported, 3)
+
+        var after: [String: Set<String>] = [:]
+        for (engine, output) in [("app", appOut), ("cli", cliOut)] {
+            let files = filesUnder(output)
+            after[engine] = Set(files.keys)
+            let handWritten = files.filter { $0.key.hasSuffix("/First Note.html") }
+            XCTAssertEqual(handWritten.count, 1, "\(engine): \(files.keys.sorted())")
+            XCTAssertEqual(handWritten.values.first, "USER-WRITTEN", "\(engine): the hand-written file was overwritten")
+            let paths = try manifestPaths(in: output)
+            XCTAssertFalse(paths.contains { $0.hasSuffix("/First Note.html") },
+                           "\(engine): the manifest claims a file it did not create")
+            let copy = try XCTUnwrap(paths.first { $0.hasSuffix("/First Note (2).html") }, "\(engine): \(paths)")
+            XCTAssertTrue(files[copy]?.contains("ampersand") ?? false, "\(engine)")
+        }
+        XCTAssertEqual(after["app"], after["cli"], "app and CLI must leave the same files")
+    }
+
+    func test_sync_formatSwitchWithANarrowerSelectionKeepsUnselectedNotes() async throws {
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+
+        _ = try await syncViaApp(format: .markdown, db: db, to: appOut)
+        _ = try await syncViaCLI(format: .markdown, db: db, to: cliOut)
+        let before = (app: filesUnder(appOut), cli: filesUnder(cliOut))
+
+        // Only the Work folder's note is synced in the new format.
+        let workOnly = { (note: NotesNote) in note.title == "Work Note" }
+        let appVM = try await syncViaApp(format: .html, db: db, to: appOut, select: workOnly)
+        let cliResult = try await syncViaCLI(format: .html, db: db, to: cliOut, select: workOnly)
+        XCTAssertEqual(successfulNotes(appVM), 1)
+        XCTAssertEqual(cliResult.exported, 1)
+        XCTAssertEqual(cliResult.pruned, 0)
+        XCTAssertEqual(cliResult.formatChange?.reexportedNotes, 1)
+        XCTAssertEqual(cliResult.formatChange?.removedFiles, 1)
+
+        var after: [String: Set<String>] = [:]
+        for (engine, output, old) in [("app", appOut, before.app), ("cli", cliOut, before.cli)] {
+            let files = filesUnder(output)
+            after[engine] = Set(files.keys)
+            for (path, content) in old where path.hasSuffix(".md") && !path.hasSuffix("/Work Note.md") {
+                XCTAssertEqual(files[path], content, "\(engine): unselected note \(path) lost its old file")
+            }
+            XCTAssertFalse(files.keys.contains { $0.hasSuffix("/Work Note.md") }, "\(engine): \(files.keys.sorted())")
+            XCTAssertTrue(files.keys.contains { $0.hasSuffix("/Work Note.html") }, "\(engine): \(files.keys.sorted())")
+            let paths = try manifestPaths(in: output)
+            XCTAssertEqual(paths.filter { $0.hasSuffix(".md") }.count, 2, "\(engine): \(paths)")
+            XCTAssertEqual(paths.filter { $0.hasSuffix(".html") }.count, 1, "\(engine): \(paths)")
+        }
+        XCTAssertEqual(after["app"], after["cli"], "app and CLI must leave the same files")
+
+        // A later full sync in the new format catches up the notes left out.
+        _ = try await syncViaApp(format: .html, db: db, to: appOut)
+        let cliFull = try await syncViaCLI(format: .html, db: db, to: cliOut)
+        XCTAssertEqual(cliFull.exported, 2)
+        XCTAssertEqual(cliFull.formatChange?.previousFormat, nil, "the manifest is already HTML")
+        XCTAssertEqual(cliFull.formatChange?.reexportedNotes, 2)
+        for (engine, output) in [("app", appOut), ("cli", cliOut)] {
+            XCTAssertTrue(try manifestPaths(in: output).allSatisfy { $0.hasSuffix(".html") }, "\(engine)")
+            XCTAssertFalse(filesUnder(output).keys.contains { $0.hasSuffix(".md") }, "\(engine)")
+        }
+    }
+
+    func test_sync_legacyManifestThenNewFormatKeepsTheOldFiles() async throws {
+        // Locks in the documented upgrade behavior: an older build recorded no
+        // format, so its manifest is taken to be in the format of the first
+        // run that reads it. A switch on that run is not detected; nothing is
+        // exported or deleted, and the entries are recorded as that format.
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+
+        _ = try await syncViaApp(format: .markdown, db: db, to: appOut)
+        _ = try await syncViaCLI(format: .markdown, db: db, to: cliOut)
+        let before = (app: filesUnder(appOut), cli: filesUnder(cliOut))
+        try makeLegacyManifest(in: appOut)
+        try makeLegacyManifest(in: cliOut)
+
+        let appVM = try await syncViaApp(format: .html, db: db, to: appOut)
+        let cliResult = try await syncViaCLI(format: .html, db: db, to: cliOut)
+        XCTAssertEqual(successfulNotes(appVM), 0)
+        XCTAssertEqual(cliResult.exported, 0)
+        XCTAssertNil(cliResult.formatChange)
+        XCTAssertFalse(appVM.exportLog.contains { $0.contains("Format changed") }, "\(appVM.exportLog)")
+
+        for (engine, output, files) in [("app", appOut, before.app), ("cli", cliOut, before.cli)] {
+            let now = filesUnder(output)
+            for (path, content) in files where path.hasSuffix(".md") {
+                XCTAssertEqual(now[path], content, "\(engine): \(path) was changed or removed")
+            }
+            let json = try manifestJSON(in: output)
+            XCTAssertEqual(json["format"] as? String, "HTML", "\(engine)")
+            let entries = try XCTUnwrap(json["notes"] as? [String: [String: Any]])
+            XCTAssertTrue(entries.values.allSatisfy { $0["format"] as? String == "HTML" }, "\(engine)")
         }
     }
 

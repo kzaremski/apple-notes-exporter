@@ -279,7 +279,7 @@ notes-export export --output ~/backups/notes --format markdown --incremental --r
 notes-export sync-status --output ~/backups/notes
 ```
 
-The manifest records the format it was written in. Syncing into the same folder in another format re-exports every selected note and deletes their old-format files, but only files the manifest lists (with their attachment folders once empty); anything else in the folder is left alone, including the `index.html` folder pages an HTML sync writes. Notes outside the selection keep their old files until a sync covers them. Manifests from older versions carry no format and are taken to be in the format being synced.
+The manifest records the format it was written in. Syncing into the same folder in another format re-exports every selected note and deletes their old-format files, but only files the manifest lists (with their attachment folders once empty); anything else in the folder is left alone, including the `index.html` folder pages an HTML sync writes. Notes outside the selection keep their old files until a sync covers them. A sync never writes over a file the manifest did not create: a note whose name is already taken on disk gets a numbered name instead. The CLI's JSON result and the MCP tool result report a switch under `formatChange`, and the Shortcuts summary mentions it. Manifests from older versions carry no format and are taken to be in the format being synced, so switching formats on the first sync after upgrading is not detected: run that first sync in the old format.
 
 Apart from the format, incremental sync skips notes by modification date only, so changing the export options (for example DOCX font or size) does not re-export unchanged notes. Use `--reset-sync` after such a change.
 

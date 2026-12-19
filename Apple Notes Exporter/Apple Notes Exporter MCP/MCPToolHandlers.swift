@@ -639,7 +639,8 @@ enum MCPToolHandlers {
                 pruned: result.pruned,
                 outputDirectory: archiveURL.path,
                 format: result.format,
-                durationSeconds: result.durationSeconds
+                durationSeconds: result.durationSeconds,
+                formatChange: result.formatChange
             ))
         } catch let error as CLIError {
             if archiveURL != nil { try? FileManager.default.removeItem(at: workingURL) }

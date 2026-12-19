@@ -380,6 +380,7 @@ struct ExportNotesIntent: AppIntent {
             if result.skipped > 0 { summary += " \(result.skipped) unchanged." }
             if result.failed > 0 { summary += " \(result.failed) failed." }
             if result.pruned > 0 { summary += " \(result.pruned) removed (no longer in Notes)." }
+            if let change = result.formatChange { summary += " \(change.message)." }
             return .result(value: summary)
         } catch {
             if archiveURL != nil { try? FileManager.default.removeItem(at: workingURL) }

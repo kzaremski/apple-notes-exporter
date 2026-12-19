@@ -425,7 +425,8 @@ struct ExportCommand: AsyncParsableCommand {
                     pruned: result.pruned,
                     outputDirectory: archiveURL.path,
                     format: result.format,
-                    durationSeconds: result.durationSeconds
+                    durationSeconds: result.durationSeconds,
+                    formatChange: result.formatChange
                 )
             }
             CLIOutput.writeJSON(reported)

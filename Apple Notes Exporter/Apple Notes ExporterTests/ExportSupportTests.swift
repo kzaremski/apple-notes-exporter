@@ -820,6 +820,35 @@ final class ExportSupportTests: XCTestCase {
                        "links by UUID to an unchanged note must resolve to its existing file")
     }
 
+    func test_buildInternalLinkPathMap_doesNotTakeTheNameOfAFileOnDisk() throws {
+        // Regression: in a sync, names were checked only against the
+        // manifest, and the export writes to the pre-allocated name without
+        // checking the disk, so a file the manifest did not create (for
+        // example a hand-written one) was overwritten.
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account/Folder")
+        try writeFile("Account/Folder/Title.html", under: root)
+        let note = NotesNote(
+            id: "n", title: "Title", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+
+        for manifest in [nil, SyncManifest.empty(format: .html)] {
+            let map = buildInternalLinkPathMap(
+                allNotes: [note],
+                notesWithPaths: [(note: note, folderURL: folder)],
+                outputRoot: root,
+                format: .html,
+                addDatePrefix: false,
+                dateFormat: "yyyy-MM-dd",
+                existingManifest: manifest,
+                avoidFilesOnDisk: true
+            )
+            XCTAssertEqual(map["n"], "Account/Folder/Title (2).html", "manifest: \(String(describing: manifest))")
+        }
+    }
+
     func test_exportFilenameKey_ignoresCaseAndUnicodeNormalization() {
         XCTAssertEqual(exportFilenameKey("Art.md"), exportFilenameKey("art.md"))
         XCTAssertEqual(exportFilenameKey("Caf\u{00E9}.md"), exportFilenameKey("Cafe\u{0301}.md"))
@@ -2268,6 +2297,47 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(outcome.removedFileCount, 0)
         XCTAssertEqual(manifest.notes["a"]?.exportedPath, path, "entry is kept so the next sync retries")
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path))
+    }
+
+    func test_applySyncFormatChange_countsOnlyFilesThatWereOnDisk() throws {
+        // A listed file the user already deleted is not removed by this run,
+        // so the log must not count it.
+        let root = try makeTempDirectory()
+        try writeFile("iCloud/Notes/A.md", under: root)
+        var manifest = SyncManifest(lastSync: syncedDate, notes: [
+            "a": formatEntry("iCloud/Notes/A.md", attachments: ["iCloud/Notes/A (Attachments)/gone.png"], format: "MD"),
+            "b": formatEntry("iCloud/Notes/B.md", format: "MD"),
+        ], format: "MD")
+
+        let outcome = applySyncFormatChange(
+            manifest: &manifest, selected: [syncedNote("a"), syncedNote("b")], format: .html, outputRoot: root
+        )
+
+        XCTAssertEqual(outcome.reexportedNoteIds, ["a", "b"], "a note whose files are already gone is still re-exported")
+        XCTAssertEqual(outcome.removedFileCount, 1)
+        XCTAssertEqual(
+            outcome.report(newFormat: .html),
+            SyncFormatChangeReport(
+                previousFormat: "MD", newFormat: "HTML", reexportedNotes: 2, removedFiles: 1, notRemoved: [],
+                message: "Format changed from MD to HTML: re-exporting 2 note(s) and removing 1 old file(s)"
+            )
+        )
+    }
+
+    func test_syncFormatChangeReport_isNilWhenNothingChangedAndListsFailures() throws {
+        XCTAssertNil(SyncFormatChangeOutcome().report(newFormat: .html))
+
+        let root = try makeTempDirectory()
+        let path = "iCloud/Locked/A.md"
+        try writeFile(path, under: root)
+        try makeUndeletable(root.appendingPathComponent("iCloud/Locked"))
+        var manifest = SyncManifest(lastSync: syncedDate, notes: ["a": formatEntry(path, format: "MD")], format: "MD")
+        let outcome = applySyncFormatChange(manifest: &manifest, selected: [syncedNote("a")], format: .html, outputRoot: root)
+
+        let report = try XCTUnwrap(outcome.report(newFormat: .html))
+        XCTAssertEqual(report.notRemoved, [path])
+        XCTAssertEqual(report.reexportedNotes, 0)
+        XCTAssertEqual(report.removedFiles, 0)
     }
 
     // MARK: - HEIC to JPEG

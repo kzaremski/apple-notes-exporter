@@ -392,6 +392,22 @@ func pruneDeletedExports(
     return outcome
 }
 
+/// A sync format switch as reported in `CLIExportEngine.ExportResult`.
+struct SyncFormatChangeReport: Encodable, Equatable {
+    /// Raw `ExportFormat` the folder was last synced in; nil when the manifest
+    /// recorded none but some entries were still in another format.
+    let previousFormat: String?
+    let newFormat: String
+    /// Selected notes whose old files were removed so they are written again.
+    let reexportedNotes: Int
+    /// Old-format files (notes plus attachments) removed from disk.
+    let removedFiles: Int
+    /// Old-format files that could not be removed; their notes were skipped.
+    let notRemoved: [String]
+    /// The same line the app and the CLI log.
+    let message: String
+}
+
 /// What switching a sync folder to another format did before the export.
 struct SyncFormatChangeOutcome {
     /// The format the manifest recorded before this run, when it differs
@@ -409,6 +425,23 @@ struct SyncFormatChangeOutcome {
     var failed: [(noteId: String, paths: [String])] = []
 
     var skippedNoteIds: Set<String> { Set(failed.map(\.noteId)) }
+
+    /// What the CLI's JSON, the MCP tool result and the Shortcuts summary
+    /// report, so a caller that never sees the log still learns that old
+    /// files were removed. nil when the run changed nothing.
+    func report(newFormat: ExportFormat) -> SyncFormatChangeReport? {
+        let message = logMessage(newFormat: newFormat)
+            ?? (failed.isEmpty ? nil : "Could not remove the old-format files of \(failed.count) note(s)")
+        guard let message else { return nil }
+        return SyncFormatChangeReport(
+            previousFormat: previousFormat,
+            newFormat: newFormat.rawValue,
+            reexportedNotes: reexportedNoteIds.count,
+            removedFiles: removedFileCount,
+            notRemoved: failed.flatMap(\.paths),
+            message: message
+        )
+    }
 
     /// The line both front ends log, or nil when nothing changed.
     func logMessage(newFormat: ExportFormat) -> String? {
@@ -447,11 +480,18 @@ func applySyncFormatChange(
     if let previous = manifest.adoptFormat(format), previous != format.rawValue {
         outcome.previousFormat = previous
     }
+    let fm = FileManager.default
     for note in notes {
         guard let entry = manifest.notes[note.id], manifest.isStale(entry) else { continue }
-        let listed = 1 + entry.attachmentPaths.count
+        // Count only files that were on disk to begin with: the deletion
+        // treats an already missing file as deleted, but it was not removed
+        // by this run and must not inflate the count the log reports.
+        // attributesOfItem does not follow symlinks, matching the deletion.
+        let present = ([entry.exportedPath] + entry.attachmentPaths).filter {
+            (try? fm.attributesOfItem(atPath: outputRoot.appendingPathComponent($0).path)) != nil
+        }
         let stillThere = deleteExportedNoteFiles(outputRoot: outputRoot, entry: entry)
-        outcome.removedFileCount += listed - stillThere.count
+        outcome.removedFileCount += present.count - stillThere.count
         if stillThere.isEmpty {
             manifest.notes.removeValue(forKey: note.id)
             outcome.reexportedNoteIds.insert(note.id)
@@ -495,6 +535,11 @@ actor ExportProgressTracker {
 /// `existingManifest` must be the manifest the export writes against (after
 /// any path healing), so that its recorded paths are both reused and reserved.
 ///
+/// `avoidFilesOnDisk` is set for incremental sync, which promises never to
+/// replace a file its manifest did not create: a name already on disk is then
+/// taken too. Plain exports leave it off and keep writing over a file of the
+/// same name, as they have since this pre-allocation was added.
+///
 /// Output filenames match what exportNote will produce later, so we can rewrite
 /// applenotes:note/UUID links to real file paths before the notes are rendered.
 func buildInternalLinkPathMap(
@@ -504,7 +549,8 @@ func buildInternalLinkPathMap(
     format: ExportFormat,
     addDatePrefix: Bool,
     dateFormat: String,
-    existingManifest: SyncManifest?
+    existingManifest: SyncManifest?,
+    avoidFilesOnDisk: Bool = false
 ) -> [String: String] {
     var map: [String: String] = [:]
     var reservedByFolder: [String: Set<String>] = [:]
@@ -558,9 +604,21 @@ func buildInternalLinkPathMap(
             used.insert(exportFilenameKey("index.html"))
         }
 
+        // In a sync, a file already on disk that no manifest entry accounts
+        // for is not ours to overwrite: a hand-written file, or one a format
+        // switch would otherwise collide with (a re-exported note's old file
+        // was removed, so its name is free). The export writes to this name
+        // without checking the disk again, so the check has to happen here.
+        // Files the manifest lists are already in `used`.
+        func taken(_ name: String) -> Bool {
+            if used.contains(exportFilenameKey(name)) { return true }
+            return avoidFilesOnDisk
+                && FileManager.default.fileExists(atPath: folderURL.appendingPathComponent(name).path)
+        }
+
         var filename = "\(baseName).\(format.fileExtension)"
         var counter = 2
-        while used.contains(exportFilenameKey(filename)) && counter <= 10000 {
+        while taken(filename) && counter <= 10000 {
             filename = "\(baseName) (\(counter)).\(format.fileExtension)"
             counter += 1
         }
