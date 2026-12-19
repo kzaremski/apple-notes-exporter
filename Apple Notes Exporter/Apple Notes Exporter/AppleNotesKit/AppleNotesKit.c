@@ -875,6 +875,43 @@ static sqlite3 *_open_readonly(const char *path)
     return handle;
 }
 
+/* Remove a snapshot directory made by _open_consistent_snapshot: the copy,
+ * the -wal, -shm and -journal files SQLite keeps next to it, then the
+ * directory itself. macOS's SQLite leaves an empty -wal and the -shm behind
+ * even after a clean sqlite3_close on a WAL-mode database (the backup copies
+ * the live NoteStore's WAL header flag), so unlinking only the copy left the
+ * directory non-empty and rmdir failed. Call only once the snapshot
+ * connection is closed. */
+static void _remove_snapshot_dir(const char *dir)
+{
+    static const char *const names[] = {
+        "NoteStore.sqlite",
+        "NoteStore.sqlite-wal",
+        "NoteStore.sqlite-shm",
+        "NoteStore.sqlite-journal",
+    };
+    char path[ANE_BUF_PATH];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        unlink(path);
+    }
+    rmdir(dir);
+}
+
+/* Close a connection for certain. sqlite3_close returns SQLITE_BUSY and
+ * leaves the connection open while any statement is unfinalized, which
+ * would keep the snapshot's files in use; finalize stragglers and retry. */
+static void _close_connection(sqlite3 *handle)
+{
+    if (!handle) return;
+    if (sqlite3_close(handle) == SQLITE_BUSY) {
+        sqlite3_stmt *stmt;
+        while ((stmt = sqlite3_next_stmt(handle, NULL)) != NULL)
+            sqlite3_finalize(stmt);
+        sqlite3_close_v2(handle);
+    }
+}
+
 /* Copy live NoteStore (including WAL) into a temp file via sqlite3_backup.
  * Notes.app holds the live DB open; reading a snapshot avoids torn pages
  * and SQLITE_BUSY during export. Falls back to the live handle on failure. */
@@ -901,16 +938,15 @@ static sqlite3 *_open_consistent_snapshot(const char *live_path,
     sqlite3 *snap = NULL;
     int snap_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
     if (sqlite3_open_v2(snap_path, &snap, snap_flags, NULL) != SQLITE_OK) {
-        if (snap) sqlite3_close(snap);
-        rmdir(dir_tmpl);
+        _close_connection(snap);
+        _remove_snapshot_dir(dir_tmpl);
         return live;
     }
 
     sqlite3_backup *backup = sqlite3_backup_init(snap, "main", live, "main");
     if (!backup) {
-        sqlite3_close(snap);
-        unlink(snap_path);
-        rmdir(dir_tmpl);
+        _close_connection(snap);
+        _remove_snapshot_dir(dir_tmpl);
         return live;
     }
 
@@ -928,9 +964,8 @@ static sqlite3 *_open_consistent_snapshot(const char *live_path,
     sqlite3_close(live);
 
     if (rc != SQLITE_DONE) {
-        sqlite3_close(snap);
-        unlink(snap_path);
-        rmdir(dir_tmpl);
+        _close_connection(snap);
+        _remove_snapshot_dir(dir_tmpl);
         return _open_readonly(live_path);
     }
 
@@ -942,13 +977,13 @@ static sqlite3 *_open_consistent_snapshot(const char *live_path,
 static void _remove_snapshot(char *snapshot_path)
 {
     if (!snapshot_path) return;
-    unlink(snapshot_path);
     /* parent dir is .../ane-notestore-XXXXXX */
     char *slash = strrchr(snapshot_path, '/');
     if (slash) {
         *slash = '\0';
-        rmdir(snapshot_path);
-        *slash = '/';
+        _remove_snapshot_dir(snapshot_path);
+    } else {
+        unlink(snapshot_path);
     }
     free(snapshot_path);
 }
@@ -1006,8 +1041,8 @@ void ane_close(ane_db *db)
     _att_map_free(&db->att_cache);
     _folder_cache_free(&db->folder_cache);
 
-    if (db->sqlite)
-        sqlite3_close(db->sqlite);
+    _close_connection(db->sqlite);
+    db->sqlite = NULL;
 
     _remove_snapshot(db->snapshot_path);
 
