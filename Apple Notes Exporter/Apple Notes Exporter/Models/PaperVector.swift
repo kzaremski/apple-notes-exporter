@@ -67,7 +67,9 @@ enum PaperProto {
         case fixed64(UInt64)
 
         var bytesValue: Data? { if case .bytes(let d) = self { return d }; return nil }
-        var intValue: Int? { if case .varint(let v) = self { return Int(v) }; return nil }
+        /// Nil for anything but a varint, and for a varint too large for
+        /// `Int`: protobuf allows the full 64 bits, `Int(_:)` would trap.
+        var intValue: Int? { if case .varint(let v) = self { return Int(exactly: v) }; return nil }
 
         var floatValue: Float? {
             if case .fixed32(let v) = self { return Float(bitPattern: v) }
@@ -87,13 +89,17 @@ enum PaperProto {
 
     /// Decode one varint. Returns nil rather than trapping: these blobs come
     /// off disk and a truncated one must not take the export down.
+    /// A varint longer than ten bytes, or whose tenth byte carries more than
+    /// the one bit a UInt64 has left, is malformed and also yields nil.
     static func varint(_ data: Data, _ index: inout Int) -> UInt64? {
         var result: UInt64 = 0
         var shift: UInt64 = 0
-        while index < data.count {
+        while index >= 0, index < data.count {
             let byte = data[data.startIndex + index]
             index += 1
-            result |= UInt64(byte & 0x7f) << shift
+            let payload = UInt64(byte & 0x7f)
+            if shift == 63, payload > 1 { return nil }
+            result |= payload << shift
             if byte & 0x80 == 0 { return result }
             shift += 7
             if shift > 63 { return nil }
@@ -117,17 +123,20 @@ enum PaperProto {
                 guard let v = varint(data, &i) else { return out }
                 out.append(Field(number: number, value: .varint(v)))
             case 1:
-                guard i + 8 <= data.count else { return out }
-                out.append(Field(number: number, value: .fixed64(data.littleEndianUInt64(at: i))))
+                guard let v = data.littleEndianUInt64(at: i) else { return out }
+                out.append(Field(number: number, value: .fixed64(v)))
                 i += 8
             case 2:
-                guard let length = varint(data, &i), i + Int(length) <= data.count else { return out }
-                let sub = data.subdata(in: data.index(data.startIndex, offsetBy: i) ..< data.index(data.startIndex, offsetBy: i + Int(length)))
-                out.append(Field(number: number, value: .bytes(sub)))
-                i += Int(length)
+                // The length is untrusted: it can exceed `Int` or the bytes
+                // left, and adding it to `i` unchecked could overflow.
+                guard let raw = varint(data, &i), let length = Int(exactly: raw),
+                      length <= data.count - i else { return out }
+                let start = data.index(data.startIndex, offsetBy: i)
+                out.append(Field(number: number, value: .bytes(data.subdata(in: start ..< start + length))))
+                i += length
             case 5:
-                guard i + 4 <= data.count else { return out }
-                out.append(Field(number: number, value: .fixed32(data.littleEndianUInt32(at: i))))
+                guard let v = data.littleEndianUInt32(at: i) else { return out }
+                out.append(Field(number: number, value: .fixed32(v)))
                 i += 4
             default:
                 return out
@@ -157,13 +166,21 @@ enum PaperProto {
 }
 
 private extension Data {
-    func littleEndianUInt32(at offset: Int) -> UInt32 {
+    /// Whether `width` bytes starting at `offset` lie inside the data. Written
+    /// so that no untrusted offset can overflow while being checked.
+    func contains(offset: Int, width: Int) -> Bool {
+        offset >= 0 && width >= 0 && width <= count && offset <= count - width
+    }
+
+    func littleEndianUInt32(at offset: Int) -> UInt32? {
+        guard contains(offset: offset, width: 4) else { return nil }
         var v: UInt32 = 0
         for k in (0..<4).reversed() { v = (v << 8) | UInt32(self[self.startIndex + offset + k]) }
         return v
     }
 
-    func littleEndianUInt64(at offset: Int) -> UInt64 {
+    func littleEndianUInt64(at offset: Int) -> UInt64? {
+        guard contains(offset: offset, width: 8) else { return nil }
         var v: UInt64 = 0
         for k in (0..<8).reversed() { v = (v << 8) | UInt64(self[self.startIndex + offset + k]) }
         return v
@@ -181,8 +198,8 @@ private extension Data {
         }
     }
 
-    func littleEndianFloat(at offset: Int) -> Float {
-        Float(bitPattern: littleEndianUInt32(at: offset))
+    func littleEndianFloat(at offset: Int) -> Float? {
+        littleEndianUInt32(at: offset).map(Float.init(bitPattern:))
     }
 }
 
@@ -388,14 +405,16 @@ final class PaperBundleReader {
     /// stripped so callers see the protobuf directly.
     private func object(_ id: Data) -> Data? {
         if let hit = cache[id] { return hit }
-        guard let db else { return nil }
+        // The root id comes out of the context row at whatever length it
+        // claims, so the bind length is converted checked.
+        guard let db, let idLength = Int32(exactly: id.count) else { return nil }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT Data FROM Reference WHERE Id = ?", -1, &statement, nil) == SQLITE_OK else {
             return nil
         }
         defer { sqlite3_finalize(statement) }
         _ = id.withUnsafeBytes { buffer in
-            sqlite3_bind_blob(statement, 1, buffer.baseAddress, Int32(id.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_bind_blob(statement, 1, buffer.baseAddress, idLength, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         }
         guard sqlite3_step(statement) == SQLITE_ROW,
               let blob = sqlite3_column_blob(statement, 0) else { return nil }
@@ -498,10 +517,21 @@ final class PaperBundleReader {
         }
     }
 
+    /// Largest canvas coordinate, pen width or rect component accepted, in
+    /// points. Notes never writes anything near it (a canvas is under a
+    /// thousand points wide and grows by screenfuls), but a crafted bundle can
+    /// hold any float, and values past this would overflow the renderer's
+    /// page and sample counts. Ink beyond it is treated as malformed.
+    static let maximumCoordinate = 10_000_000.0
+
+    static func isPlausible(_ value: Double) -> Bool {
+        value.isFinite && abs(value) <= maximumCoordinate
+    }
+
     private static func rect(_ value: Data) -> CGRect? {
         guard let packed = PaperProto.firstBytes(PaperProto.fields(value), 4) else { return nil }
         let d = packed.bigEndianDoubles()
-        guard d.count == 4, d.allSatisfy({ $0.isFinite }) else { return nil }
+        guard d.count == 4, d.allSatisfy(isPlausible) else { return nil }
         return CGRect(x: d[0], y: d[1], width: d[2], height: d[3])
     }
 
@@ -598,7 +628,13 @@ final class PaperBundleReader {
             }
         }
         guard !points.isEmpty else { return nil }
-        return PaperStroke(points: points, color: color, inkIdentifier: inkIdentifier, transform: transform)
+        let stroke = PaperStroke(points: points, color: color, inkIdentifier: inkIdentifier, transform: transform)
+        // Check where the stroke lands, not just what was stored: a finite
+        // point and a finite transform can still multiply out to infinity.
+        guard stroke.transformedPoints.allSatisfy({
+            Self.isPlausible($0.x) && Self.isPlausible($0.y) && Self.isPlausible($0.width)
+        }) else { return nil }
+        return stroke
     }
 
     /// Per-point attributes of a stroke path.
@@ -657,24 +693,33 @@ final class PaperBundleReader {
         let constants = PaperProto.firstBytes(fields, 6) ?? Data()
 
         let (perPoint, constant, stride) = Self.layout(mask: mask, constantMask: constantMask)
-        guard stride > 0, blob.count == stride * count,
-              let locationOffset = perPoint[PointAttribute.location] else { return nil }
+        // The count is untrusted: stride times count can overflow `Int`, and
+        // must match the blob exactly before any point is read from it.
+        let (expectedLength, overflow) = stride.multipliedReportingOverflow(by: count)
+        guard stride > 0, !overflow, blob.count == expectedLength,
+              let locationOffset = perPoint[PointAttribute.location],
+              locationOffset + 8 <= stride else { return nil }
 
         var constantWidth: Double?
-        if let offset = constant[PointAttribute.size], offset + 4 <= constants.count {
-            let value = Double(constants.littleEndianFloat(at: offset))
+        if let offset = constant[PointAttribute.size], let raw = constants.littleEndianFloat(at: offset) {
+            let value = Double(raw)
             if value.isFinite, value > 0.01, value < 500 { constantWidth = value }
         }
 
         var points: [PaperStrokePoint] = []
         points.reserveCapacity(count)
         for i in 0 ..< count {
+            // In bounds by the length check above; the reads still return nil
+            // rather than trap should that ever stop being true.
             let base = i * stride
-            let x = Double(blob.littleEndianFloat(at: base + locationOffset))
-            let y = Double(blob.littleEndianFloat(at: base + locationOffset + 4))
+            guard let rawX = blob.littleEndianFloat(at: base + locationOffset),
+                  let rawY = blob.littleEndianFloat(at: base + locationOffset + 4) else { return nil }
+            let x = Double(rawX)
+            let y = Double(rawY)
             let width: Double
             if let sizeOffset = perPoint[PointAttribute.size] {
-                width = Double(blob.littleEndianFloat(at: base + sizeOffset))
+                guard let raw = blob.littleEndianFloat(at: base + sizeOffset) else { return nil }
+                width = Double(raw)
             } else {
                 width = constantWidth ?? 0
             }

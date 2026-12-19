@@ -20,6 +20,7 @@
 
 import XCTest
 import CoreGraphics
+import SQLite3
 @testable import Apple_Notes_Exporter
 
 final class PaperVectorTests: XCTestCase {
@@ -363,6 +364,203 @@ final class PaperVectorTests: XCTestCase {
         String(data: try JSONEncoder().encode(value), encoding: .utf8) ?? "{}"
     }
 
+    // MARK: - Malformed input: protobuf primitives
+    //
+    // Notes never writes any of this, but the bundle is a file on disk and a
+    // crafted one must make the reader give up on that canvas, not trap.
+
+    func test_varint_rejectsMoreThanTenBytes() {
+        let data = Data(repeating: 0xff, count: 11) + Data([0x01])
+        var index = 0
+        XCTAssertNil(PaperProto.varint(data, &index))
+    }
+
+    func test_varint_rejectsATenthByteThatOverflowsUInt64() {
+        // Nine continuation bytes leave exactly one bit for the tenth.
+        var index = 0
+        XCTAssertNil(PaperProto.varint(Data(repeating: 0xff, count: 9) + Data([0x02]), &index))
+        index = 0
+        XCTAssertEqual(PaperProto.varint(Data(repeating: 0xff, count: 9) + Data([0x01]), &index), UInt64.max)
+    }
+
+    func test_varint_returnsNilWhenTruncated() {
+        var index = 0
+        XCTAssertNil(PaperProto.varint(Data([0x80, 0x80]), &index))
+        index = 0
+        XCTAssertNil(PaperProto.varint(Data(), &index))
+    }
+
+    func test_intValue_isNilForAVarintTooLargeForInt() {
+        // Int(UInt64) traps above Int.max.
+        XCTAssertNil(PaperProto.Value.varint(UInt64(Int.max) + 1).intValue)
+        XCTAssertNil(PaperProto.Value.varint(.max).intValue)
+        XCTAssertEqual(PaperProto.Value.varint(UInt64(Int.max)).intValue, .max)
+    }
+
+    func test_fields_stopsAtALengthLongerThanTheData() {
+        // f1 = 7, then f2 claims 100 bytes but carries 3.
+        let data = Proto.varintField(1, 7) + Data([0x12, 100, 1, 2, 3])
+        let fields = PaperProto.fields(data)
+        XCTAssertEqual(fields.count, 1)
+        XCTAssertEqual(fields.first?.value.intValue, 7)
+    }
+
+    func test_fields_stopsAtALengthThatOverflowsInt() {
+        // A length of UInt64.max: converting it with Int(_:) traps, and so
+        // does adding Int.max to the cursor.
+        for length in [UInt64.max, UInt64(Int.max), UInt64(Int.max) - 1] {
+            let data = Data([0x12]) + Proto.varint(length) + Data([1, 2, 3])
+            XCTAssertTrue(PaperProto.fields(data).isEmpty, "length \(length)")
+        }
+    }
+
+    func test_fields_stopsAtATruncatedFixedWidthValue() {
+        XCTAssertTrue(PaperProto.fields(Data([0x09, 1, 2, 3])).isEmpty)       // fixed64, 3 of 8 bytes
+        XCTAssertTrue(PaperProto.fields(Data([0x0d, 1, 2])).isEmpty)          // fixed32, 2 of 4 bytes
+        XCTAssertTrue(PaperProto.fields(Data([0x08])).isEmpty)                // varint key, no value
+        XCTAssertTrue(PaperProto.fields(Data([0x0b, 0x00])).isEmpty)          // wire type 3
+    }
+
+    func test_fields_readsASliceThatDoesNotStartAtZero() {
+        let whole = Data([0xaa, 0xbb]) + Proto.bytesField(2, Data([9, 8, 7])) + Proto.varintField(3, 5)
+        let slice = whole[2...]
+        let fields = PaperProto.fields(slice)
+        XCTAssertEqual(fields.count, 2)
+        XCTAssertEqual(fields[0].value.bytesValue, Data([9, 8, 7]))
+        XCTAssertEqual(fields[1].value.intValue, 5)
+    }
+
+    // MARK: - Malformed input: whole bundles
+
+    func test_bundle_wellFormedMinimalStrokeDecodes() throws {
+        let bundle = try PaperFixture(path: .points([(10, 20), (30, 40)], constantWidth: 2.5)).write()
+        defer { bundle.remove() }
+
+        let document = try PaperBundleReader(bundleURL: bundle.url).read()
+        XCTAssertEqual(document.bounds, CGRect(x: 0, y: 0, width: 768, height: 1024))
+        XCTAssertEqual(document.strokes.count, 1)
+        let points = try XCTUnwrap(document.strokes.first?.points)
+        XCTAssertEqual(points.count, 2)
+        XCTAssertEqual(points[0].x, 10); XCTAssertEqual(points[0].y, 20)
+        XCTAssertEqual(points[1].x, 30); XCTAssertEqual(points[1].y, 40)
+        XCTAssertEqual(points[0].width, 2.5)
+
+        // And the reader's output renders.
+        let url = renderURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(try PaperVectorPDF.write(document, to: url, title: "Minimal"), 1)
+    }
+
+    func test_bundle_hugeStrideTimesCountSkipsTheStroke() throws {
+        // stride 8 times this count overflows Int.
+        let count = UInt64(Int.max / 8 + 1)
+        let bundle = try PaperFixture(path: .raw(count: count, mask: 1, blob: Data(repeating: 0, count: 16))).write()
+        defer { bundle.remove() }
+        let document = try PaperBundleReader(bundleURL: bundle.url).read()
+        XCTAssertTrue(document.strokes.isEmpty)
+        XCTAssertTrue(document.isEmpty, "an empty result is what sends the export to the regular PDF")
+    }
+
+    func test_bundle_countTooLargeForIntSkipsTheStroke() throws {
+        let bundle = try PaperFixture(path: .raw(count: .max, mask: 1, blob: Data(repeating: 0, count: 16))).write()
+        defer { bundle.remove() }
+        XCTAssertTrue(try PaperBundleReader(bundleURL: bundle.url).read().strokes.isEmpty)
+    }
+
+    func test_bundle_maskTooLargeForIntSkipsTheStroke() throws {
+        let bundle = try PaperFixture(path: .raw(count: 2, mask: .max, blob: Data(repeating: 0, count: 16))).write()
+        defer { bundle.remove() }
+        XCTAssertTrue(try PaperBundleReader(bundleURL: bundle.url).read().strokes.isEmpty)
+    }
+
+    func test_bundle_blobShorterThanTheCountSkipsTheStroke() throws {
+        let bundle = try PaperFixture(path: .raw(count: 3, mask: 1, blob: Data(repeating: 0, count: 16))).write()
+        defer { bundle.remove() }
+        XCTAssertTrue(try PaperBundleReader(bundleURL: bundle.url).read().strokes.isEmpty)
+    }
+
+    func test_bundle_pathLengthLongerThanTheDataSkipsTheStroke() throws {
+        // The blob field claims 1000 bytes and carries 16.
+        let body = Proto.varintField(3, 2) + Proto.varintField(4, 1)
+            + Data([0x3a]) + Proto.varint(1000) + Data(repeating: 0, count: 16)
+        let bundle = try PaperFixture(path: .body(body)).write()
+        defer { bundle.remove() }
+        XCTAssertTrue(try PaperBundleReader(bundleURL: bundle.url).read().strokes.isEmpty)
+    }
+
+    func test_bundle_truncatedRootThrows() throws {
+        var fixture = PaperFixture(path: .points([(10, 20), (30, 40)], constantWidth: 2.5))
+        fixture.truncateRoot = true
+        let bundle = try fixture.write()
+        defer { bundle.remove() }
+        XCTAssertThrowsError(try PaperBundleReader(bundleURL: bundle.url).read())
+    }
+
+    func test_bundle_coordinatesPastTheCanvasLimitSkipTheStroke() throws {
+        // Finite floats, but far enough out to overflow the renderer.
+        let bundle = try PaperFixture(path: .points([(1e30, 0), (2e30, 0)], constantWidth: 2)).write()
+        defer { bundle.remove() }
+        XCTAssertTrue(try PaperBundleReader(bundleURL: bundle.url).read().strokes.isEmpty)
+    }
+
+    func test_bundle_transformThatOverflowsSkipsTheStroke() throws {
+        // Every stored value is finite; the product is not.
+        var fixture = PaperFixture(path: .points([(10, 20), (30, 40)], constantWidth: 2))
+        fixture.transform = [1e300, 0, 0, 1e300, 0, 0]
+        let bundle = try fixture.write()
+        defer { bundle.remove() }
+        XCTAssertTrue(try PaperBundleReader(bundleURL: bundle.url).read().strokes.isEmpty)
+
+        var sane = PaperFixture(path: .points([(10, 20), (30, 40)], constantWidth: 2))
+        sane.transform = [1, 0, 0, 1, 5, 7]
+        let saneBundle = try sane.write()
+        defer { saneBundle.remove() }
+        let stroke = try XCTUnwrap(try PaperBundleReader(bundleURL: saneBundle.url).read().strokes.first)
+        XCTAssertEqual(stroke.transformedPoints[0].x, 15)
+        XCTAssertEqual(stroke.transformedPoints[0].y, 27)
+    }
+
+    func test_bundle_implausibleCanvasBoundsFallBackToZero() throws {
+        var fixture = PaperFixture(path: .points([(10, 20), (30, 40)], constantWidth: 2))
+        fixture.bounds = [0, 0, 768, 1e300]
+        let bundle = try fixture.write()
+        defer { bundle.remove() }
+        let document = try PaperBundleReader(bundleURL: bundle.url).read()
+        XCTAssertEqual(document.bounds, .zero)
+        XCTAssertEqual(document.strokes.count, 1)
+    }
+
+    // MARK: - Malformed input: renderer
+
+    func test_clampedInt_neverTraps() {
+        XCTAssertEqual(PaperVectorPDF.clampedInt(.nan, in: 2 ... 24), 2)
+        XCTAssertEqual(PaperVectorPDF.clampedInt(.infinity, in: 2 ... 24), 24)
+        XCTAssertEqual(PaperVectorPDF.clampedInt(-.infinity, in: 2 ... 24), 2)
+        XCTAssertEqual(PaperVectorPDF.clampedInt(1e300, in: 0 ... 9), 9)
+        XCTAssertEqual(PaperVectorPDF.clampedInt(5.9, in: 0 ... 9), 5)
+    }
+
+    func test_write_survivesCoordinatesTheReaderWouldReject() throws {
+        // A document built without the reader's checks: the sample and band
+        // counts used to come from Int(Double) on these and trap. A narrow,
+        // very tall stroke cropped to content asks for ~1e28 bands.
+        let far = PaperStroke(points: [PaperStrokePoint(x: 0, y: 0, width: 2),
+                                       PaperStrokePoint(x: 0, y: 1e30, width: 2)],
+                              color: (0, 0, 0, 1), inkIdentifier: nil, transform: .identity)
+        let document = PaperDocument(bounds: CGRect(x: 0, y: 0, width: 768, height: 1024),
+                                     strokes: [far], images: [])
+        var banded = PaperVectorPDFOptions.default
+        banded.breakAtWhitespace = false
+        banded.cropToContent = true
+        for options in [PaperVectorPDFOptions.default, banded] {
+            let url = renderURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let pages = try PaperVectorPDF.write(document, to: url, title: "Far", options: options)
+            XCTAssertGreaterThanOrEqual(pages, 1)
+            XCTAssertLessThanOrEqual(pages, PaperVectorPDF.maximumBandCount)
+        }
+    }
+
     // MARK: - Helpers
 
     /// Count `f` (fill) operators in a page's content stream. Each stroke is
@@ -380,5 +578,171 @@ final class PaperVectorTests: XCTestCase {
         }
         CGPDFOperatorTableRelease(table)
         return count
+    }
+}
+
+// MARK: - Crafted bundle fixture
+
+/// Protobuf encoding, the inverse of `PaperProto`, for building test records.
+private enum Proto {
+    static func varint(_ value: UInt64) -> Data {
+        var v = value
+        var out = Data()
+        repeat {
+            var byte = UInt8(v & 0x7f)
+            v >>= 7
+            if v != 0 { byte |= 0x80 }
+            out.append(byte)
+        } while v != 0
+        return out
+    }
+
+    static func varintField(_ number: UInt64, _ value: UInt64) -> Data {
+        varint(number << 3) + varint(value)
+    }
+
+    static func bytesField(_ number: UInt64, _ value: Data) -> Data {
+        varint(number << 3 | 2) + varint(UInt64(value.count)) + value
+    }
+
+    static func littleEndianFloats(_ values: [Float]) -> Data {
+        var out = Data()
+        for v in values { withUnsafeBytes(of: v.bitPattern.littleEndian) { out.append(contentsOf: $0) } }
+        return out
+    }
+
+    static func bigEndianDoubles(_ values: [Double]) -> Data {
+        var out = Data()
+        for v in values { withUnsafeBytes(of: v.bitPattern.bigEndian) { out.append(contentsOf: $0) } }
+        return out
+    }
+}
+
+/// A one-stroke paper bundle laid out the way `PaperBundleReader` documents
+/// the Coherence store: context row, root record, drawing, ordered-set entry,
+/// stroke properties, optional ink record, and the point path.
+private struct PaperFixture {
+    enum Path {
+        /// Location per point, size constant.
+        case points([(Double, Double)], constantWidth: Float)
+        /// Count, mask and blob exactly as given.
+        case raw(count: UInt64, mask: UInt64, blob: Data)
+        /// The path body bytes as given.
+        case body(Data)
+    }
+
+    var path: Path
+    var bounds: [Double] = [0, 0, 768, 1024]
+    var transform: [Double]?
+    var truncateRoot = false
+
+    init(path: Path) { self.path = path }
+
+    struct Written {
+        let url: URL
+        func remove() { try? FileManager.default.removeItem(at: url) }
+    }
+
+    private static func id(_ n: UInt8) -> Data { Data([0x02] + [UInt8](repeating: 0, count: 15) + [n]) }
+    private static func reference(_ id: Data) -> Data { Data([0x12, 0x11]) + id }
+
+    /// `crdt` + version, then `{ f1: { f4: body }, f6: dictionary }`.
+    private static func record(_ properties: [(name: String, entry: Data)]) -> Data {
+        var body = Proto.bytesField(1, Data((0 ..< properties.count).map { UInt8($0) }))
+        var dictionary = Data()
+        for property in properties {
+            body += Proto.bytesField(2, property.entry)
+            dictionary += Proto.bytesField(2, Data(property.name.utf8))
+        }
+        let payload = Proto.bytesField(1, Proto.bytesField(4, body)) + Proto.bytesField(6, dictionary)
+        return Data("crdt".utf8) + Data([0, 0, 0, 1]) + payload
+    }
+
+    private static func property(_ value: Data) -> Data {
+        Proto.bytesField(1, Proto.varintField(1, 1) + Proto.bytesField(2, value))
+    }
+
+    private static func orderedSet(_ ids: [Data]) -> Data {
+        var items = Data()
+        for id in ids { items += Proto.bytesField(4, Proto.bytesField(1, reference(id))) }
+        return Proto.bytesField(9, Proto.bytesField(1, items))
+    }
+
+    private func pathBody() -> Data {
+        switch path {
+        case .points(let points, let width):
+            let floats = points.flatMap { [Float($0.0), Float($0.1)] }
+            return Proto.varintField(3, UInt64(points.count))
+                + Proto.varintField(4, 1)                       // location varies
+                + Proto.varintField(5, 4)                       // size is constant
+                + Proto.bytesField(6, Proto.littleEndianFloats([width]))
+                + Proto.bytesField(7, Proto.littleEndianFloats(floats))
+        case .raw(let count, let mask, let blob):
+            return Proto.varintField(3, count) + Proto.varintField(4, mask) + Proto.bytesField(7, blob)
+        case .body(let body):
+            return body
+        }
+    }
+
+    func rows() -> [(Data, Data)] {
+        let rootID = Self.id(1), drawingID = Self.id(2), entryID = Self.id(3)
+        let propertiesID = Self.id(4), pathID = Self.id(5), inkID = Self.id(6)
+
+        let context = Proto.bytesField(3, Proto.bytesField(5, Proto.bytesField(2, rootID)))
+        var root = Self.record([
+            ("bounds", Self.property(Proto.bytesField(4, Proto.bigEndianDoubles(bounds)))),
+            ("drawing", Self.property(Self.reference(drawingID)))
+        ])
+        if truncateRoot { root = root.prefix(root.count / 2) }
+        let drawing = Self.record([("strokes", Self.orderedSet([entryID]))])
+
+        var strokeProperties = [("properties", Self.property(Proto.bytesField(14, Proto.bytesField(2, Self.reference(pathID)))))]
+        var rows: [(Data, Data)] = []
+        if let transform {
+            strokeProperties.insert(("inherited", Self.property(Self.reference(inkID))), at: 0)
+            rows.append((inkID, Self.record([
+                ("transform", Self.property(Proto.bytesField(4, Proto.bigEndianDoubles(transform))))
+            ])))
+        }
+        let pathObject = Data("crdt".utf8) + Data([0, 0, 0, 1])
+            + Proto.bytesField(1, Proto.bytesField(10, Proto.bytesField(1, Proto.bytesField(2, pathBody()))))
+
+        rows += [
+            (Data([0xff]), context),
+            (rootID, root),
+            (drawingID, drawing),
+            (entryID, Self.reference(propertiesID)),
+            (propertiesID, Self.record(strokeProperties)),
+            (pathID, pathObject)
+        ]
+        return rows
+    }
+
+    func write() throws -> Written {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paper-fixture-\(UUID().uuidString).bundle")
+        let databaseDirectory = url.appendingPathComponent("Database")
+        try FileManager.default.createDirectory(at: databaseDirectory, withIntermediateDirectories: true)
+
+        var db: OpaquePointer?
+        guard sqlite3_open(databaseDirectory.appendingPathComponent("data.sqlite3").path, &db) == SQLITE_OK else {
+            throw NSError(domain: "PaperFixture", code: 1)
+        }
+        defer { sqlite3_close(db) }
+        guard sqlite3_exec(db, "CREATE TABLE Reference (Id BLOB PRIMARY KEY, Data BLOB)", nil, nil, nil) == SQLITE_OK else {
+            throw NSError(domain: "PaperFixture", code: 2)
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (id, data) in rows() {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "INSERT INTO Reference (Id, Data) VALUES (?, ?)", -1, &statement, nil) == SQLITE_OK else {
+                throw NSError(domain: "PaperFixture", code: 3)
+            }
+            defer { sqlite3_finalize(statement) }
+            _ = id.withUnsafeBytes { sqlite3_bind_blob(statement, 1, $0.baseAddress, Int32($0.count), transient) }
+            _ = data.withUnsafeBytes { sqlite3_bind_blob(statement, 2, $0.baseAddress, Int32($0.count), transient) }
+            guard sqlite3_step(statement) == SQLITE_DONE else { throw NSError(domain: "PaperFixture", code: 4) }
+        }
+        return Written(url: url)
     }
 }
