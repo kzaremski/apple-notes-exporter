@@ -44,6 +44,11 @@ actor CLIExportEngine {
         let outputDirectory: String
         let format: String
         let durationSeconds: Double
+        /// Set when an incremental sync found the folder last synced in
+        /// another format and removed old files before exporting; omitted
+        /// from the JSON otherwise. MCP returns this struct as its tool
+        /// result and Shortcuts summarizes it, so neither depends on stderr.
+        var formatChange: SyncFormatChangeReport? = nil
     }
 
     // MARK: - Properties
@@ -94,13 +99,39 @@ actor CLIExportEngine {
 
         let notesToExport: [NotesNote]
         var activeManifest = existingManifest
+        var formatChangeReport: SyncFormatChangeReport?
         if isSync, var manifest = existingManifest {
+            // Read what can still fail before anything is deleted below, so a
+            // failed read leaves the folder as it was.
+            let accounts = try await repository.fetchAccounts()
+            let folders = try await repository.fetchFolders()
+
+            // A folder last synced in another format: remove the old files the
+            // manifest lists for the selected notes so they are written again.
+            // Not gated on --verbose: this deletes files the user exported.
+            let formatChange = applySyncFormatChange(
+                manifest: &manifest, selected: notes, format: format, outputRoot: outputURL
+            )
+            if let message = formatChange.logMessage(newFormat: format) {
+                CLIOutput.writeStderr(message + ".")
+            }
+            for failure in formatChange.failed {
+                CLIOutput.writeStderr(
+                    "Warning: could not remove \(failure.paths.joined(separator: ", ")); "
+                        + "that note keeps its old format until the next sync."
+                )
+            }
+            formatChangeReport = formatChange.report(newFormat: format)
+            if !formatChange.reexportedNoteIds.isEmpty {
+                // Record the deletions now, so the manifest on disk matches the
+                // folder even if the export below fails partway.
+                try manifest.save(to: outputURL)
+            }
+
             // Repair entries that point somewhere the note no longer belongs.
             // Older versions parked unresolvable notes in "Unknown Folder" and
             // then overwrote them there forever; the same applies to a note the
             // user has since moved between folders in Apple Notes.
-            let accounts = try await repository.fetchAccounts()
-            let folders = try await repository.fetchFolders()
             var accountLookup: [String: String] = [:]
             for account in accounts { accountLookup[account.id] = account.name }
             var folderLookup: [String: NotesFolder] = [:]
@@ -118,7 +149,8 @@ actor CLIExportEngine {
             }
             activeManifest = manifest
 
-            notesToExport = manifest.notesNeedingExport(from: notes)
+            let skipped = formatChange.skippedNoteIds
+            notesToExport = manifest.notesNeedingExport(from: notes).filter { !skipped.contains($0.id) }
             syncTracker = SyncManifestTracker(manifest: manifest)
             if notesToExport.isEmpty {
                 // Nothing to re-export, but we still need to prune notes that
@@ -145,13 +177,13 @@ actor CLIExportEngine {
                 return ExportResult(
                     success: true, exported: 0, skipped: notes.count, failed: 0, failedAttachments: 0,
                     pruned: removed.count, outputDirectory: outputURL.path, format: format.fileExtension,
-                    durationSeconds: Date().timeIntervalSince(startTime)
+                    durationSeconds: Date().timeIntervalSince(startTime), formatChange: formatChangeReport
                 )
             }
             if verbose { CLIOutput.writeStderr("Incremental sync: \(notesToExport.count) new/changed of \(notes.count) total") }
         } else {
             notesToExport = notes
-            syncTracker = isSync ? SyncManifestTracker(manifest: .empty()) : nil
+            syncTracker = isSync ? SyncManifestTracker(manifest: .empty(format: format)) : nil
         }
 
         // Build account/folder hierarchy for output directory structure
@@ -184,7 +216,8 @@ actor CLIExportEngine {
             format: format,
             addDatePrefix: configurations.addDateToFilename,
             dateFormat: configurations.filenameDateFormat.rawValue,
-            existingManifest: activeManifest
+            existingManifest: activeManifest,
+            avoidFilesOnDisk: isSync
         )
         defer { self.internalLinkMap = [:] }
 
@@ -254,7 +287,8 @@ actor CLIExportEngine {
             pruned: prunedCount,
             outputDirectory: outputURL.path,
             format: format.fileExtension,
-            durationSeconds: duration
+            durationSeconds: duration,
+            formatChange: formatChangeReport
         )
     }
 

@@ -330,10 +330,8 @@ class ExportViewModel: ObservableObject {
             let notesToExport: [NotesNote]
             var activeManifest = existingManifest
             if isSync, var manifest = existingManifest {
-                // Repair entries that point somewhere the note no longer
-                // belongs. Older versions parked unresolvable notes in
-                // "Unknown Folder" and then overwrote them there forever; the
-                // same applies to a note moved between folders in Apple Notes.
+                // Read what can still fail before anything is deleted below,
+                // so a failed read leaves the folder as it was.
                 let accounts = try await repository.fetchAccounts()
                 let folders: [NotesFolder]
                 if let refreshedFolders {
@@ -341,6 +339,30 @@ class ExportViewModel: ObservableObject {
                 } else {
                     folders = try await repository.fetchFolders()
                 }
+
+                // A folder last synced in another format: remove the old files
+                // the manifest lists for the selected notes so they are
+                // written again in this format.
+                let formatChange = applySyncFormatChange(
+                    manifest: &manifest, selected: notes, format: format, outputRoot: outputURL
+                )
+                if let message = formatChange.logMessage(newFormat: format) {
+                    log(message)
+                }
+                for failure in formatChange.failed {
+                    log("⚠︎ Could not remove \(failure.paths.joined(separator: ", ")); that note keeps its old format until the next sync")
+                    Logger.noteExport.warning("Format change cleanup failed for \(failure.paths.count) file(s)")
+                }
+                if !formatChange.reexportedNoteIds.isEmpty {
+                    // Record the deletions now, so the manifest on disk matches
+                    // the folder even if the export below fails partway.
+                    try manifest.save(to: outputURL)
+                }
+
+                // Repair entries that point somewhere the note no longer
+                // belongs. Older versions parked unresolvable notes in
+                // "Unknown Folder" and then overwrote them there forever; the
+                // same applies to a note moved between folders in Apple Notes.
                 var accountLookup: [String: String] = [:]
                 for account in accounts { accountLookup[account.id] = account.name }
                 var folderLookup: [String: NotesFolder] = [:]
@@ -358,7 +380,8 @@ class ExportViewModel: ObservableObject {
                 }
                 activeManifest = manifest
 
-                notesToExport = manifest.notesNeedingExport(from: notes)
+                let skipped = formatChange.skippedNoteIds
+                notesToExport = manifest.notesNeedingExport(from: notes).filter { !skipped.contains($0.id) }
                 // Start from existing manifest so we preserve entries for unchanged notes
                 syncTracker = SyncManifestTracker(manifest: manifest)
                 if notesToExport.isEmpty {
@@ -386,7 +409,7 @@ class ExportViewModel: ObservableObject {
                 log("Incremental sync: \(notesToExport.count) new/changed notes of \(notes.count) total")
             } else {
                 notesToExport = notes
-                syncTracker = isSync ? SyncManifestTracker(manifest: .empty()) : nil
+                syncTracker = isSync ? SyncManifestTracker(manifest: .empty(format: format)) : nil
             }
 
             // Start exporting
@@ -431,7 +454,8 @@ class ExportViewModel: ObservableObject {
                 format: format,
                 addDatePrefix: configurations.addDateToFilename,
                 dateFormat: configurations.filenameDateFormat.rawValue,
-                existingManifest: activeManifest
+                existingManifest: activeManifest,
+                avoidFilesOnDisk: isSync
             )
             defer { self.internalLinkMap = [:] }
 

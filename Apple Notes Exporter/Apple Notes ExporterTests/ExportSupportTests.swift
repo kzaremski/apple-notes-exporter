@@ -820,6 +820,35 @@ final class ExportSupportTests: XCTestCase {
                        "links by UUID to an unchanged note must resolve to its existing file")
     }
 
+    func test_buildInternalLinkPathMap_doesNotTakeTheNameOfAFileOnDisk() throws {
+        // Regression: in a sync, names were checked only against the
+        // manifest, and the export writes to the pre-allocated name without
+        // checking the disk, so a file the manifest did not create (for
+        // example a hand-written one) was overwritten.
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Account/Folder")
+        try writeFile("Account/Folder/Title.html", under: root)
+        let note = NotesNote(
+            id: "n", title: "Title", plaintext: "", htmlBody: nil,
+            creationDate: Date(), modificationDate: Date(),
+            folderId: "f", accountId: "a", attachments: []
+        )
+
+        for manifest in [nil, SyncManifest.empty(format: .html)] {
+            let map = buildInternalLinkPathMap(
+                allNotes: [note],
+                notesWithPaths: [(note: note, folderURL: folder)],
+                outputRoot: root,
+                format: .html,
+                addDatePrefix: false,
+                dateFormat: "yyyy-MM-dd",
+                existingManifest: manifest,
+                avoidFilesOnDisk: true
+            )
+            XCTAssertEqual(map["n"], "Account/Folder/Title (2).html", "manifest: \(String(describing: manifest))")
+        }
+    }
+
     func test_exportFilenameKey_ignoresCaseAndUnicodeNormalization() {
         XCTAssertEqual(exportFilenameKey("Art.md"), exportFilenameKey("art.md"))
         XCTAssertEqual(exportFilenameKey("Caf\u{00E9}.md"), exportFilenameKey("Cafe\u{0301}.md"))
@@ -2092,6 +2121,223 @@ final class ExportSupportTests: XCTestCase {
             outputRoot: root
         )
         XCTAssertTrue(healed.isEmpty)
+    }
+
+    // MARK: - Sync format switch
+
+    private let syncedDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private func syncedNote(_ id: String) -> NotesNote {
+        NotesNote(
+            id: id, title: "Note \(id)", plaintext: "", htmlBody: nil,
+            creationDate: syncedDate, modificationDate: syncedDate,
+            folderId: "10", accountId: "1", attachments: []
+        )
+    }
+
+    private func formatEntry(_ path: String, attachments: [String] = [], format: String?) -> SyncManifest.SyncedNoteEntry {
+        SyncManifest.SyncedNoteEntry(
+            modificationDate: syncedDate, exportedPath: path, attachmentPaths: attachments, format: format
+        )
+    }
+
+    func test_syncManifest_withoutFormatDecodesAndIsTakenAsTheCurrentFormat() throws {
+        let json = """
+        {"version": 1, "lastSync": 1700000000,
+         "notes": {"1": {"modificationDate": 1700000000, "exportedPath": "iCloud/Notes/A.md", "attachmentPaths": []}}}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        var manifest = try decoder.decode(SyncManifest.self, from: Data(json.utf8))
+        XCTAssertNil(manifest.format)
+        XCTAssertNil(manifest.notes["1"]?.format)
+        XCTAssertTrue(manifest.notesNeedingExport(from: [syncedNote("1")]).isEmpty)
+
+        let root = try makeTempDirectory()
+        try writeFile("iCloud/Notes/A.md", under: root)
+        let outcome = applySyncFormatChange(manifest: &manifest, selected: [syncedNote("1")], format: .html, outputRoot: root)
+
+        XCTAssertNil(outcome.previousFormat)
+        XCTAssertNil(outcome.logMessage(newFormat: .html))
+        XCTAssertEqual(outcome.removedFileCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("iCloud/Notes/A.md").path))
+        XCTAssertEqual(manifest.format, "HTML")
+        XCTAssertEqual(manifest.notes["1"]?.format, "HTML", "legacy entries are stamped with the assumed format")
+        XCTAssertTrue(manifest.notesNeedingExport(from: [syncedNote("1")]).isEmpty, "unchanged note stays up to date")
+    }
+
+    func test_syncManifest_formatRoundTripsAndIsStampedOnExports() throws {
+        var manifest = SyncManifest.empty(format: .markdown)
+        manifest.recordExport(noteId: "1", modificationDate: syncedDate, exportedPath: "iCloud/Notes/A.md")
+        XCTAssertEqual(manifest.notes["1"]?.format, "MD")
+
+        let dir = try makeTempDirectory()
+        try manifest.save(to: dir)
+        let loaded = try XCTUnwrap(SyncManifest.load(from: dir))
+        XCTAssertEqual(loaded.format, "MD")
+        XCTAssertEqual(loaded.notes["1"]?.format, "MD")
+
+        // A manifest that never recorded a format writes no format key, so
+        // older builds read it exactly as before.
+        try SyncManifest.empty().save(to: dir)
+        let raw = try String(contentsOf: dir.appendingPathComponent(SyncManifest.filename), encoding: .utf8)
+        XCTAssertFalse(raw.contains("\"format\""), raw)
+    }
+
+    func test_applySyncFormatChange_removesOnlyManifestListedFilesOfSelectedNotes() throws {
+        let root = try makeTempDirectory()
+        let a = "iCloud/Notes/A.md"
+        let aImage = "iCloud/Notes/A (Attachments)/image.png"
+        let b = "iCloud/Notes/B.md"
+        let mine = "iCloud/Notes/Mine.md"
+        let mineInAttachments = "iCloud/Notes/A (Attachments)/kept.txt"
+        for path in [a, aImage, b, mine] { try writeFile(path, under: root) }
+        // A second note's attachment folder, with only listed files in it.
+        let c = "iCloud/Notes/C.md"
+        let cImage = "iCloud/Notes/C (Attachments)/photo.jpg"
+        try writeFile(c, under: root)
+        try writeFile(cImage, under: root)
+        try writeFile(mineInAttachments, under: root)
+
+        var manifest = SyncManifest(lastSync: syncedDate, notes: [
+            "a": formatEntry(a, attachments: [aImage], format: "MD"),
+            "b": formatEntry(b, format: "MD"),
+            "c": formatEntry(c, attachments: [cImage], format: "MD"),
+        ], format: "MD")
+
+        // "b" is outside this run's selection.
+        let selected = [syncedNote("a"), syncedNote("c")]
+        let outcome = applySyncFormatChange(manifest: &manifest, selected: selected, format: .html, outputRoot: root)
+
+        func exists(_ path: String) -> Bool {
+            FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path)
+        }
+        XCTAssertEqual(outcome.previousFormat, "MD")
+        XCTAssertEqual(outcome.reexportedNoteIds, ["a", "c"])
+        XCTAssertEqual(outcome.removedFileCount, 4)
+        XCTAssertTrue(outcome.failed.isEmpty)
+        XCTAssertEqual(
+            outcome.logMessage(newFormat: .html),
+            "Format changed from MD to HTML: re-exporting 2 note(s) and removing 4 old file(s)"
+        )
+        XCTAssertFalse(exists(a))
+        XCTAssertFalse(exists(aImage))
+        XCTAssertFalse(exists(c))
+        XCTAssertFalse(exists("iCloud/Notes/C (Attachments)"), "an attachment folder left empty is removed")
+        XCTAssertTrue(exists(mineInAttachments), "a file the manifest did not list is never deleted")
+        XCTAssertTrue(exists(mine), "a file the manifest did not list is never deleted")
+        XCTAssertTrue(exists(b), "a note outside the selection keeps its files")
+
+        XCTAssertEqual(manifest.format, "HTML")
+        XCTAssertNil(manifest.notes["a"])
+        XCTAssertNil(manifest.notes["c"])
+        XCTAssertEqual(manifest.notes["b"]?.format, "MD", "the unselected note is still known as Markdown")
+        XCTAssertEqual(
+            manifest.notesNeedingExport(from: [syncedNote("a"), syncedNote("b")]).map(\.id), ["a", "b"],
+            "a stale entry needs export even when the note is unchanged"
+        )
+
+        // A later sync that covers "b" picks it up without a manifest-level change.
+        let later = applySyncFormatChange(manifest: &manifest, selected: [syncedNote("b")], format: .html, outputRoot: root)
+        XCTAssertNil(later.previousFormat)
+        XCTAssertEqual(later.reexportedNoteIds, ["b"])
+        XCTAssertFalse(exists(b))
+        XCTAssertTrue(exists(mine))
+        XCTAssertEqual(
+            later.logMessage(newFormat: .html),
+            "Re-exporting 1 note(s) last synced in another format as HTML and removing 1 old file(s)"
+        )
+    }
+
+    func test_applySyncFormatChange_sameFormatChangesNothing() throws {
+        let root = try makeTempDirectory()
+        try writeFile("iCloud/Notes/A.md", under: root)
+        var manifest = SyncManifest(lastSync: syncedDate, notes: [
+            "a": formatEntry("iCloud/Notes/A.md", format: "MD")
+        ], format: "MD")
+
+        let outcome = applySyncFormatChange(manifest: &manifest, selected: [syncedNote("a")], format: .markdown, outputRoot: root)
+
+        XCTAssertNil(outcome.previousFormat)
+        XCTAssertNil(outcome.logMessage(newFormat: .markdown))
+        XCTAssertTrue(outcome.reexportedNoteIds.isEmpty)
+        XCTAssertNotNil(manifest.notes["a"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("iCloud/Notes/A.md").path))
+        XCTAssertTrue(manifest.notesNeedingExport(from: [syncedNote("a")]).isEmpty)
+    }
+
+    func test_applySyncFormatChange_sameExtensionFormatsStillSwitch() throws {
+        // Markdown and Anytype both write .md; the switch must still re-export.
+        let root = try makeTempDirectory()
+        try writeFile("iCloud/Notes/A.md", under: root)
+        var manifest = SyncManifest(lastSync: syncedDate, notes: [
+            "a": formatEntry("iCloud/Notes/A.md", format: "MD")
+        ], format: "MD")
+
+        let outcome = applySyncFormatChange(manifest: &manifest, selected: [syncedNote("a")], format: .anytype, outputRoot: root)
+
+        XCTAssertEqual(outcome.reexportedNoteIds, ["a"])
+        XCTAssertNil(manifest.notes["a"])
+        XCTAssertEqual(manifest.notesNeedingExport(from: [syncedNote("a")]).map(\.id), ["a"])
+    }
+
+    func test_applySyncFormatChange_keepsEntryWhenOldFileCannotBeRemoved() throws {
+        let root = try makeTempDirectory()
+        let path = "iCloud/Locked/A.md"
+        try writeFile(path, under: root)
+        try makeUndeletable(root.appendingPathComponent("iCloud/Locked"))
+        var manifest = SyncManifest(lastSync: syncedDate, notes: [
+            "a": formatEntry(path, format: "MD")
+        ], format: "MD")
+
+        let outcome = applySyncFormatChange(manifest: &manifest, selected: [syncedNote("a")], format: .html, outputRoot: root)
+
+        XCTAssertEqual(outcome.failed.map(\.noteId), ["a"])
+        XCTAssertEqual(outcome.skippedNoteIds, ["a"])
+        XCTAssertEqual(outcome.removedFileCount, 0)
+        XCTAssertEqual(manifest.notes["a"]?.exportedPath, path, "entry is kept so the next sync retries")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path))
+    }
+
+    func test_applySyncFormatChange_countsOnlyFilesThatWereOnDisk() throws {
+        // A listed file the user already deleted is not removed by this run,
+        // so the log must not count it.
+        let root = try makeTempDirectory()
+        try writeFile("iCloud/Notes/A.md", under: root)
+        var manifest = SyncManifest(lastSync: syncedDate, notes: [
+            "a": formatEntry("iCloud/Notes/A.md", attachments: ["iCloud/Notes/A (Attachments)/gone.png"], format: "MD"),
+            "b": formatEntry("iCloud/Notes/B.md", format: "MD"),
+        ], format: "MD")
+
+        let outcome = applySyncFormatChange(
+            manifest: &manifest, selected: [syncedNote("a"), syncedNote("b")], format: .html, outputRoot: root
+        )
+
+        XCTAssertEqual(outcome.reexportedNoteIds, ["a", "b"], "a note whose files are already gone is still re-exported")
+        XCTAssertEqual(outcome.removedFileCount, 1)
+        XCTAssertEqual(
+            outcome.report(newFormat: .html),
+            SyncFormatChangeReport(
+                previousFormat: "MD", newFormat: "HTML", reexportedNotes: 2, removedFiles: 1, notRemoved: [],
+                message: "Format changed from MD to HTML: re-exporting 2 note(s) and removing 1 old file(s)"
+            )
+        )
+    }
+
+    func test_syncFormatChangeReport_isNilWhenNothingChangedAndListsFailures() throws {
+        XCTAssertNil(SyncFormatChangeOutcome().report(newFormat: .html))
+
+        let root = try makeTempDirectory()
+        let path = "iCloud/Locked/A.md"
+        try writeFile(path, under: root)
+        try makeUndeletable(root.appendingPathComponent("iCloud/Locked"))
+        var manifest = SyncManifest(lastSync: syncedDate, notes: ["a": formatEntry(path, format: "MD")], format: "MD")
+        let outcome = applySyncFormatChange(manifest: &manifest, selected: [syncedNote("a")], format: .html, outputRoot: root)
+
+        let report = try XCTUnwrap(outcome.report(newFormat: .html))
+        XCTAssertEqual(report.notRemoved, [path])
+        XCTAssertEqual(report.reexportedNotes, 0)
+        XCTAssertEqual(report.removedFiles, 0)
     }
 
     // MARK: - HEIC to JPEG
