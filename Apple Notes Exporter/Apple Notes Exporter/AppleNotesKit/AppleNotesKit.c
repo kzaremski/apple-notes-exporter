@@ -34,6 +34,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 
 /* ── Prepared statement IDs ─────────────────────────────────── */
 
@@ -171,6 +173,7 @@ struct ane_db {
     sqlite3      *sqlite;
     char         *db_path;
     char         *snapshot_path;  /* temp copy from sqlite3_backup, or NULL if live */
+    int           snapshot_lock_fd; /* flock'd fd on the snapshot directory, or -1 */
     ane_version   version;
 
     /* Column cache from ZICCLOUDSYNCINGOBJECT (modern) */
@@ -875,13 +878,110 @@ static sqlite3 *_open_readonly(const char *path)
     return handle;
 }
 
+/* Remove a snapshot directory made by _open_consistent_snapshot: the copy,
+ * the -wal, -shm and -journal files SQLite keeps next to it, then the
+ * directory itself. macOS's SQLite leaves an empty -wal and the -shm behind
+ * even after a clean sqlite3_close on a WAL-mode database (the backup copies
+ * the live NoteStore's WAL header flag), so unlinking only the copy left the
+ * directory non-empty and rmdir failed. Call only once the snapshot
+ * connection is closed. */
+static void _remove_snapshot_dir(const char *dir)
+{
+    static const char *const names[] = {
+        "NoteStore.sqlite",
+        "NoteStore.sqlite-wal",
+        "NoteStore.sqlite-shm",
+        "NoteStore.sqlite-journal",
+    };
+    char path[ANE_BUF_PATH];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        unlink(path);
+    }
+    rmdir(dir);
+}
+
+/* Close a connection for certain. sqlite3_close returns SQLITE_BUSY and
+ * leaves the connection open while any statement is unfinalized, which
+ * would keep the snapshot's files in use; finalize stragglers and retry. */
+static void _close_connection(sqlite3 *handle)
+{
+    if (!handle) return;
+    if (sqlite3_close(handle) == SQLITE_BUSY) {
+        sqlite3_stmt *stmt;
+        while ((stmt = sqlite3_next_stmt(handle, NULL)) != NULL)
+            sqlite3_finalize(stmt);
+        sqlite3_close_v2(handle);
+    }
+}
+
+/* A snapshot directory that nobody holds a lock on is only swept once it is
+ * this old, so a directory another process has just made with mkdtemp but
+ * not yet locked is never taken for a leftover. */
+#define ANE_SNAPSHOT_STALE_SECONDS 60
+
+/* Take an exclusive flock on a snapshot directory for as long as its
+ * snapshot is open. The kernel drops the lock when the process exits for
+ * any reason, including a crash, SIGKILL or Ctrl-C, which is what lets
+ * _sweep_stale_snapshots tell a leftover from a snapshot still in use.
+ * Returns the locked fd, or -1. */
+static int _lock_snapshot_dir(const char *dir)
+{
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void _unlock_snapshot_dir(int *fd)
+{
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+
+/* Remove ane-notestore-* directories in tmpdir left by a process that quit,
+ * crashed or was killed with its snapshot open (Swift does not run deinit
+ * at exit, so the GUI's last snapshot of a session is never closed). Only
+ * directories that are owned by this user, are not symlinks, are older than
+ * ANE_SNAPSHOT_STALE_SECONDS and whose flock can be taken right now are
+ * removed, and _remove_snapshot_dir deletes only the files SQLite and this
+ * parser put there, so a directory holding anything else stays. */
+static void _sweep_stale_snapshots(const char *tmpdir)
+{
+    static const char prefix[] = "ane-notestore-";
+    DIR *dp = opendir(tmpdir);
+    if (!dp) return;
+    uid_t uid = getuid();
+    time_t now = time(NULL);
+    struct dirent *ent;
+    char path[ANE_BUF_PATH];
+    while ((ent = readdir(dp)) != NULL) {
+        if (strncmp(ent->d_name, prefix, sizeof(prefix) - 1) != 0) continue;
+        int n = snprintf(path, sizeof(path), "%s/%s", tmpdir, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(path)) continue;
+        struct stat st;
+        if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid) continue;
+        if (now - st.st_mtime < ANE_SNAPSHOT_STALE_SECONDS) continue;
+        int fd = _lock_snapshot_dir(path);
+        if (fd < 0) continue;  /* a live snapshot in another process */
+        _remove_snapshot_dir(path);
+        close(fd);
+    }
+    closedir(dp);
+}
+
 /* Copy live NoteStore (including WAL) into a temp file via sqlite3_backup.
  * Notes.app holds the live DB open; reading a snapshot avoids torn pages
  * and SQLITE_BUSY during export. Falls back to the live handle on failure. */
 static sqlite3 *_open_consistent_snapshot(const char *live_path,
-                                          char **out_snapshot_path)
+                                          char **out_snapshot_path,
+                                          int *out_lock_fd)
 {
     *out_snapshot_path = NULL;
+    *out_lock_fd = -1;
 
     sqlite3 *live = _open_readonly(live_path);
     if (!live) return NULL;
@@ -889,11 +989,14 @@ static sqlite3 *_open_consistent_snapshot(const char *live_path,
     const char *tmpdir = getenv("TMPDIR");
     if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
 
+    _sweep_stale_snapshots(tmpdir);
+
     char dir_tmpl[ANE_BUF_PATH];
     snprintf(dir_tmpl, sizeof(dir_tmpl), "%s/ane-notestore-XXXXXX", tmpdir);
     if (!mkdtemp(dir_tmpl)) {
         return live;
     }
+    int lock_fd = _lock_snapshot_dir(dir_tmpl);
 
     char snap_path[ANE_BUF_PATH];
     snprintf(snap_path, sizeof(snap_path), "%s/NoteStore.sqlite", dir_tmpl);
@@ -901,16 +1004,17 @@ static sqlite3 *_open_consistent_snapshot(const char *live_path,
     sqlite3 *snap = NULL;
     int snap_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
     if (sqlite3_open_v2(snap_path, &snap, snap_flags, NULL) != SQLITE_OK) {
-        if (snap) sqlite3_close(snap);
-        rmdir(dir_tmpl);
+        _close_connection(snap);
+        _remove_snapshot_dir(dir_tmpl);
+        _unlock_snapshot_dir(&lock_fd);
         return live;
     }
 
     sqlite3_backup *backup = sqlite3_backup_init(snap, "main", live, "main");
     if (!backup) {
-        sqlite3_close(snap);
-        unlink(snap_path);
-        rmdir(dir_tmpl);
+        _close_connection(snap);
+        _remove_snapshot_dir(dir_tmpl);
+        _unlock_snapshot_dir(&lock_fd);
         return live;
     }
 
@@ -928,27 +1032,28 @@ static sqlite3 *_open_consistent_snapshot(const char *live_path,
     sqlite3_close(live);
 
     if (rc != SQLITE_DONE) {
-        sqlite3_close(snap);
-        unlink(snap_path);
-        rmdir(dir_tmpl);
+        _close_connection(snap);
+        _remove_snapshot_dir(dir_tmpl);
+        _unlock_snapshot_dir(&lock_fd);
         return _open_readonly(live_path);
     }
 
     sqlite3_busy_timeout(snap, 5000);
     *out_snapshot_path = strdup(snap_path);
+    *out_lock_fd = lock_fd;
     return snap;
 }
 
 static void _remove_snapshot(char *snapshot_path)
 {
     if (!snapshot_path) return;
-    unlink(snapshot_path);
     /* parent dir is .../ane-notestore-XXXXXX */
     char *slash = strrchr(snapshot_path, '/');
     if (slash) {
         *slash = '\0';
-        rmdir(snapshot_path);
-        *slash = '/';
+        _remove_snapshot_dir(snapshot_path);
+    } else {
+        unlink(snapshot_path);
     }
     free(snapshot_path);
 }
@@ -975,7 +1080,9 @@ ane_db *ane_open(const char *db_path)
         return NULL;
     }
 
-    db->sqlite = _open_consistent_snapshot(db->db_path, &db->snapshot_path);
+    db->snapshot_lock_fd = -1;
+    db->sqlite = _open_consistent_snapshot(db->db_path, &db->snapshot_path,
+                                           &db->snapshot_lock_fd);
     if (!db->sqlite) {
         free(db->db_path);
         free(db);
@@ -1006,10 +1113,11 @@ void ane_close(ane_db *db)
     _att_map_free(&db->att_cache);
     _folder_cache_free(&db->folder_cache);
 
-    if (db->sqlite)
-        sqlite3_close(db->sqlite);
+    _close_connection(db->sqlite);
+    db->sqlite = NULL;
 
     _remove_snapshot(db->snapshot_path);
+    _unlock_snapshot_dir(&db->snapshot_lock_fd);
 
     if (db->columns) {
         for (size_t i = 0; i < db->column_count; i++)
