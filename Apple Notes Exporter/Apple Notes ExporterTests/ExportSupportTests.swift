@@ -2227,6 +2227,45 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertGreaterThan(size, 5, "stale file should have been replaced by a real archive")
     }
 
+    func test_zipDirectory_failureKeepsTheExistingArchive() throws {
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Apple Notes Export")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let unreadable = source.appendingPathComponent("locked.md")
+        try Data("secret".utf8).write(to: unreadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: unreadable.path)
+        }
+
+        let archive = root.appendingPathComponent("Apple Notes Export.zip")
+        let previous = Data("previous archive".utf8)
+        try previous.write(to: archive)
+
+        XCTAssertThrowsError(try zipDirectory(at: source, to: archive))
+        XCTAssertEqual(try Data(contentsOf: archive), previous, "a failed export must not touch the existing archive")
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(),
+            ["Apple Notes Export", "Apple Notes Export.zip"],
+            "a failed export must not leave a partial file behind"
+        )
+    }
+
+    func test_zipDirectory_successLeavesNoPartialFile() throws {
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Apple Notes Export")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: source.appendingPathComponent("note.md"))
+
+        let archive = root.appendingPathComponent("Apple Notes Export.zip")
+        try zipDirectory(at: source, to: archive)
+
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(),
+            ["Apple Notes Export", "Apple Notes Export.zip"]
+        )
+    }
+
     // MARK: - healManifestPaths
 
     private func makeTempDirectory() throws -> URL {

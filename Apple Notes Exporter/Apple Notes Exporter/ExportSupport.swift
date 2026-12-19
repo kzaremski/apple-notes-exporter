@@ -1163,13 +1163,22 @@ func tarDirectory(at sourceURL: URL, to destinationURL: URL) throws {
 /// writes both UTC fields and ZIP64, streams to disk, and records folder
 /// entries, so the folder dates the exporter sets survive as well.
 func zipDirectory(at sourceURL: URL, to destinationURL: URL) throws {
-    if FileManager.default.fileExists(atPath: destinationURL.path) {
-        try FileManager.default.removeItem(at: destinationURL)
-    }
+    // Build the archive under a hidden name next to the destination and rename it
+    // into place only once it is complete. A failed or killed export then never
+    // leaves a truncated file under the final name, and an archive already there
+    // survives until the new one is ready to replace it.
+    let partialURL = destinationURL.deletingLastPathComponent()
+        .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).partial")
     do {
-        try StreamingZIPWriter().archiveDirectory(at: sourceURL, to: destinationURL)
+        try StreamingZIPWriter().archiveDirectory(at: sourceURL, to: partialURL)
+        guard rename(partialURL.path, destinationURL.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Could not move the archive to \(destinationURL.path): \(String(cString: strerror(errno))).",
+            ])
+        }
     } catch {
-        try? FileManager.default.removeItem(at: destinationURL)
+        try? FileManager.default.removeItem(at: partialURL)
         throw error
     }
 }
