@@ -588,6 +588,154 @@ final class EngineParityTests: XCTestCase {
         }
     }
 
+    // MARK: - Sync format switch
+
+    private func manifestJSON(in output: URL) throws -> [String: Any] {
+        let data = try Data(contentsOf: output.appendingPathComponent("AppleNotesExportSyncWatermark.json"))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// Exported paths the manifest lists, read from the JSON on disk.
+    private func manifestPaths(in output: URL) throws -> Set<String> {
+        let notes = try XCTUnwrap(try manifestJSON(in: output)["notes"] as? [String: [String: Any]])
+        var paths: Set<String> = []
+        for entry in notes.values {
+            if let path = entry["exportedPath"] as? String { paths.insert(path) }
+            for attachment in entry["attachmentPaths"] as? [String] ?? [] { paths.insert(attachment) }
+        }
+        return paths
+    }
+
+    /// Strip the format fields, leaving the manifest an older build would
+    /// have written.
+    private func makeLegacyManifest(in output: URL) throws {
+        let url = output.appendingPathComponent("AppleNotesExportSyncWatermark.json")
+        var json = try manifestJSON(in: output)
+        json.removeValue(forKey: "format")
+        var notes = try XCTUnwrap(json["notes"] as? [String: [String: Any]])
+        for (id, var entry) in notes {
+            entry.removeValue(forKey: "format")
+            notes[id] = entry
+        }
+        json["notes"] = notes
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+    }
+
+    private func syncViaCLI(format: ExportFormat, db: String, to output: URL) async throws -> CLIExportEngine.ExportResult {
+        var configs = ExportConfigurations.default
+        configs.incrementalSync = true
+        let engine = CLIExportEngine(databasePath: db, configurations: configs)
+        let notes = try await DatabaseNotesRepository(databasePath: db).fetchNotes(includeDeleted: false)
+        return try await engine.exportNotes(
+            notes, toDirectory: output, format: format,
+            includeAttachments: true, verbose: false,
+            allKnownNoteIds: Set(notes.map(\.id)),
+            progressHandler: { _, _ in }
+        )
+    }
+
+    private func syncViaApp(format: ExportFormat, db: String, to output: URL) async throws -> ExportViewModel {
+        let repository = DatabaseNotesRepository(databasePath: db)
+        let viewModel = ExportViewModel(repository: repository)
+        var configs = ExportConfigurations.default
+        configs.incrementalSync = true
+        viewModel.configurations = configs
+        let notes = try await repository.fetchNotes(includeDeleted: false)
+        await viewModel.exportNotes(notes, toDirectory: output, format: format, includeAttachments: true)
+        assertNoExportError(viewModel)
+        return viewModel
+    }
+
+    private func successfulNotes(_ viewModel: ExportViewModel) -> Int? {
+        if case .completed(let stats) = viewModel.exportState { return stats.successfulNotes }
+        return nil
+    }
+
+    func test_sync_formatSwitchReexportsAndRemovesOnlyManifestFilesInAppAndCLI() async throws {
+        // Regression: the manifest did not record the format, so a sync in a
+        // new format judged every note up to date and wrote nothing.
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+
+        _ = try await syncViaApp(format: .markdown, db: db, to: appOut)
+        _ = try await syncViaCLI(format: .markdown, db: db, to: cliOut)
+
+        var oldPaths: [String: Set<String>] = [:]
+        for (engine, output) in [("app", appOut), ("cli", cliOut)] {
+            oldPaths[engine] = try manifestPaths(in: output)
+            XCTAssertEqual(oldPaths[engine]?.count, 3, "\(engine): \(filesUnder(output).keys.sorted())")
+            // Files the manifest did not create, including a .md beside the
+            // exported ones, must survive the switch.
+            let account = try XCTUnwrap(oldPaths[engine]?.first?.split(separator: "/").first.map(String.init))
+            try Data("mine".utf8).write(to: output.appendingPathComponent("\(account)/Notes/Hand written.md"))
+            try Data("mine".utf8).write(to: output.appendingPathComponent("readme.txt"))
+        }
+
+        let appVM = try await syncViaApp(format: .html, db: db, to: appOut)
+        let cliResult = try await syncViaCLI(format: .html, db: db, to: cliOut)
+        XCTAssertEqual(successfulNotes(appVM), 3, "app must re-export every note in the new format")
+        XCTAssertEqual(cliResult.exported, 3, "cli must re-export every note in the new format")
+        XCTAssertTrue(appVM.exportLog.contains {
+            $0.contains("Format changed from MD to HTML: re-exporting 3 note(s) and removing 3 old file(s)")
+        }, "\(appVM.exportLog)")
+
+        var after: [String: Set<String>] = [:]
+        for (engine, output) in [("app", appOut), ("cli", cliOut)] {
+            let files = filesUnder(output)
+            after[engine] = Set(files.keys)
+            for old in oldPaths[engine] ?? [] {
+                XCTAssertNil(files[old], "\(engine): old-format file \(old) was left behind")
+            }
+            XCTAssertEqual(files.keys.filter { $0.hasSuffix(".html") && !$0.hasSuffix("index.html") }.count, 3,
+                           "\(engine): \(files.keys.sorted())")
+            XCTAssertTrue(files.keys.contains { $0.hasSuffix("/Notes/Hand written.md") },
+                          "\(engine): a file the manifest did not list was deleted")
+            XCTAssertEqual(files["readme.txt"], "mine", "\(engine)")
+            let json = try manifestJSON(in: output)
+            XCTAssertEqual(json["format"] as? String, "HTML", "\(engine)")
+            XCTAssertTrue(try manifestPaths(in: output).allSatisfy { $0.hasSuffix(".html") }, "\(engine)")
+        }
+        XCTAssertEqual(after["app"], after["cli"], "app and CLI must leave the same files")
+
+        // Same format again: nothing is re-exported.
+        let appAgain = try await syncViaApp(format: .html, db: db, to: appOut)
+        let cliAgain = try await syncViaCLI(format: .html, db: db, to: cliOut)
+        XCTAssertEqual(successfulNotes(appAgain), 0)
+        XCTAssertEqual(cliAgain.exported, 0)
+        XCTAssertEqual(Set(filesUnder(appOut).keys), after["app"])
+        XCTAssertEqual(Set(filesUnder(cliOut).keys), after["cli"])
+    }
+
+    func test_sync_legacyManifestWithoutFormatBehavesAsBefore() async throws {
+        let db = try makeFixtureDatabase()
+        let appOut = try makeOutputDirectory()
+        let cliOut = try makeOutputDirectory()
+
+        _ = try await syncViaApp(format: .markdown, db: db, to: appOut)
+        _ = try await syncViaCLI(format: .markdown, db: db, to: cliOut)
+        let before = (app: filesUnder(appOut), cli: filesUnder(cliOut))
+        try makeLegacyManifest(in: appOut)
+        try makeLegacyManifest(in: cliOut)
+
+        // An older build's manifest is taken to be in the format being synced:
+        // nothing is up for re-export and nothing is deleted.
+        let appVM = try await syncViaApp(format: .markdown, db: db, to: appOut)
+        let cliResult = try await syncViaCLI(format: .markdown, db: db, to: cliOut)
+        XCTAssertEqual(successfulNotes(appVM), 0)
+        XCTAssertEqual(cliResult.exported, 0)
+        XCTAssertFalse(appVM.exportLog.contains { $0.contains("Format changed") }, "\(appVM.exportLog)")
+
+        for (engine, output, files) in [("app", appOut, before.app), ("cli", cliOut, before.cli)] {
+            let now = filesUnder(output)
+            XCTAssertEqual(Set(now.keys), Set(files.keys), "\(engine)")
+            let json = try manifestJSON(in: output)
+            XCTAssertEqual(json["format"] as? String, "MD", "\(engine): the format is recorded from now on")
+            let entries = try XCTUnwrap(json["notes"] as? [String: [String: Any]])
+            XCTAssertTrue(entries.values.allSatisfy { $0["format"] as? String == "MD" }, "\(engine)")
+        }
+    }
+
     /// Both engines must hand the DOCX settings to the writer. The packaged
     /// structure test above compares member names only, so it cannot see a
     /// front end that forgets to pass the configuration.
