@@ -330,6 +330,20 @@ class ExportViewModel: ObservableObject {
             let notesToExport: [NotesNote]
             var activeManifest = existingManifest
             if isSync, var manifest = existingManifest {
+                // A folder last synced in another format: remove the old files
+                // the manifest lists for the selected notes so they are
+                // written again in this format.
+                let formatChange = applySyncFormatChange(
+                    manifest: &manifest, selected: notes, format: format, outputRoot: outputURL
+                )
+                if let message = formatChange.logMessage(newFormat: format) {
+                    log(message)
+                }
+                for failure in formatChange.failed {
+                    log("⚠︎ Could not remove \(failure.paths.joined(separator: ", ")); that note keeps its old format until the next sync")
+                    Logger.noteExport.warning("Format change cleanup failed for \(failure.paths.count) file(s)")
+                }
+
                 // Repair entries that point somewhere the note no longer
                 // belongs. Older versions parked unresolvable notes in
                 // "Unknown Folder" and then overwrote them there forever; the
@@ -358,7 +372,8 @@ class ExportViewModel: ObservableObject {
                 }
                 activeManifest = manifest
 
-                notesToExport = manifest.notesNeedingExport(from: notes)
+                let skipped = formatChange.skippedNoteIds
+                notesToExport = manifest.notesNeedingExport(from: notes).filter { !skipped.contains($0.id) }
                 // Start from existing manifest so we preserve entries for unchanged notes
                 syncTracker = SyncManifestTracker(manifest: manifest)
                 if notesToExport.isEmpty {
@@ -386,7 +401,7 @@ class ExportViewModel: ObservableObject {
                 log("Incremental sync: \(notesToExport.count) new/changed notes of \(notes.count) total")
             } else {
                 notesToExport = notes
-                syncTracker = isSync ? SyncManifestTracker(manifest: .empty()) : nil
+                syncTracker = isSync ? SyncManifestTracker(manifest: .empty(format: format)) : nil
             }
 
             // Start exporting

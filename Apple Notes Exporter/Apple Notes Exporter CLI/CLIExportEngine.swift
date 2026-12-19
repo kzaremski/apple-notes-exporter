@@ -95,6 +95,22 @@ actor CLIExportEngine {
         let notesToExport: [NotesNote]
         var activeManifest = existingManifest
         if isSync, var manifest = existingManifest {
+            // A folder last synced in another format: remove the old files the
+            // manifest lists for the selected notes so they are written again.
+            // Not gated on --verbose: this deletes files the user exported.
+            let formatChange = applySyncFormatChange(
+                manifest: &manifest, selected: notes, format: format, outputRoot: outputURL
+            )
+            if let message = formatChange.logMessage(newFormat: format) {
+                CLIOutput.writeStderr(message + ".")
+            }
+            for failure in formatChange.failed {
+                CLIOutput.writeStderr(
+                    "Warning: could not remove \(failure.paths.joined(separator: ", ")); "
+                        + "that note keeps its old format until the next sync."
+                )
+            }
+
             // Repair entries that point somewhere the note no longer belongs.
             // Older versions parked unresolvable notes in "Unknown Folder" and
             // then overwrote them there forever; the same applies to a note the
@@ -118,7 +134,8 @@ actor CLIExportEngine {
             }
             activeManifest = manifest
 
-            notesToExport = manifest.notesNeedingExport(from: notes)
+            let skipped = formatChange.skippedNoteIds
+            notesToExport = manifest.notesNeedingExport(from: notes).filter { !skipped.contains($0.id) }
             syncTracker = SyncManifestTracker(manifest: manifest)
             if notesToExport.isEmpty {
                 // Nothing to re-export, but we still need to prune notes that
@@ -151,7 +168,7 @@ actor CLIExportEngine {
             if verbose { CLIOutput.writeStderr("Incremental sync: \(notesToExport.count) new/changed of \(notes.count) total") }
         } else {
             notesToExport = notes
-            syncTracker = isSync ? SyncManifestTracker(manifest: .empty()) : nil
+            syncTracker = isSync ? SyncManifestTracker(manifest: .empty(format: format)) : nil
         }
 
         // Build account/folder hierarchy for output directory structure

@@ -75,7 +75,7 @@ Many choose to do all of their note taking and planning through Apple Notes beca
 
   Folder and account values are the sanitized names used for the export folders (`\ / : * ? " < > |` become `_`), the same as in JSON, XML and CSV. Images are linked as files rather than embedded, because Anytype drops base64 images on import. A leading emoji in a title becomes the object's icon. Single File is not available: Anytype creates one object per file. MCP `get_note` with `format: anytype` carries only the dates, since it has no folder context.
 
-  Incremental sync does not notice a change of format, because both Markdown and Anytype write `.md`. Syncing Anytype into a folder that already holds a Markdown sync skips every unchanged note and leaves plain Markdown behind, with no front matter. Use a fresh folder, or `--reset-sync`.
+  Incremental sync records the format, so syncing Anytype into a folder that holds a Markdown sync (or the reverse) re-exports every selected note even though both write `.md`.
 
 Attachments are always saved in a folder corresponding to the name/title of the note that they are associated with.
 
@@ -279,7 +279,9 @@ notes-export export --output ~/backups/notes --format markdown --incremental --r
 notes-export sync-status --output ~/backups/notes
 ```
 
-Incremental sync skips notes by modification date only, so changing the format or the export options (for example DOCX font or size) does not re-export unchanged notes. Use `--reset-sync` after such a change.
+The manifest records the format it was written in. Syncing into the same folder in another format re-exports every selected note and deletes their old-format files, but only files the manifest lists (with their attachment folders once empty); anything else in the folder is left alone, including the `index.html` folder pages an HTML sync writes. Notes outside the selection keep their old files until a sync covers them. Manifests from older versions carry no format and are taken to be in the format being synced.
+
+Apart from the format, incremental sync skips notes by modification date only, so changing the export options (for example DOCX font or size) does not re-export unchanged notes. Use `--reset-sync` after such a change.
 
 The GUI also exposes incremental sync as a toggle in the export options, and hides it when the destination cannot support it. Incremental sync needs per-note files in a folder, so it is not available with the ZIP, TAR or Single File destinations (see [Output Destinations](#output-destinations)).
 

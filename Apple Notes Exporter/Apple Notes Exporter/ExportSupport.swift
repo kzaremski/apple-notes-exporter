@@ -392,6 +392,76 @@ func pruneDeletedExports(
     return outcome
 }
 
+/// What switching a sync folder to another format did before the export.
+struct SyncFormatChangeOutcome {
+    /// The format the manifest recorded before this run, when it differs
+    /// from this run's. nil when unchanged or when the manifest recorded none.
+    var previousFormat: String?
+    /// Selected notes whose old-format files were removed; they are exported
+    /// afresh in the new format.
+    var reexportedNoteIds: Set<String> = []
+    /// Old-format files (notes plus attachments) actually removed.
+    var removedFileCount = 0
+    /// Notes whose old files could not all be removed. Their entries stay in
+    /// the manifest so the next sync retries, and they are not exported this
+    /// run, since a new file beside the old one would leave the old one
+    /// untracked.
+    var failed: [(noteId: String, paths: [String])] = []
+
+    var skippedNoteIds: Set<String> { Set(failed.map(\.noteId)) }
+
+    /// The line both front ends log, or nil when nothing changed.
+    func logMessage(newFormat: ExportFormat) -> String? {
+        func name(_ raw: String) -> String { ExportFormat(rawValue: raw)?.displayName ?? raw }
+        let files = "removing \(removedFileCount) old file(s)"
+        if let previousFormat {
+            return "Format changed from \(name(previousFormat)) to \(newFormat.displayName): "
+                + "re-exporting \(reexportedNoteIds.count) note(s) and \(files)"
+        }
+        guard !reexportedNoteIds.isEmpty else { return nil }
+        return "Re-exporting \(reexportedNoteIds.count) note(s) last synced in another format "
+            + "as \(newFormat.displayName) and \(files)"
+    }
+}
+
+/// Prepare a loaded sync manifest for a run in `format`.
+///
+/// Records `format` in the manifest, then, for every selected note whose
+/// entry was written in another format, deletes the files that entry lists
+/// (and any attachment folders left empty) and drops the entry, so the note
+/// is exported again in the new format at a freshly allocated path. Only
+/// files the manifest lists are touched; anything else in the folder is left
+/// alone. Notes outside the selection keep their old files and entries until
+/// a sync covers them. Shared by the app and the CLI (and so MCP and
+/// Shortcuts), so a format switch behaves the same in each.
+///
+/// A manifest from an older build has no format and is taken to be in
+/// `format` already, so nothing is deleted or re-exported for it.
+func applySyncFormatChange(
+    manifest: inout SyncManifest,
+    selected notes: [NotesNote],
+    format: ExportFormat,
+    outputRoot: URL
+) -> SyncFormatChangeOutcome {
+    var outcome = SyncFormatChangeOutcome()
+    if let previous = manifest.adoptFormat(format), previous != format.rawValue {
+        outcome.previousFormat = previous
+    }
+    for note in notes {
+        guard let entry = manifest.notes[note.id], manifest.isStale(entry) else { continue }
+        let listed = 1 + entry.attachmentPaths.count
+        let stillThere = deleteExportedNoteFiles(outputRoot: outputRoot, entry: entry)
+        outcome.removedFileCount += listed - stillThere.count
+        if stillThere.isEmpty {
+            manifest.notes.removeValue(forKey: note.id)
+            outcome.reexportedNoteIds.insert(note.id)
+        } else {
+            outcome.failed.append((noteId: note.id, paths: stillThere))
+        }
+    }
+    return outcome
+}
+
 // MARK: - Export Progress Tracker Actor
 
 actor ExportProgressTracker {
