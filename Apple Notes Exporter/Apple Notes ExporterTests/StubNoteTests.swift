@@ -19,6 +19,7 @@
 //
 
 import XCTest
+import SQLite3
 @testable import Apple_Notes_Exporter
 
 /// Contentless stub note rows (#45): rows the modern note query matches that
@@ -190,6 +191,101 @@ final class StubNoteTests: XCTestCase {
 
         XCTAssertTrue(notes.isEmpty)
         XCTAssertEqual(repository.lastSkippedStubNoteCount, 3)
+    }
+
+    // MARK: - Snapshot cleanup
+
+    /// ane-notestore-* directories in the temporary directory, by name.
+    private func snapshotDirectories() throws -> Set<String> {
+        let names = try FileManager.default.contentsOfDirectory(atPath: NSTemporaryDirectory())
+        return Set(names.filter { $0.hasPrefix("ane-notestore-") })
+    }
+
+    /// A one-note library. With `wal`, the store is in WAL mode like the live
+    /// NoteStore, so the snapshot copy is WAL mode too and SQLite keeps -wal
+    /// and -shm files next to it. A read-write connection stays open on the
+    /// store until teardown, standing in for Notes.app: /usr/bin/sqlite3
+    /// deletes the store's own -wal and -shm on exit, and a read-only
+    /// connection cannot open a WAL database without them.
+    private func makeSnapshotLibrary(wal: Bool) throws -> String {
+        var fixture = NoteStoreFixture()
+        fixture.addAccount(pk: 1)
+        fixture.addFolder(pk: 2, title: "Notes", account: 1)
+        fixture.addNote(pk: 10, title: "Only Note",
+                        creationDate: march15, modificationDate: june20,
+                        folder: 2, account: 1, body: .blob(NoteStoreFixture.opaqueBody))
+        guard wal else { return try fixture.build(for: self) }
+        fixture.execute("PRAGMA journal_mode=WAL;")
+        let path = try fixture.build(for: self)
+
+        var holder: OpaquePointer?
+        guard sqlite3_open_v2(path, &holder, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              sqlite3_exec(holder, "SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_close(holder)
+            throw NoteStoreFixture.BuildError(description: "could not hold the WAL fixture open")
+        }
+        let held = holder
+        addTeardownBlock { sqlite3_close(held) }
+        return path
+    }
+
+    /// Open the snapshot through the repository, note the directories that
+    /// appeared, close it with `close`, and assert those directories are gone.
+    /// Other test processes share the temporary directory, so only the
+    /// directories seen while this snapshot was open are checked.
+    private func assertSnapshotRemoved(path: String, expectWALFiles: Bool,
+                                       close: (DatabaseNotesRepository) -> Void,
+                                       file: StaticString = #filePath, line: UInt = #line) async throws {
+        let before = try snapshotDirectories()
+        let repository = DatabaseNotesRepository(databasePath: path)
+        let notes = try await repository.fetchNotes(includeDeleted: false)
+        XCTAssertEqual(notes.map(\.id), ["10"], file: file, line: line)
+
+        let created = try snapshotDirectories().subtracting(before)
+        XCTAssertFalse(created.isEmpty, "the open made no ane-notestore-* directory in NSTemporaryDirectory()",
+                       file: file, line: line)
+        if expectWALFiles {
+            // The case that used to leak: SQLite's -shm sits beside the copy.
+            let shmSeen = created.contains { name in
+                FileManager.default.fileExists(atPath: (NSTemporaryDirectory() as NSString)
+                    .appendingPathComponent(name + "/NoteStore.sqlite-shm"))
+            }
+            XCTAssertTrue(shmSeen, "expected a WAL-mode snapshot with a -shm file", file: file, line: line)
+        }
+
+        close(repository)
+
+        let remaining = created.intersection(try snapshotDirectories())
+        XCTAssertTrue(remaining.isEmpty, "snapshot directories left behind: \(remaining.sorted())",
+                      file: file, line: line)
+    }
+
+    func test_closingSnapshot_removesTempDirectory_walStore() async throws {
+        let path = try makeSnapshotLibrary(wal: true)
+        for _ in 0..<3 {
+            try await assertSnapshotRemoved(path: path, expectWALFiles: true) { $0.invalidateCache() }
+        }
+    }
+
+    func test_closingSnapshot_removesTempDirectory_rollbackJournalStore() async throws {
+        let path = try makeSnapshotLibrary(wal: false)
+        for _ in 0..<3 {
+            try await assertSnapshotRemoved(path: path, expectWALFiles: false) { $0.invalidateCache() }
+        }
+    }
+
+    func test_releasingRepository_removesTempDirectory() async throws {
+        // deinit is the other place the snapshot is closed.
+        let path = try makeSnapshotLibrary(wal: true)
+        let before = try snapshotDirectories()
+        for _ in 0..<3 {
+            var repository: DatabaseNotesRepository? = DatabaseNotesRepository(databasePath: path)
+            _ = try await repository?.fetchNotes(includeDeleted: false)
+            let created = try snapshotDirectories().subtracting(before)
+            XCTAssertFalse(created.isEmpty)
+            repository = nil
+            XCTAssertTrue(created.intersection(try snapshotDirectories()).isEmpty)
+        }
     }
 
     // MARK: - Kept rows and their titles
