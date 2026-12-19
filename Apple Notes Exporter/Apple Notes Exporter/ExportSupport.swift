@@ -1276,28 +1276,39 @@ func tarDirectory(at sourceURL: URL, to destinationURL: URL) throws {
 
 /// Zip `sourceURL` (a directory) to `destinationURL`.
 ///
-/// NSFileCoordinator's .forUploading intent is what Finder's "Compress" uses,
-/// so the archive matches what a user would produce by hand. Synchronous and
-/// throwing: the caller needs to know whether the artifact was actually
-/// written before it reports success and deletes the staging directory.
+/// The archive holds one root folder named after `sourceURL`, the layout
+/// Finder's "Compress" produces. Synchronous and throwing: the caller needs to
+/// know whether the artifact was actually written before it reports success
+/// and deletes the staging directory.
+///
+/// This used NSFileCoordinator's .forUploading intent until it turned out to
+/// shift dates. A ZIP entry's DOS date and time is local time with no zone.
+/// .forUploading stores the UTC time only in an Info-ZIP 0x5455 extended
+/// timestamp, which `ditto -x -k` ignores; ditto then reads the DOS time as
+/// standard time, so a file modified during daylight saving time came back
+/// an hour late. `ditto -c -k` avoids that but writes no ZIP64 records, which
+/// breaks archives over 4 GB for every other unzipper. StreamingZIPWriter
+/// writes both UTC fields and ZIP64, streams to disk, and records folder
+/// entries, so the folder dates the exporter sets survive as well.
 func zipDirectory(at sourceURL: URL, to destinationURL: URL) throws {
-    let coordinator = NSFileCoordinator()
-    var coordinationError: NSError?
-    var writeError: Error?
-
-    coordinator.coordinate(readingItemAt: sourceURL, options: [.forUploading], error: &coordinationError) { zippedURL in
-        do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                try FileManager.default.removeItem(at: destinationURL)
-            }
-            try FileManager.default.copyItem(at: zippedURL, to: destinationURL)
-        } catch {
-            writeError = error
+    // Build the archive under a hidden name next to the destination and rename it
+    // into place only once it is complete. A failed or killed export then never
+    // leaves a truncated file under the final name, and an archive already there
+    // survives until the new one is ready to replace it.
+    let partialURL = destinationURL.deletingLastPathComponent()
+        .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).partial")
+    do {
+        try StreamingZIPWriter().archiveDirectory(at: sourceURL, to: partialURL)
+        guard rename(partialURL.path, destinationURL.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Could not move the archive to \(destinationURL.path): \(String(cString: strerror(errno))).",
+            ])
         }
+    } catch {
+        try? FileManager.default.removeItem(at: partialURL)
+        throw error
     }
-
-    if let coordinationError { throw coordinationError }
-    if let writeError { throw writeError }
 }
 
 /// A path in `directory` that collides with nothing already there.

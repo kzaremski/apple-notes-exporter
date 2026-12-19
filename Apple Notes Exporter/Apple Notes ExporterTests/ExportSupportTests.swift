@@ -1912,25 +1912,275 @@ final class ExportSupportTests: XCTestCase {
         let archive = root.appendingPathComponent("Apple Notes Export.zip")
         try zipDirectory(at: source, to: archive)
 
-        let unpacked = root.appendingPathComponent("unpacked")
-        try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
-        let unzip = Process()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unzip.arguments = ["-x", "-k", archive.path, unpacked.path]
-        try unzip.run()
-        unzip.waitUntilExit()
+        for tool in ZipExtractor.allCases {
+            let unpacked = try extractZip(archive, with: tool, into: root)
+            let restored = unpacked.appendingPathComponent("Apple Notes Export/iCloud/Notes/Old Note.md")
+            XCTAssertEqual(
+                try modificationTime(of: restored),
+                modified.timeIntervalSince1970,
+                accuracy: 2,
+                "modification date did not survive the archive (\(tool))"
+            )
+        }
+    }
 
-        let restored = unpacked.appendingPathComponent("Apple Notes Export/iCloud/Notes/Old Note.md")
-        let attrs = try FileManager.default.attributesOfItem(atPath: restored.path)
-        let restoredModified = attrs[.modificationDate] as? Date
+    // A ZIP entry's DOS date and time is local wall-clock time. An archive
+    // whose only UTC copy of the date is a field the extractor ignores comes
+    // back an hour off for dates in daylight saving time (bug 1.4). Each case
+    // zips and extracts with the process time zone set, so the result does not
+    // depend on the zone of the machine running the tests.
+    private static let zipTestTimeZones = ["UTC", "America/Denver", "Europe/Berlin"]
 
-        XCTAssertNotNil(restoredModified)
-        XCTAssertEqual(
-            restoredModified!.timeIntervalSince1970,
-            modified.timeIntervalSince1970,
-            accuracy: 2,
-            "modification date did not survive the archive"
+    func test_zipDirectory_preservesWinterModificationDateInEveryTimeZone() throws {
+        // 2014-01-15 17:53:20 UTC: standard time in Denver and Berlin.
+        try assertZipRoundTripsModificationDate(Date(timeIntervalSince1970: 1_389_808_400))
+    }
+
+    func test_zipDirectory_preservesSummerModificationDateInEveryTimeZone() throws {
+        // 2014-07-04 18:00:00 UTC: daylight saving time in Denver and Berlin.
+        try assertZipRoundTripsModificationDate(Date(timeIntervalSince1970: 1_404_496_800))
+    }
+
+    func test_zipDirectory_datesSurviveExtractionInAnotherTimeZone() throws {
+        // Archived in Denver summer, unpacked in Berlin: the restored instant
+        // must be the same, which only holds if the archive carries UTC.
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Apple Notes Export")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let note = source.appendingPathComponent("Summer.md")
+        try Data("sun".utf8).write(to: note)
+        let modified = Date(timeIntervalSince1970: 1_404_496_800)
+        try setExportFileTimestamps(note, creationDate: modified, modificationDate: modified)
+
+        let archive = root.appendingPathComponent("Apple Notes Export.zip")
+        try withProcessTimeZone("America/Denver") {
+            try zipDirectory(at: source, to: archive)
+        }
+        try withProcessTimeZone("Europe/Berlin") {
+            for tool in ZipExtractor.allCases {
+                let unpacked = try extractZip(archive, with: tool, into: root)
+                XCTAssertEqual(
+                    try modificationTime(of: unpacked.appendingPathComponent("Apple Notes Export/Summer.md")),
+                    modified.timeIntervalSince1970,
+                    accuracy: 2,
+                    "Denver archive unpacked in Berlin with \(tool) moved the date"
+                )
+            }
+        }
+    }
+
+    func test_zipDirectory_preservesFolderModificationDates() throws {
+        // The exporter stamps folders with their notes' dates; the archive
+        // needs folder entries for those to come back.
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Apple Notes Export")
+        let folder = source.appendingPathComponent("iCloud/Trips")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: folder.appendingPathComponent("a.md"))
+        let folderDate = Date(timeIntervalSince1970: 1_404_496_800)
+        try setExportFileTimestamps(folder, creationDate: folderDate, modificationDate: folderDate)
+
+        let archive = root.appendingPathComponent("Apple Notes Export.zip")
+        try zipDirectory(at: source, to: archive)
+
+        for tool in ZipExtractor.allCases {
+            let unpacked = try extractZip(archive, with: tool, into: root)
+            XCTAssertEqual(
+                try modificationTime(of: unpacked.appendingPathComponent("Apple Notes Export/iCloud/Trips")),
+                folderDate.timeIntervalSince1970,
+                accuracy: 2,
+                "folder date did not survive the archive (\(tool))"
+            )
+        }
+    }
+
+    func test_zipDirectory_archiveHasOneRootFolderAndNoAppleDoubleFiles() throws {
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Trip Notes")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let note = source.appendingPathComponent("a.md")
+        try Data("x".utf8).write(to: note)
+        // An extended attribute would become a "._a.md" entry if the zip
+        // carried Mac metadata inline.
+        let set = Process()
+        set.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        set.arguments = ["-w", "com.example.test", "value", note.path]
+        try set.run()
+        set.waitUntilExit()
+        XCTAssertEqual(set.terminationStatus, 0)
+
+        let archive = root.appendingPathComponent("Trip Notes.zip")
+        try zipDirectory(at: source, to: archive)
+
+        let entries = try zipEntryNames(archive)
+        XCTAssertTrue(entries.contains("Trip Notes/a.md"), "entries: \(entries)")
+        for entry in entries {
+            XCTAssertTrue(entry.hasPrefix("Trip Notes/"), "entry outside the root folder: \(entry)")
+            XCTAssertFalse(entry.contains("__MACOSX"), "unexpected Mac metadata entry: \(entry)")
+            XCTAssertFalse(
+                (entry as NSString).lastPathComponent.hasPrefix("._"),
+                "unexpected AppleDouble entry: \(entry)"
+            )
+        }
+    }
+
+    func test_streamingZIPWriter_zip64RecordsExtractWithDittoAndUnzip() throws {
+        // Real ZIP64 needs files or archives past 4 GB, too slow for a unit
+        // test, so force the ZIP64 records onto a small tree and check both
+        // extractors still read contents and dates from them.
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Apple Notes Export")
+        try FileManager.default.createDirectory(
+            at: source.appendingPathComponent("iCloud/Notes"), withIntermediateDirectories: true
         )
+        let note = source.appendingPathComponent("iCloud/Notes/Big.md")
+        let body = String(repeating: "zip64 ", count: 50_000)
+        try Data(body.utf8).write(to: note)
+        let modified = Date(timeIntervalSince1970: 1_404_496_800)
+        try setExportFileTimestamps(note, creationDate: modified, modificationDate: modified)
+
+        let archive = root.appendingPathComponent("Apple Notes Export.zip")
+        var writer = StreamingZIPWriter()
+        writer.forceZIP64 = true
+        try writer.archiveDirectory(at: source, to: archive)
+
+        let bytes = try Data(contentsOf: archive)
+        XCTAssertNotNil(
+            bytes.range(of: Data([0x50, 0x4B, 0x06, 0x06])),
+            "forced archive has no ZIP64 end of central directory record"
+        )
+
+        let test = Process()
+        test.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        test.arguments = ["-tq", archive.path]
+        test.standardOutput = FileHandle.nullDevice
+        try test.run()
+        test.waitUntilExit()
+        XCTAssertEqual(test.terminationStatus, 0, "unzip -t rejected the ZIP64 archive")
+
+        for tool in ZipExtractor.allCases {
+            let unpacked = try extractZip(archive, with: tool, into: root)
+            let restored = unpacked.appendingPathComponent("Apple Notes Export/iCloud/Notes/Big.md")
+            XCTAssertEqual(try String(contentsOf: restored, encoding: .utf8), body, "\(tool) content")
+            XCTAssertEqual(
+                try modificationTime(of: restored), modified.timeIntervalSince1970, accuracy: 2,
+                "\(tool) date"
+            )
+        }
+    }
+
+    func test_zipDirectory_failureLeavesNoPartialArchive() throws {
+        let root = try makeTempDirectory()
+        let missing = root.appendingPathComponent("Not There")
+        let archive = root.appendingPathComponent("Not There.zip")
+        XCTAssertThrowsError(try zipDirectory(at: missing, to: archive))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+    }
+
+    private func assertZipRoundTripsModificationDate(
+        _ modified: Date, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        for zone in Self.zipTestTimeZones {
+            try withProcessTimeZone(zone) {
+                let root = try makeTempDirectory()
+                let source = root.appendingPathComponent("Apple Notes Export")
+                try FileManager.default.createDirectory(
+                    at: source.appendingPathComponent("iCloud/Notes"), withIntermediateDirectories: true
+                )
+                let note = source.appendingPathComponent("iCloud/Notes/Note.md")
+                try Data("dated".utf8).write(to: note)
+                try setExportFileTimestamps(note, creationDate: modified, modificationDate: modified)
+
+                let archive = root.appendingPathComponent("Apple Notes Export.zip")
+                try zipDirectory(at: source, to: archive)
+
+                for tool in ZipExtractor.allCases {
+                    let unpacked = try extractZip(archive, with: tool, into: root)
+                    let restored = unpacked.appendingPathComponent("Apple Notes Export/iCloud/Notes/Note.md")
+                    XCTAssertEqual(
+                        try modificationTime(of: restored),
+                        modified.timeIntervalSince1970,
+                        accuracy: 2,
+                        "date moved in \(zone) extracting with \(tool)",
+                        file: file, line: line
+                    )
+                }
+            }
+        }
+    }
+
+    private enum ZipExtractor: String, CaseIterable, CustomStringConvertible {
+        case ditto, unzip
+        var description: String { rawValue }
+    }
+
+    /// Unpack `archive` into a fresh folder under `root` and return it.
+    private func extractZip(_ archive: URL, with tool: ZipExtractor, into root: URL) throws -> URL {
+        let unpacked = root.appendingPathComponent("unpacked-\(tool)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
+        let process = Process()
+        switch tool {
+        case .ditto:
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            process.arguments = ["-x", "-k", archive.path, unpacked.path]
+        case .unzip:
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            process.arguments = ["-q", archive.path, "-d", unpacked.path]
+        }
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "\(tool) could not expand the archive")
+        return unpacked
+    }
+
+    private func zipEntryNames(_ archive: URL) throws -> [String] {
+        let list = Process()
+        list.executableURL = URL(fileURLWithPath: "/usr/bin/zipinfo")
+        list.arguments = ["-1", archive.path]
+        let pipe = Pipe()
+        list.standardOutput = pipe
+        try list.run()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        list.waitUntilExit()
+        XCTAssertEqual(list.terminationStatus, 0)
+        return out.split(separator: "\n").map(String.init)
+    }
+
+    private func modificationTime(of url: URL) throws -> TimeInterval {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        return try XCTUnwrap(attrs[.modificationDate] as? Date).timeIntervalSince1970
+    }
+
+    /// Run `body` with TZ set for this process and every tool it launches.
+    private func withProcessTimeZone(_ identifier: String, _ body: () throws -> Void) throws {
+        let previous = getenv("TZ").map { String(cString: $0) }
+        setenv("TZ", identifier, 1)
+        tzset()
+        defer {
+            if let previous { setenv("TZ", previous, 1) } else { unsetenv("TZ") }
+            tzset()
+        }
+
+        // Confirm child processes really see the zone, or the test proves
+        // nothing: print the UTC offset of a July date.
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/bin/date")
+        probe.arguments = ["-r", "1404496800", "+%z"]
+        let pipe = Pipe()
+        probe.standardOutput = pipe
+        try probe.run()
+        let offset = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        probe.waitUntilExit()
+        let expected = TimeZone(identifier: identifier).map { zone -> String in
+            let seconds = zone.secondsFromGMT(for: Date(timeIntervalSince1970: 1_404_496_800))
+            let sign = seconds < 0 ? "-" : "+"
+            return String(format: "%@%02d%02d", sign, abs(seconds) / 3600, abs(seconds) % 3600 / 60)
+        }
+        XCTAssertEqual(offset, expected, "child process did not pick up TZ=\(identifier)")
+
+        try body()
     }
 
     func test_tarDirectory_roundTripsAndPreservesModificationDates() throws {
@@ -2004,6 +2254,45 @@ final class ExportSupportTests: XCTestCase {
 
         let size = (try FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? Int) ?? 0
         XCTAssertGreaterThan(size, 5, "stale file should have been replaced by a real archive")
+    }
+
+    func test_zipDirectory_failureKeepsTheExistingArchive() throws {
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Apple Notes Export")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let unreadable = source.appendingPathComponent("locked.md")
+        try Data("secret".utf8).write(to: unreadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: unreadable.path)
+        }
+
+        let archive = root.appendingPathComponent("Apple Notes Export.zip")
+        let previous = Data("previous archive".utf8)
+        try previous.write(to: archive)
+
+        XCTAssertThrowsError(try zipDirectory(at: source, to: archive))
+        XCTAssertEqual(try Data(contentsOf: archive), previous, "a failed export must not touch the existing archive")
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(),
+            ["Apple Notes Export", "Apple Notes Export.zip"],
+            "a failed export must not leave a partial file behind"
+        )
+    }
+
+    func test_zipDirectory_successLeavesNoPartialFile() throws {
+        let root = try makeTempDirectory()
+        let source = root.appendingPathComponent("Apple Notes Export")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: source.appendingPathComponent("note.md"))
+
+        let archive = root.appendingPathComponent("Apple Notes Export.zip")
+        try zipDirectory(at: source, to: archive)
+
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(),
+            ["Apple Notes Export", "Apple Notes Export.zip"]
+        )
     }
 
     // MARK: - healManifestPaths
