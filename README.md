@@ -228,7 +228,7 @@ If the exporter shows a folder that Apple Notes does not (or the other way round
 
 Five actions are available in the Shortcuts app under "Apple Notes Exporter":
 
-* **Export Notes** - Every CLI export option except the DOCX typography and page setup flags (`--docx-font`, `--docx-font-size`, `--docx-page-size`, `--docx-landscape`, `--docx-margin`, `--docx-line-spacing`): format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes, filename date prefix, and font family and size.
+* **Export Notes** - Every CLI export option except the page setup and DOCX typography flags (`--page-size`, `--landscape`, `--split`, `--docx-font`, `--docx-font-size`, `--docx-page-size`, `--docx-landscape`, `--docx-margin`, `--docx-line-spacing`): format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes, filename date prefix, and font family and size.
 * **List Notes** - Notes matching the same filters, for feeding into the rest of a shortcut.
 * **List Accounts** - Returns a list of available note accounts.
 * **List Folders** - Returns a list of folders, optionally filtered by account.
