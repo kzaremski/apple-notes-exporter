@@ -52,7 +52,7 @@ Many choose to do all of their note taking and planning through Apple Notes beca
 * **RTF** - Rich text format. Opens in WordPad (Windows) or TextEdit (macOS). **Configurable:** font family and font size.
 * **TXT** - Plain text, no formatting or images.
 * **DOCX** - Microsoft Word format for Office and Google Docs. Bold, italic, headings, lists and text colors are kept. **Configurable:** body font (Calibri, Aptos, Arial, Helvetica, Times New Roman, Georgia, Cambria, Courier New) and size (8 to 72 pt, default Calibri 11 pt); headings scale with the body size. CLI: `--docx-font` and `--docx-font-size`; MCP: `docx_font` and `docx_font_size`. Page setup: page size (Letter, A4, A5, Legal, Tabloid; default Letter), orientation, one margin for all sides (0.25 to 2 in, default 1 in) and line spacing (default 1.08, single, 1.15, 1.5, double). CLI: `--docx-page-size`, `--docx-landscape`, `--docx-margin` (points, or with a unit such as `1in` or `2cm`) and `--docx-line-spacing`; MCP: `docx_page_size`, `docx_landscape`, `docx_margin` and `docx_line_spacing`. Shortcuts exports always use Calibri 11 pt on Letter with 1 in margins. Word substitutes a font that is not installed.
-* **ODT** - OpenDocument text for LibreOffice and other open-source editors. Uses the same font and page setup as DOCX; with the default page setup the paper and margins are left to the app that opens the file.
+* **ODT** - OpenDocument text for LibreOffice and other open-source editors. Uses the same font and page setup as DOCX.
 * **EPUB** - E-book format for Kindle, Apple Books, and other e-readers. Archives follow the EPUB 3 OCF layout (uncompressed `mimetype` first) so Apple Books can open them.
 
 ### Structured / data formats

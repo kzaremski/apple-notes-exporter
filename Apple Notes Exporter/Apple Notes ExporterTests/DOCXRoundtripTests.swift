@@ -352,12 +352,18 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertTrue(styles.contains(#"w:line="480""#))
     }
 
-    func test_odt_default_pageSetup_matchesTheLegacyStyles() throws {
-        XCTAssertEqual(ODTStyles.stylesXML(for: .defaultConfiguration), Self.legacyODTStylesXML)
+    func test_odt_default_pageSetup_writesLetterWithOneInchMargins() throws {
+        // Written even at the defaults, so a reader set to A4 still gets Letter.
         let note = sampleNote(html: "<p>Hi.</p>")
         for data in [note.toODT(), note.toODT(configuration: pageSetup())] {
-            let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8)
-            XCTAssertEqual(styles, Self.legacyODTStylesXML)
+            let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8) ?? ""
+            XCTAssertTrue(styles.contains(#"fo:page-width="8.5in" fo:page-height="11in" style:print-orientation="portrait" fo:margin-top="1in" fo:margin-bottom="1in" fo:margin-left="1in" fo:margin-right="1in""#), styles)
+            XCTAssertTrue(styles.contains(#"<style:master-page style:name="Standard" style:page-layout-name="PageLayout1"/>"#), styles)
+            // Apart from the page sections, the styles are what they were.
+            let withoutPage = styles.replacingOccurrences(
+                of: #"\n<office:automatic-styles>[\s\S]*</office:master-styles>"#, with: "", options: .regularExpression)
+            XCTAssertEqual(withoutPage, Self.legacyODTStylesXML)
+            XCTAssertNoThrow(try XMLDocument(xmlString: styles, options: []))
         }
     }
 
@@ -388,8 +394,6 @@ final class DOCXRoundtripTests: XCTestCase {
     func test_odt_lineSpacing_onTheDefaultParagraphStyle() throws {
         let styles = ODTStyles.stylesXML(for: pageSetup(spacing: .oneFifteen))
         XCTAssertTrue(styles.contains(#"<style:default-style style:family="paragraph"><style:paragraph-properties fo:line-height="115%"/><style:text-properties"#), styles)
-        // Line spacing alone does not add a page layout.
-        XCTAssertFalse(styles.contains("page-layout"), styles)
         XCTAssertNoThrow(try XMLDocument(xmlString: styles, options: []))
         XCTAssertEqual(DOCXConfiguration.LineSpacing.single.odfLineHeight, "100%")
         XCTAssertEqual(DOCXConfiguration.LineSpacing.oneAndAHalf.odfLineHeight, "150%")

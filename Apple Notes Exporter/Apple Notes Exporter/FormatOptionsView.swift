@@ -584,7 +584,7 @@ struct DOCXOptionsView: View {
                 .frame(width: 150)
             }
 
-            Text("The margin applies to all four sides, from 18 pt (0.25 in) to 144 pt (2 in). ODT files leave the paper and margins to the app that opens them until you change size, orientation or margin from Letter, Portrait and 72 pt; Default line spacing is Word's 1.08 in DOCX and the app's own in ODT.")
+            Text("The margin applies to all four sides, from 18 pt (0.25 in) to 144 pt (2 in). Default line spacing is Word's 1.08 in DOCX and the app's own in ODT.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

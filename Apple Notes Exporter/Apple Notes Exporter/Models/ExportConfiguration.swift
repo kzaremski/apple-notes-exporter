@@ -704,14 +704,6 @@ struct DOCXConfiguration: ExportConfigurable, Equatable {
         return min(max(marginPoints, Self.marginRange.lowerBound), Self.marginRange.upperBound)
     }
 
-    /// True when size, orientation and margin are all the defaults. ODT then
-    /// writes no page layout, exactly as before page setup existed.
-    var hasDefaultPageSetup: Bool {
-        pageSize == Self.defaultPageSize
-            && orientation == .portrait
-            && clampedMarginPoints == Self.defaultMarginPoints
-    }
-
     /// Font size range, shared the same way as `marginRange`. It matches the
     /// RTF stepper and covers the usual 9-12pt.
     static let sizeRange: ClosedRange<Double> = 8...72

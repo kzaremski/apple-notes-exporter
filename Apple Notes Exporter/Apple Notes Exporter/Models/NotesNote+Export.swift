@@ -2546,11 +2546,10 @@ enum ODTStyles {
         return text + "in"
     }
 
-    /// The page layout and the "Standard" master page that uses it, or nil
-    /// at the default page setup. ODT never carried a page layout before, so
-    /// at the defaults the opening app keeps choosing the paper and margins.
-    static func pageLayoutXML(for configuration: DOCXConfiguration) -> (automatic: String, master: String)? {
-        guard !configuration.hasDefaultPageSetup else { return nil }
+    /// The page layout and the "Standard" master page that uses it. Always
+    /// written, so the chosen paper and margins hold even in an app whose
+    /// own default differs (LibreOffice set to A4, say).
+    static func pageLayoutXML(for configuration: DOCXConfiguration) -> (automatic: String, master: String) {
         let paper = configuration.pageSize.odfLengths
         let landscape = configuration.orientation == .landscape
         let width = landscape ? paper.height : paper.width
@@ -2578,7 +2577,7 @@ enum ODTStyles {
             .map { "<style:paragraph-properties fo:line-height=\"\($0)\"/>" } ?? ""
         // ODF orders these sections: styles, automatic styles, master styles.
         let pageLayout = pageLayoutXML(for: configuration)
-        let pageSections = pageLayout.map { "\n\($0.automatic)\n\($0.master)" } ?? ""
+        let pageSections = "\n\(pageLayout.automatic)\n\(pageLayout.master)"
         return """
         <?xml version="1.0" encoding="UTF-8"?>
         <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2">

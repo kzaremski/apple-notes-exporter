@@ -1524,7 +1524,6 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(decoded.orientation, .portrait)
         XCTAssertEqual(decoded.marginPoints, 72)
         XCTAssertEqual(decoded.lineSpacing, .default)
-        XCTAssertTrue(decoded.hasDefaultPageSetup)
 
         // Nested in the container, too.
         var configs = ExportConfigurations.default
@@ -1555,7 +1554,6 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(config.marginPoints, 72)
         XCTAssertEqual(config.lineSpacing, .default)
         XCTAssertEqual(config.lineSpacing.wordLine, 259)
-        XCTAssertTrue(config.hasDefaultPageSetup)
     }
 
     func test_docxMarginArgument_acceptsPointsAndUnits() throws {
@@ -1593,7 +1591,6 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(config.orientation, .landscape)
         XCTAssertEqual(config.marginPoints, 54)
         XCTAssertEqual(config.lineSpacing, .oneAndAHalf)
-        XCTAssertFalse(config.hasDefaultPageSetup)
 
         // Nil arguments leave settings alone; MCP passes landscape false.
         XCTAssertNil(config.apply(pageSize: nil, landscape: nil, margin: nil, lineSpacing: nil))
