@@ -120,7 +120,10 @@ struct ExportStatusTreeView: View {
     /// found when the user scrolls back down. Nothing happens while only
     /// problems are shown: the user is looking at those, not at the run.
     private func follow(_ id: String?, with proxy: ScrollViewProxy) {
-        guard followsCurrentNote, !onlyProblems, let id else { return }
+        // A finished run keeps its last note as current; jumping to it when
+        // the filter is turned off would pull the user away from what they
+        // were looking at. A retry sets the run running again.
+        guard followsCurrentNote, !onlyProblems, tree.runStatus == .running, let id else { return }
         for ancestor in tree.ancestorIds(of: id) {
             expanded.insert(ancestor)
             collapsed.remove(ancestor)
@@ -386,6 +389,9 @@ private struct ExportNoteRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // The blank space between the title and the status glyph belongs to
+        // the row too, so right-clicking it opens the note's menu.
+        .contentShape(Rectangle())
     }
 }
 

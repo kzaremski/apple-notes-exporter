@@ -436,8 +436,48 @@ final class ExportStatusTreeTests: XCTestCase {
         let archive = root.appendingPathComponent("Exported Notes.zip")
         tree.setArtifact(archive)
         XCTAssertEqual(tree.artifactURL, archive)
+        // Recorded, but not on disk: nothing to reveal.
+        XCTAssertNil(tree.revealURL(for: "n1"))
+        try Data("zip".utf8).write(to: archive)
         XCTAssertEqual(tree.revealURL(for: "n1"), archive)
         XCTAssertEqual(tree.revealURL(for: folderA), archive)
+    }
+
+    func test_singleArtifactRun_finderFallsBackToTheArtifactFolder() throws {
+        let root = try makeOutputRoot()
+        for kind: ExportRunOutputKind in [.archive, .singleFile] {
+            let tree = ExportStatusTree(publishInterval: 0)
+            tree.reset()
+            tree.replaceLayout(with: [placement("n1", folder: "A", account: "iCloud", root: root)])
+            tree.beginOutput(kind: kind, artifactFolderURL: root)
+
+            // A cancelled or failed run has no artifact: every row offers
+            // the folder it would have gone in.
+            tree.finishCancelled()
+            XCTAssertNil(tree.revealURL(for: "n1"), "\(kind)")
+            XCTAssertEqual(tree.finderURL(for: "n1")?.path, root.path, "\(kind)")
+            XCTAssertEqual(tree.finderURL(for: folderA)?.path, root.path, "\(kind)")
+            XCTAssertEqual(tree.finderURL(for: account)?.path, root.path, "\(kind)")
+            XCTAssertNil(tree.finderURL(for: "nope"), "\(kind)")
+
+            // An artifact moved or deleted since the run: the folder again.
+            let artifact = root.appendingPathComponent(kind == .archive ? "Gone.zip" : "Gone.md")
+            tree.setArtifact(artifact)
+            XCTAssertEqual(tree.finderURL(for: "n1")?.path, root.path, "\(kind)")
+            try Data("x".utf8).write(to: artifact)
+            XCTAssertEqual(tree.finderURL(for: "n1"), artifact, "\(kind)")
+            try FileManager.default.removeItem(at: artifact)
+
+            tree.reset()
+            XCTAssertNil(tree.finderURL(for: "n1"))
+        }
+
+        // No fallback once the folder itself is gone.
+        let tree = ExportStatusTree(publishInterval: 0)
+        tree.reset()
+        tree.replaceLayout(with: [placement("n1", folder: "A", account: "iCloud", root: root)])
+        tree.beginOutput(kind: .archive, artifactFolderURL: root.appendingPathComponent("missing"))
+        XCTAssertNil(tree.finderURL(for: "n1"))
     }
 
     func test_replaceLayout_keepsOutputKindAndArtifact() throws {
@@ -524,6 +564,10 @@ final class ExportStatusTreeTests: XCTestCase {
 
     func test_prepareRetry_resetsOnlyFailedAndCancelledNotes() {
         let tree = makeTree()
+        let oldFile = URL(fileURLWithPath: "/tmp/does-not-matter/One.md")
+        tree.recordOutput(ExportNoteOutput(fileURL: oldFile, attachmentFolderURL: nil), for: "n1")
+        tree.recordOutput(ExportNoteOutput(fileURL: oldFile, attachmentFolderURL: nil), for: "n2")
+        XCTAssertNotNil(tree.noteOutput(for: "n1"))
         tree.addMessage("✗ boom", for: "n1")
         tree.recordAttachmentFailures(1, for: "n1")
         tree.setStatus("n1", .failed)
@@ -540,6 +584,8 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertEqual(tree.status(of: "n4"), .cancelled)
         XCTAssertEqual(tree.messages(for: "n1"), [])
         XCTAssertEqual(tree.failedAttachmentCount(for: "n1"), 0)
+        XCTAssertNil(tree.noteOutput(for: "n1"), "the old attempt's path survived the reset")
+        XCTAssertNotNil(tree.noteOutput(for: "n2"), "a note that was not reset lost its path")
         XCTAssertEqual(tree.runStatus, .running)
         XCTAssertEqual(tree.counts(for: folderA)[.pending], 2)
         XCTAssertEqual(tree.counts(for: folderA)[.failed], 0)

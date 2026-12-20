@@ -143,7 +143,28 @@ class ExportViewModel: ObservableObject {
         let placements: [NoteExportPlacement]
         let hierarchy: [String: [String: [NotesNote]]]
         let internalLinkMap: [String: String]
+        /// A sync run's manifest as the run left it in memory: healed,
+        /// holding every note the run wrote, and kept even when the run was
+        /// cancelled or failed before saving it. The copy on disk can be the
+        /// one from before the run.
+        let syncTracker: SyncManifestTracker?
     }
+
+    /// The settings a retry exports with: the finished run's, kept apart
+    /// from the user's `configurations` so the retry never changes (or
+    /// saves) what the user has chosen. Nil outside a retry.
+    private var retryConfigurations: ExportConfigurations?
+
+    /// The settings the export path reads.
+    private var activeConfigurations: ExportConfigurations {
+        retryConfigurations ?? configurations
+    }
+
+    /// True from the moment `exportNotes` starts until it returns. A
+    /// cancelled run sets its state to `.cancelled` before its in-flight
+    /// notes have drained and before its tail has run, so the state alone
+    /// cannot say the run is over.
+    @Published private(set) var isRunningExport = false
 
     /// Kept from the last run that wrote a folder tree. Nil for archive and
     /// Single File runs, and for runs that failed before laying out notes.
@@ -198,6 +219,13 @@ class ExportViewModel: ObservableObject {
             Logger.noteExport.warning("Export requested while a retry is running; ignored")
             return
         }
+        // The same for a run that is still draining after a cancel.
+        guard !isRunningExport else {
+            Logger.noteExport.warning("Export requested while another export is finishing; ignored")
+            return
+        }
+        isRunningExport = true
+        defer { isRunningExport = false }
         // A new export replaces the last run the sheet could reopen.
         clearRunState()
         // Keep a tree laid out by prepareStatusTree just before the sheet
@@ -219,7 +247,7 @@ class ExportViewModel: ObservableObject {
         // archive will land, so the archive has a single tidy root and the
         // user's chosen folder is never littered with loose note files. The
         // staging folder is removed once the archive exists.
-        let archiveFormat = configurations.incrementalSync ? nil : configurations.archiveFormat
+        let archiveFormat = activeConfigurations.incrementalSync ? nil : activeConfigurations.archiveFormat
         let makeZip = archiveFormat != nil
 
         // In zip mode the destination may be the archive the user named in the
@@ -232,7 +260,7 @@ class ExportViewModel: ObservableObject {
         // itself buries the whole tree inside a folder called "Exported Notes.md"
         // and the final write then collides with that folder.
         let singleFileURL: URL? =
-            (!makeZip && configurations.concatenateOutput && format.supportsConcatenation)
+            (!makeZip && activeConfigurations.concatenateOutput && format.supportsConcatenation)
             ? concatenatedExportURL(destination: destinationURL, format: format)
             : nil
 
@@ -252,14 +280,22 @@ class ExportViewModel: ObservableObject {
         // Per-note paths are recorded only for a folder tree. An archive's
         // notes sit in a staging folder that is removed once it is archived,
         // and Single File writes no file per note, so the artifact stands in.
-        statusTree.beginOutput(kind: makeZip ? .archive : (singleFileURL != nil ? .singleFile : .folder))
+        // The folder the artifact lands in is what Show in Finder falls back
+        // to when the run ends without one.
+        if makeZip {
+            statusTree.beginOutput(kind: .archive, artifactFolderURL: archiveURL.deletingLastPathComponent())
+        } else if singleFileURL != nil {
+            statusTree.beginOutput(kind: .singleFile, artifactFolderURL: outputURL)
+        } else {
+            statusTree.beginOutput(kind: .folder)
+        }
 
         do {
             if makeZip {
                 try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
             }
             // Incremental sync: load existing manifest and filter to new/changed notes
-            let isSync = configurations.incrementalSync
+            let isSync = activeConfigurations.incrementalSync
 
             // The selection was made against the snapshot the GUI loaded, which
             // may be long out of date. Re-read NoteStore once and resolve the
@@ -481,8 +517,8 @@ class ExportViewModel: ObservableObject {
                 notesWithPaths: simplifiedPairs,
                 outputRoot: outputURL,
                 format: format,
-                addDatePrefix: configurations.addDateToFilename,
-                dateFormat: configurations.filenameDateFormat.rawValue,
+                addDatePrefix: activeConfigurations.addDateToFilename,
+                dateFormat: activeConfigurations.filenameDateFormat.rawValue,
                 existingManifest: activeManifest,
                 avoidFilesOnDisk: isSync
             )
@@ -495,19 +531,20 @@ class ExportViewModel: ObservableObject {
                 retryContext = RetryContext(
                     format: format,
                     includeAttachments: includeAttachments,
-                    configurations: configurations,
+                    configurations: activeConfigurations,
                     outputURL: outputURL,
                     isSync: isSync,
                     placements: notesWithPaths,
                     hierarchy: hierarchy,
-                    internalLinkMap: internalLinkMap
+                    internalLinkMap: internalLinkMap,
+                    syncTracker: syncTracker
                 )
                 statusTree.setRetryAvailable(true)
             }
 
             // Check if we should concatenate all notes into a single file
             let canConcatenate = format.supportsConcatenation
-            if configurations.concatenateOutput && canConcatenate {
+            if activeConfigurations.concatenateOutput && canConcatenate {
                 try await exportNotesConcatenated(
                     notesWithPaths,
                     format: format,
@@ -550,7 +587,7 @@ class ExportViewModel: ObservableObject {
                     try setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
                 } catch {
                     log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
-                    Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription, privacy: .public)")
+                    Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription)")
                 }
             }
 
@@ -571,7 +608,7 @@ class ExportViewModel: ObservableObject {
             // Not when concatenating: there is no exported tree to index, and
             // outputURL is then the folder the user saved the file into, so
             // this would write an index.html into every directory under it.
-            if format == .html && !configurations.concatenateOutput && configurations.html.writeFolderIndexes {
+            if format == .html && !activeConfigurations.concatenateOutput && activeConfigurations.html.writeFolderIndexes {
                 try writeHTMLFolderIndexes(underRoot: outputURL)
             }
 
@@ -750,7 +787,7 @@ class ExportViewModel: ObservableObject {
                         noteTitle: note.title,
                         creationDate: note.creationDate,
                         modificationDate: note.modificationDate,
-                        sharedAttachmentsFolder: configurations.sharedAttachmentsFolder,
+                        sharedAttachmentsFolder: activeConfigurations.sharedAttachmentsFolder,
                         repository: repository
                     )
                     attachmentPaths = attachments.paths
@@ -800,7 +837,7 @@ class ExportViewModel: ObservableObject {
 
         if format == .pdf {
             // For PDF, the concatenated content is HTML — render it
-            let pdfConfig = configurations.pdf
+            let pdfConfig = activeConfigurations.pdf
             let pageSize = pdfConfig.pageSize.dimensions
             let margins = pdfConfig.htmlConfiguration.toPDFEdgeInsets()
             let pdfConfiguration = HtmlToPdf.PDFConfiguration(
@@ -930,9 +967,9 @@ class ExportViewModel: ObservableObject {
         } else {
             // Fallback: generate unique filename by hitting the filesystem
             let baseFilename: String
-            if configurations.addDateToFilename {
+            if activeConfigurations.addDateToFilename {
                 let formatter = DateFormatter()
-                formatter.dateFormat = configurations.filenameDateFormat.rawValue
+                formatter.dateFormat = activeConfigurations.filenameDateFormat.rawValue
                 let datePrefix = formatter.string(from: note.creationDate)
                 baseFilename = "\(datePrefix) \(note.sanitizedFileName)"
             } else {
@@ -961,7 +998,7 @@ class ExportViewModel: ObservableObject {
                 noteTitle: note.title,
                 creationDate: note.creationDate,
                 modificationDate: note.modificationDate,
-                sharedAttachmentsFolder: configurations.sharedAttachmentsFolder,
+                sharedAttachmentsFolder: activeConfigurations.sharedAttachmentsFolder,
                 repository: repository,
                 tracker: tracker
             )
@@ -980,7 +1017,7 @@ class ExportViewModel: ObservableObject {
         var vectorPages: Int?
         if format == .pdfVector {
             try Task.checkCancellation()
-            vectorPages = try writePaperVectorPDF(for: note, to: fileURL, configuration: configurations.pdfVector)
+            vectorPages = try writePaperVectorPDF(for: note, to: fileURL, configuration: activeConfigurations.pdfVector)
         }
 
         // Handle PDF export separately (binary format, requires WebKit).
@@ -997,7 +1034,7 @@ class ExportViewModel: ObservableObject {
             try Task.checkCancellation()
 
             // Use PDF configuration
-            let pdfConfig = configurations.pdf
+            let pdfConfig = activeConfigurations.pdf
 
             // Apply page size and margin configuration
             let pageSize = pdfConfig.pageSize.dimensions
@@ -1088,7 +1125,7 @@ class ExportViewModel: ObservableObject {
 
         // The same folder exportNoteAttachments wrote into.
         let attachmentFolderURL: URL? = attachmentPaths.isEmpty ? nil : attachmentExportLocation(
-            sharedDump: configurations.sharedAttachmentsFolder,
+            sharedDump: activeConfigurations.sharedAttachmentsFolder,
             outputRoot: outputRootURL ?? directory,
             noteDirectory: directory,
             noteBaseName: uniqueBaseName,
@@ -1108,7 +1145,7 @@ class ExportViewModel: ObservableObject {
     /// archive or Single File run, or when none of `noteIds` failed or was
     /// cancelled.
     func retryNotes(_ noteIds: [String]) async {
-        guard let context = retryContext, !isRetrying, !exportState.isExporting else { return }
+        guard let context = retryContext, !isBusy else { return }
         let requested = Set(noteIds)
         let candidates = context.placements.filter { placement in
             guard requested.contains(placement.note.id) else { return false }
@@ -1120,16 +1157,16 @@ class ExportViewModel: ObservableObject {
         guard !placements.isEmpty else { return }
 
         isRetrying = true
-        // The run's settings, not whatever the settings say now. Put back
-        // afterwards, so a retry never changes what the user has chosen.
-        let currentConfigurations = configurations
-        configurations = context.configurations
+        // The run's settings, not whatever the settings say now. The user's
+        // `configurations` are left alone, so nothing the view saves on a
+        // settings change can pick up the run's.
+        retryConfigurations = context.configurations
         // The run's link targets, so links to and from these notes resolve
         // to the same files they did in the run.
         internalLinkMap = context.internalLinkMap
         defer {
             internalLinkMap = [:]
-            configurations = currentConfigurations
+            retryConfigurations = nil
             isRetrying = false
         }
 
@@ -1151,12 +1188,14 @@ class ExportViewModel: ObservableObject {
                 try FileManager.default.createDirectory(at: placement.folderURL, withIntermediateDirectories: true)
             }
 
-            // The manifest as the run left it on disk, so a retried note that
-            // was synced before is written over its old file.
-            let manifest: SyncManifest? = context.isSync
-                ? (SyncManifest.load(from: outputURL) ?? .empty(format: format))
-                : nil
-            let syncTracker = manifest.map { SyncManifestTracker(manifest: $0) }
+            // The manifest the run worked from, not the one on disk: a
+            // cancelled or failed sync never saved its own, so the disk copy
+            // can still list a moved note at the path the run gave up (and
+            // whose name the run may have handed to another note), and lacks
+            // the notes the run wrote. A retried note that was synced before
+            // is written over its old file.
+            let syncTracker = context.syncTracker
+            let manifest: SyncManifest? = await syncTracker?.getManifest()
 
             try await exportNotesConcurrently(
                 placements,
@@ -1171,7 +1210,8 @@ class ExportViewModel: ObservableObject {
 
             // Saved even when cancelled: it only gains notes whose files were
             // written, and leaving them out would have the next sync write
-            // them a second time beside the first.
+            // them a second time beside the first. That includes the run's
+            // own notes when the run never got to save it.
             if let syncTracker {
                 await syncTracker.finishRun(pruned: [])
                 try await syncTracker.getManifest().save(to: outputURL)
@@ -1190,9 +1230,9 @@ class ExportViewModel: ObservableObject {
                 try setExportFolderTimestamps(hierarchy: context.hierarchy, outputURL: outputURL)
             } catch {
                 log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
-                Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription, privacy: .public)")
+                Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription)")
             }
-            if format == .html && configurations.html.writeFolderIndexes {
+            if format == .html && activeConfigurations.html.writeFolderIndexes {
                 try writeHTMLFolderIndexes(underRoot: outputURL)
             }
 
@@ -1231,9 +1271,10 @@ class ExportViewModel: ObservableObject {
         shouldCancel = true
     }
 
-    /// True while an export or a retry is running.
+    /// True while an export or a retry is running, including a cancelled
+    /// export that is still draining its in-flight notes.
     var isBusy: Bool {
-        exportState.isExporting || isRetrying
+        exportState.isExporting || isRetrying || isRunningExport
     }
 
     /// Whether there is a finished run the export sheet can show again:
@@ -1241,7 +1282,7 @@ class ExportViewModel: ObservableObject {
     /// retried. Closing the sheet keeps the run; only a new export (or
     /// `clearLastRun`) drops it.
     var hasFinishedRun: Bool {
-        guard !isRetrying else { return false }
+        guard !isRetrying, !isRunningExport else { return false }
         switch exportState {
         case .completed, .cancelled, .error:
             return true
@@ -1376,9 +1417,9 @@ class ExportViewModel: ObservableObject {
             accountName: accountName,
             concatenating: concatenating,
             attachmentResources: resources,
-            rtfFontFamily: configurations.rtf.fontFamily.rtfFontName,
-            rtfFontSize: configurations.rtf.fontSizePoints,
-            latexTemplate: configurations.latex.template
+            rtfFontFamily: activeConfigurations.rtf.fontFamily.rtfFontName,
+            rtfFontSize: activeConfigurations.rtf.fontSizePoints,
+            latexTemplate: activeConfigurations.latex.template
         )
     }
 
@@ -1387,7 +1428,7 @@ class ExportViewModel: ObservableObject {
         // Force inline base64 image embedding so the DOCX/ODT converters
         // can extract image bytes from the HTML and package them inside
         // the ZIP regardless of the user's HTML preferences.
-        var binaryHTMLConfig = configurations.html
+        var binaryHTMLConfig = activeConfigurations.html
         binaryHTMLConfig.embedImagesInline = true
         binaryHTMLConfig.linkEmbeddedImages = false
 
@@ -1401,9 +1442,9 @@ class ExportViewModel: ObservableObject {
 
         switch format {
         case .docx:
-            return noteWithHTML.toDOCX(configuration: configurations.docx)
+            return noteWithHTML.toDOCX(configuration: activeConfigurations.docx)
         case .odt:
-            return noteWithHTML.toODT(configuration: configurations.docx)
+            return noteWithHTML.toODT(configuration: activeConfigurations.docx)
         case .epub:
             return noteWithHTML.toEPUB()
         default:
@@ -1448,8 +1489,8 @@ class ExportViewModel: ObservableObject {
         // Shared with the CLI so the two cannot disagree about, say, whether
         // Markdown carries its images inline.
         let htmlConfig = config
-            ?? targetFormat.map { htmlConfiguration(for: $0, base: configurations.html) }
-            ?? configurations.html
+            ?? targetFormat.map { htmlConfiguration(for: $0, base: activeConfigurations.html) }
+            ?? activeConfigurations.html
 
         // Generate HTML on-demand during export if not already present
         let htmlBody: String

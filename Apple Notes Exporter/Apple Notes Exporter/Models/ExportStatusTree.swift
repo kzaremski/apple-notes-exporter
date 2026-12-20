@@ -200,6 +200,9 @@ final class ExportStatusTree: ObservableObject {
     /// What the finished run produced: the output folder, the archive or the
     /// Single File. Nil until the run completes.
     private(set) var artifactURL: URL?
+    /// Archive and Single File runs: the folder the artifact is written
+    /// into, which Show in Finder falls back to when there is no artifact.
+    private var artifactFolderURL: URL?
     /// Folder runs only: the file each finished note was written to.
     private var noteOutputs: [String: ExportNoteOutput] = [:]
     /// The directory each account and folder's notes go to, from the layout.
@@ -254,7 +257,10 @@ final class ExportStatusTree: ObservableObject {
     /// or Single File run, otherwise the note's file or the container's
     /// folder. Nil when there is nothing on disk to show yet.
     func revealURL(for id: String) -> URL? {
-        if producesSingleArtifact { return artifactURL }
+        if producesSingleArtifact {
+            guard let url = artifactURL, FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return url
+        }
         guard let node = nodes[id] else { return nil }
         switch node.kind {
         case .note:
@@ -269,10 +275,19 @@ final class ExportStatusTree: ObservableObject {
     /// What Show in Finder selects for an item: `revealURL(for:)` when there
     /// is one, otherwise the nearest folder on disk at or above where the item
     /// would have gone, up to the output root. A failed note has no file, so
-    /// it falls back to its folder. Nil when none of those exist.
+    /// it falls back to its folder. An archive or Single File run without
+    /// its artifact (cancelled, failed, or moved since) falls back to the
+    /// folder the artifact goes in. Nil when none of those exist.
     func finderURL(for id: String) -> URL? {
         if let url = revealURL(for: id) { return url }
-        guard outputKind == .folder, let node = nodes[id] else { return nil }
+        if producesSingleArtifact {
+            guard nodes[id] != nil, let folder = artifactFolderURL else { return nil }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { return nil }
+            return folder
+        }
+        guard let node = nodes[id] else { return nil }
         var current: String? = node.kind == .note ? node.parentId : id
         var outermost: URL?
         while let containerId = current {
@@ -387,6 +402,7 @@ final class ExportStatusTree: ObservableObject {
         containerFolderURLs = [:]
         outputKind = .folder
         artifactURL = nil
+        artifactFolderURL = nil
         retryAvailable = false
         headerSummary = nil
         currentNoteId = nil
@@ -543,9 +559,11 @@ final class ExportStatusTree: ObservableObject {
     // MARK: - Output Locations
 
     /// Say what this run writes. Called as the run starts, after the layout
-    /// is in place.
-    func beginOutput(kind: ExportRunOutputKind) {
+    /// is in place. `artifactFolderURL` is where an archive or Single File
+    /// will be written; it is ignored for a folder run.
+    func beginOutput(kind: ExportRunOutputKind, artifactFolderURL: URL? = nil) {
         outputKind = kind
+        self.artifactFolderURL = kind == .folder ? nil : artifactFolderURL
         artifactURL = nil
         noteOutputs = [:]
         markDirty()
