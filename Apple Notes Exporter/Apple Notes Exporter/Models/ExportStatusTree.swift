@@ -48,8 +48,9 @@ enum ExportItemStatus: Int, CaseIterable {
         }
     }
 
-    /// What "Errors Only" shows. Warnings are included on purpose.
-    var isProblem: Bool { self == .failed || self == .warning }
+    /// What the tree's Show Only Problems keeps: notes that failed, were
+    /// cancelled or finished with warnings.
+    var isProblem: Bool { self == .failed || self == .warning || self == .cancelled }
 
     fileprivate var rank: Int {
         switch self {
@@ -70,7 +71,8 @@ struct ExportStatusCounts: Equatable {
     var finished: Int {
         self[.succeeded] + self[.warning] + self[.failed] + self[.cancelled]
     }
-    var problems: Int { self[.failed] + self[.warning] }
+    /// Notes whose status `isProblem`.
+    var problems: Int { self[.failed] + self[.warning] + self[.cancelled] }
 
     subscript(status: ExportItemStatus) -> Int {
         get { byStatus[status.rawValue] }
@@ -341,13 +343,32 @@ final class ExportStatusTree: ObservableObject {
         rootIds.reduce(ExportStatusCounts()) { $0.adding(counts(for: $1)) }
     }
 
-    /// True when the item, or anything under it, failed or has a warning.
+    /// True when the item, or anything under it, failed, was cancelled or
+    /// has warnings. Goes by status, so a note still exporting is not a
+    /// problem yet even if a warning was already logged for it.
     func hasProblems(_ id: String) -> Bool {
         guard let node = nodes[id] else { return false }
         switch node.kind {
         case .note: return statuses[id]?.isProblem ?? false
         case .account, .folder: return counts(for: id).problems > 0
         }
+    }
+
+    /// True when any note in the tree is a problem.
+    var hasAnyProblems: Bool { overallCounts.problems > 0 }
+
+    /// The rows to list under a container, or at the top level when `id` is
+    /// nil, in tree order. With `onlyProblems`, only the notes that are a
+    /// problem and the containers that hold one: what Show Only Problems
+    /// leaves in the tree.
+    func visibleChildIds(of id: String?, onlyProblems: Bool) -> [String] {
+        let ids: [String]
+        if let id {
+            ids = nodes[id]?.childIds ?? []
+        } else {
+            ids = rootIds
+        }
+        return onlyProblems ? ids.filter { hasProblems($0) } : ids
     }
 
     // MARK: - Building

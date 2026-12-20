@@ -27,12 +27,17 @@ import AppKit
 ///
 /// Observes only the status tree, which publishes at most a few times a
 /// second, never the view model, which publishes on every log line.
-/// Containers start collapsed. With `errorsOnly` the tree shows only items
-/// that failed or have a warning, and opens the containers that hold them.
+/// Containers start collapsed.
+///
+/// With `onlyProblems` (Show Only Problems in the context menu) the tree
+/// shows only notes that failed, were cancelled or have warnings, under the
+/// containers that hold them, which open on their own.
 ///
 /// With `followsCurrentNote` the tree opens the folders down to the note being
 /// exported and keeps it scrolled into view. Scrolling away from that row lets
-/// go; scrolling back until it is on screen picks the follow up again.
+/// go; scrolling back until it is on screen picks the follow up again. While
+/// only problems are shown the tree does not follow; turning the filter off
+/// picks the follow up again.
 ///
 /// Right-clicking a row offers Show in Finder, and Retry for notes that failed
 /// or were cancelled once the run is over. `onRetry` receives the note ids to
@@ -40,35 +45,28 @@ import AppKit
 @MainActor
 struct ExportStatusTreeView: View {
     @EnvironmentObject var tree: ExportStatusTree
-    var errorsOnly = false
+    @Binding var onlyProblems: Bool
     var followsCurrentNote = false
     var onRetry: (@MainActor ([String]) -> Void)?
 
     @State private var expanded: Set<String> = []
-    /// Containers the user closed while Errors Only had opened them.
+    /// Containers the user closed while Show Only Problems had opened them.
     @State private var collapsed: Set<String> = []
     /// Whether the tree is keeping the current note in view. Cleared when the
     /// current note's row scrolls out of view, set again when it scrolls back.
     @State private var following = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if visibleRoots.isEmpty {
-                VStack {
-                    Spacer()
-                    Text(emptyMessage)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-                .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
-            } else {
-                ScrollViewReader { proxy in
+        ScrollViewReader { proxy in
+            Group {
+                if visibleRoots.isEmpty {
+                    emptyState
+                } else {
                     SwiftUI.List {
                         ForEach(visibleRoots, id: \.self) { id in
                             ExportStatusNodeView(
                                 id: id,
-                                errorsOnly: errorsOnly,
+                                onlyProblems: $onlyProblems,
                                 isExpanded: isExpanded,
                                 setExpanded: setExpanded,
                                 onNoteVisibility: noteVisibilityChanged,
@@ -77,19 +75,52 @@ struct ExportStatusTreeView: View {
                         }
                     }
                     .finderListStyle()
-                    .onChange(of: tree.currentNoteId) { id in
-                        follow(id, with: proxy)
-                    }
+                    // Right-clicking empty space below the rows. Rows have
+                    // their own menus, which include the same toggle.
+                    .contextMenu { ShowOnlyProblemsToggle(isOn: $onlyProblems) }
+                }
+            }
+            .onChange(of: tree.currentNoteId) { id in
+                follow(id, with: proxy)
+            }
+            .onChange(of: onlyProblems) { on in
+                if on {
+                    // Open every container that holds a problem, including
+                    // ones the user closed before.
+                    collapsed = []
+                } else {
+                    following = true
+                    follow(tree.currentNoteId, with: proxy)
                 }
             }
         }
     }
 
+    private var emptyState: some View {
+        VStack(spacing: 6) {
+            Spacer()
+            Text(emptyMessage)
+                .foregroundColor(.secondary)
+            if showsNoProblems {
+                Button("Show All Notes") { onlyProblems = false }
+                    .buttonStyle(LinkButtonStyle())
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .contextMenu {
+            if !tree.rootIds.isEmpty { ShowOnlyProblemsToggle(isOn: $onlyProblems) }
+        }
+        .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
+    }
+
     /// Open the path to the current note and, while following, scroll to it.
     /// The path opens even when not following, so the row is there to be
-    /// found when the user scrolls back down.
+    /// found when the user scrolls back down. Nothing happens while only
+    /// problems are shown: the user is looking at those, not at the run.
     private func follow(_ id: String?, with proxy: ScrollViewProxy) {
-        guard followsCurrentNote, let id else { return }
+        guard followsCurrentNote, !onlyProblems, let id else { return }
         for ancestor in tree.ancestorIds(of: id) {
             expanded.insert(ancestor)
             collapsed.remove(ancestor)
@@ -102,18 +133,24 @@ struct ExportStatusTreeView: View {
     }
 
     /// Only the current note's row matters: it leaving view means the user
-    /// scrolled away, and it coming back means they scrolled to it.
+    /// scrolled away, and it coming back means they scrolled to it. Rows
+    /// that come and go because of the filter say nothing about scrolling.
     private func noteVisibilityChanged(_ id: String, _ visible: Bool) {
-        guard followsCurrentNote, id == tree.currentNoteId else { return }
+        guard followsCurrentNote, !onlyProblems, id == tree.currentNoteId else { return }
         following = visible
     }
 
     private var visibleRoots: [String] {
-        errorsOnly ? tree.rootIds.filter { tree.hasProblems($0) } : tree.rootIds
+        tree.visibleChildIds(of: nil, onlyProblems: onlyProblems)
+    }
+
+    /// The filter is on, there are notes, and none of them is a problem.
+    private var showsNoProblems: Bool {
+        onlyProblems && !tree.rootIds.isEmpty
     }
 
     private var emptyMessage: String {
-        if errorsOnly && !tree.rootIds.isEmpty { return "No errors or warnings" }
+        if showsNoProblems { return "No problems in this export" }
         // Idle here means the sheet is up but the export has not listed its notes yet.
         if case .idle = tree.runStatus { return "Preparing export..." }
         return "No notes to show"
@@ -136,7 +173,7 @@ struct ExportStatusTreeView: View {
         Binding(
             get: {
                 if expanded.contains(id) { return true }
-                return errorsOnly && !collapsed.contains(id) && tree.hasProblems(id)
+                return onlyProblems && !collapsed.contains(id) && tree.hasProblems(id)
             },
             set: { open in
                 if open {
@@ -151,6 +188,16 @@ struct ExportStatusTreeView: View {
     }
 }
 
+/// The checkable Show Only Problems item, on every menu of the tree.
+private struct ShowOnlyProblemsToggle: View {
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle("Show Only Problems", isOn: $isOn)
+            .help("Show only notes that failed, were cancelled or have warnings")
+    }
+}
+
 // MARK: - Rows
 
 /// One account, folder or note. A container builds its children only while
@@ -159,7 +206,7 @@ struct ExportStatusTreeView: View {
 private struct ExportStatusNodeView: View {
     @EnvironmentObject var tree: ExportStatusTree
     let id: String
-    let errorsOnly: Bool
+    @Binding var onlyProblems: Bool
     let isExpanded: @MainActor (String) -> Binding<Bool>
     let setExpanded: @MainActor ([String], Bool) -> Void
     let onNoteVisibility: @MainActor (String, Bool) -> Void
@@ -179,7 +226,7 @@ private struct ExportStatusNodeView: View {
                     ForEach(visibleChildren(of: node), id: \.self) { childId in
                         ExportStatusNodeView(
                             id: childId,
-                            errorsOnly: errorsOnly,
+                            onlyProblems: $onlyProblems,
                             isExpanded: isExpanded,
                             setExpanded: setExpanded,
                             onNoteVisibility: onNoteVisibility,
@@ -214,6 +261,8 @@ private struct ExportStatusNodeView: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
+        Divider()
+        ShowOnlyProblemsToggle(isOn: $onlyProblems)
     }
 
     @ViewBuilder
@@ -227,6 +276,8 @@ private struct ExportStatusNodeView: View {
         Divider()
         Button("Expand All") { setExpanded(tree.containerIds(under: node.id), true) }
         Button("Collapse All") { setExpanded(tree.containerIds(under: node.id), false) }
+        Divider()
+        ShowOnlyProblemsToggle(isOn: $onlyProblems)
     }
 
     private func showInFinderButton(_ id: String) -> some View {
@@ -249,7 +300,7 @@ private struct ExportStatusNodeView: View {
     }
 
     private func visibleChildren(of node: ExportStatusTree.Node) -> [String] {
-        errorsOnly ? node.childIds.filter { tree.hasProblems($0) } : node.childIds
+        tree.visibleChildIds(of: node.id, onlyProblems: onlyProblems)
     }
 }
 

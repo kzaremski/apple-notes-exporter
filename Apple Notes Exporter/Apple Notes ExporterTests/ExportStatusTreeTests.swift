@@ -161,7 +161,8 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertEqual(counts[.processed], 0)
         XCTAssertEqual(counts[.pending], 0)
         XCTAssertEqual(counts.total, 3)
-        XCTAssertEqual(counts.problems, 1)
+        // Failed and cancelled; a success is not a problem.
+        XCTAssertEqual(counts.problems, 2)
     }
 
     func test_processed_canStillFail() {
@@ -556,6 +557,84 @@ final class ExportStatusTreeTests: XCTestCase {
         done.finishCompleted()
         XCTAssertEqual(done.prepareRetry(["n1"]), [])
         XCTAssertEqual(done.runStatus, .completed)
+    }
+
+    // MARK: - Show Only Problems
+
+    private var onMyMac: String { ExportStatusTree.accountNodeId("On My Mac") }
+
+    func test_showOnlyProblems_offListsEverythingInTreeOrder() {
+        let tree = makeTree()
+        tree.setStatus("n1", .failed)
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: false), [account, onMyMac])
+        XCTAssertEqual(tree.visibleChildIds(of: folderA, onlyProblems: false), ["n1", "n2", folderB])
+        XCTAssertEqual(tree.visibleChildIds(of: "n1", onlyProblems: false), [])
+        XCTAssertEqual(tree.visibleChildIds(of: "missing", onlyProblems: false), [])
+    }
+
+    func test_showOnlyProblems_keepsFailedCancelledAndWarningNotesUnderTheirContainers() {
+        let tree = makeTree()
+        tree.setStatus("n1", .succeeded)
+        tree.addMessage("x", for: "n3", isWarning: true)
+        tree.setStatus("n3", .succeeded)  // becomes a warning
+        tree.setStatus("n4", .cancelled)
+        XCTAssertEqual(tree.status(of: "n3"), .warning)
+
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: true), [account, onMyMac])
+        XCTAssertEqual(tree.visibleChildIds(of: account, onlyProblems: true), [folderA])
+        // n1 succeeded and n2 is still waiting; only the folder holding n3 stays.
+        XCTAssertEqual(tree.visibleChildIds(of: folderA, onlyProblems: true), [folderB])
+        XCTAssertEqual(tree.visibleChildIds(of: folderB, onlyProblems: true), ["n3"])
+        XCTAssertEqual(tree.visibleChildIds(of: onMyMac, onlyProblems: true), ["n4"])
+        XCTAssertTrue(tree.hasAnyProblems)
+
+        // A failure shows next to the folder that holds the warning.
+        tree.setStatus("n2", .failed)
+        XCTAssertEqual(tree.visibleChildIds(of: folderA, onlyProblems: true), ["n2", folderB])
+    }
+
+    func test_showOnlyProblems_dropsWholeAccountsWithoutProblems() {
+        let tree = makeTree()
+        tree.setStatus("n1", .failed)
+        tree.setStatus("n4", .succeeded)
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: true), [account])
+        XCTAssertEqual(tree.visibleChildIds(of: folderA, onlyProblems: true), ["n1"])
+        XCTAssertTrue(tree.hasProblems(account))
+        XCTAssertFalse(tree.hasProblems(onMyMac))
+        XCTAssertFalse(tree.hasProblems(folderB))
+    }
+
+    func test_showOnlyProblems_isEmptyWhenNothingWentWrong() {
+        let tree = makeTree()
+        tree.setStatus("n1", .succeeded)
+        tree.setStatus("n3", .processed)
+        tree.setStatus("n4", .succeeded)
+        // A warning logged mid-export is not a problem until the note ends with it.
+        tree.setStatus("n2", .exporting)
+        tree.addMessage("x", for: "n2", isWarning: true)
+        XCTAssertFalse(tree.hasAnyProblems)
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: true), [])
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: false).count, 2)
+
+        tree.setStatus("n2", .succeeded)  // ends as a warning
+        XCTAssertTrue(tree.hasAnyProblems)
+        XCTAssertEqual(tree.visibleChildIds(of: folderA, onlyProblems: true), ["n2"])
+    }
+
+    func test_showOnlyProblems_retriedNotesLeaveTheFilter() {
+        let tree = makeTree()
+        tree.setStatus("n1", .failed)
+        tree.setStatus("n4", .cancelled)
+        tree.finishCompleted()
+        tree.prepareRetry(["n1"])
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: true), [onMyMac])
+        tree.setStatus("n1", .exporting)
+        tree.setStatus("n1", .failed)
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: true), [account, onMyMac])
+
+        tree.reset()
+        XCTAssertFalse(tree.hasAnyProblems)
+        XCTAssertEqual(tree.visibleChildIds(of: nil, onlyProblems: true), [])
     }
 
     func test_finderURL_fallsBackToNearestExistingFolder() throws {
