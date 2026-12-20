@@ -744,19 +744,27 @@ struct ExportConfigurations: Codable {
 
     // MARK: - UserDefaults Persistence
 
-    private static let userDefaultsKey = "ExportConfigurations"
+    static let userDefaultsKey = "ExportConfigurations"
 
     static func load() -> ExportConfigurations {
-        guard let data = UserDefaults.standard.data(forKey: userDefaultsKey),
-              let configurations = try? JSONDecoder().decode(ExportConfigurations.self, from: data) else {
-            return .default
-        }
-        return configurations
+        load(from: .standard) ?? .default
+    }
+
+    /// The configurations saved in `defaults`, or nil when nothing is saved
+    /// or what is saved no longer decodes. Shortcuts uses the nil to tell
+    /// "the app never saved options" apart from "the app saved the defaults".
+    static func load(from defaults: UserDefaults) -> ExportConfigurations? {
+        guard let data = defaults.data(forKey: userDefaultsKey) else { return nil }
+        return try? JSONDecoder().decode(ExportConfigurations.self, from: data)
     }
 
     func save() {
+        save(to: .standard)
+    }
+
+    func save(to defaults: UserDefaults) {
         if let data = try? JSONEncoder().encode(self) {
-            UserDefaults.standard.set(data, forKey: Self.userDefaultsKey)
+            defaults.set(data, forKey: Self.userDefaultsKey)
         }
     }
 

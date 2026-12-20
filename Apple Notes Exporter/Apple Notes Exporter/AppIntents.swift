@@ -122,6 +122,176 @@ enum FilenameDateFormatOption: String, AppEnum {
     }
 }
 
+// MARK: - DOCX/ODT Font
+
+@available(macOS 13.0, *)
+enum DOCXFontOption: String, AppEnum {
+    case calibri, aptos, arial, helvetica, timesNewRoman, georgia, cambria, courierNew
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "DOCX/ODT Font"
+
+    // Literal, not derived from wordFontName: Shortcuts reads these at build
+    // time from the metadata, which cannot evaluate a computed property.
+    static var caseDisplayRepresentations: [DOCXFontOption: DisplayRepresentation] = [
+        .calibri: "Calibri",
+        .aptos: "Aptos",
+        .arial: "Arial",
+        .helvetica: "Helvetica",
+        .timesNewRoman: "Times New Roman",
+        .georgia: "Georgia",
+        .cambria: "Cambria",
+        .courierNew: "Courier New",
+    ]
+
+    var toDOCXFontFamily: DOCXConfiguration.FontFamily {
+        switch self {
+        case .calibri:       return .calibri
+        case .aptos:         return .aptos
+        case .arial:         return .arial
+        case .helvetica:     return .helvetica
+        case .timesNewRoman: return .timesNewRoman
+        case .georgia:       return .georgia
+        case .cambria:       return .cambria
+        case .courierNew:    return .courierNew
+        }
+    }
+}
+
+// MARK: - Page Size
+
+@available(macOS 13.0, *)
+enum PageSizeOption: String, AppEnum {
+    case letter, a4, a5, legal, tabloid
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Page Size"
+
+    static var caseDisplayRepresentations: [PageSizeOption: DisplayRepresentation] = [
+        .letter: "Letter", .a4: "A4", .a5: "A5", .legal: "Legal", .tabloid: "Tabloid",
+    ]
+
+    var toPageSize: PDFConfiguration.PageSize {
+        switch self {
+        case .letter:  return .letter
+        case .a4:      return .a4
+        case .a5:      return .a5
+        case .legal:   return .legal
+        case .tabloid: return .tabloid
+        }
+    }
+}
+
+// MARK: - Vector PDF Split
+
+/// One case per `PDFVectorConfiguration.SplitToken`, like `--split`: the iPad
+/// split is only meaningful together with which iPad and which way up.
+@available(macOS 13.0, *)
+enum VectorSplitOption: String, AppEnum {
+    case fitPage, iPad11Portrait, iPad11Landscape, iPad13Portrait, iPad13Landscape
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Vector PDF Split"
+
+    static var caseDisplayRepresentations: [VectorSplitOption: DisplayRepresentation] = [
+        .fitPage: "Fit Page",
+        .iPad11Portrait: "11-inch iPad, Portrait",
+        .iPad11Landscape: "11-inch iPad, Landscape",
+        .iPad13Portrait: "13-inch iPad, Portrait",
+        .iPad13Landscape: "13-inch iPad, Landscape",
+    ]
+
+    var toSplitToken: PDFVectorConfiguration.SplitToken {
+        switch self {
+        case .fitPage:         return .fitPage
+        case .iPad11Portrait:  return .iPad11Portrait
+        case .iPad11Landscape: return .iPad11Landscape
+        case .iPad13Portrait:  return .iPad13Portrait
+        case .iPad13Landscape: return .iPad13Landscape
+        }
+    }
+}
+
+// MARK: - Shortcut Configuration
+
+/// The export options a Shortcut sets on every run, whatever the app saved.
+///
+/// These describe this particular export (where it goes, in what shape, with
+/// or without attachments), so they always come from the Shortcut's own
+/// parameters. The app's saved destination, incremental sync, attachment and
+/// filename settings belong to its export sheet and are never read here.
+struct ShortcutGeneralOptions: Equatable {
+    var includeAttachments = false
+    var sharedAttachmentsFolder = false
+    var addDateToFilename = false
+    var filenameDateFormat: FilenameDateFormat = .iso
+    var concatenateOutput = false
+    var incrementalSync = false
+    var writeHTMLFolderIndexes = false
+}
+
+/// Format settings a Shortcut sets explicitly. Nil leaves the base value, which
+/// is the app's saved option or the built-in default. Core types rather than
+/// the AppEnums so the builder needs no macOS 13 gate and is testable.
+struct ShortcutFormatOverrides: Equatable {
+    var htmlFontFamily: HTMLConfiguration.FontFamily?
+    var htmlFontSize: Double?
+    var docxFont: DOCXConfiguration.FontFamily?
+    var docxFontSize: Double?
+    /// Applies to PDF and Vector PDF, like the CLI's --page-size.
+    var pageSize: PDFConfiguration.PageSize?
+    var vectorSplit: PDFVectorConfiguration.SplitToken?
+}
+
+struct ShortcutOptionError: Error, Equatable {
+    let message: String
+}
+
+enum ShortcutExportConfiguration {
+    /// Build the configurations a Shortcut export runs with.
+    ///
+    /// Format options (HTML, PDF, Vector PDF, LaTeX, RTF, DOCX/ODT) start from
+    /// what the app saved in `defaults` when `useAppFormatOptions` is on, and
+    /// from the defaults when it is off or nothing decodable is saved. The
+    /// general options and then the overrides are applied on top, so an
+    /// explicit parameter always wins. Invalid values are rejected with the
+    /// same message the CLI prints for them.
+    static func build(
+        useAppFormatOptions: Bool,
+        defaults: UserDefaults,
+        general: ShortcutGeneralOptions,
+        overrides: ShortcutFormatOverrides
+    ) -> Result<ExportConfigurations, ShortcutOptionError> {
+        let saved = useAppFormatOptions ? ExportConfigurations.load(from: defaults) : nil
+        let base = saved ?? .default
+
+        var configs = ExportConfigurations.default
+        configs.html = base.html
+        configs.pdf = base.pdf
+        configs.pdfVector = base.pdfVector
+        configs.latex = base.latex
+        configs.rtf = base.rtf
+        configs.docx = base.docx
+
+        configs.includeAttachments = general.includeAttachments
+        configs.sharedAttachmentsFolder = general.sharedAttachmentsFolder
+        configs.addDateToFilename = general.addDateToFilename
+        configs.filenameDateFormat = general.filenameDateFormat
+        configs.concatenateOutput = general.concatenateOutput
+        configs.incrementalSync = general.incrementalSync
+        configs.html.writeFolderIndexes = general.writeHTMLFolderIndexes
+
+        if let family = overrides.htmlFontFamily { configs.html.fontFamily = family }
+        if let size = overrides.htmlFontSize { configs.html.fontSizePoints = size }
+        if let pageSize = overrides.pageSize {
+            configs.pdf.pageSize = pageSize
+            configs.pdfVector.pageSize = pageSize
+        }
+        if let split = overrides.vectorSplit { configs.pdfVector.apply(split) }
+        if let message = configs.docx.apply(font: overrides.docxFont?.cliToken, size: overrides.docxFontSize) {
+            return .failure(ShortcutOptionError(message: message))
+        }
+        return .success(configs)
+    }
+}
+
 // MARK: - Export Notes Intent
 
 @available(macOS 13.0, *)
@@ -201,11 +371,28 @@ struct ExportNotesIntent: AppIntent {
     @Parameter(title: "Date Format", description: "Format for the filename date prefix.", default: .iso)
     var dateFormat: FilenameDateFormatOption
 
-    @Parameter(title: "Font Family", description: "Font family for HTML, PDF and RTF output.", default: .system)
-    var fontFamily: FontFamilyOption
+    // MARK: Format options
 
-    @Parameter(title: "Font Size", description: "Font size in points for HTML, PDF and RTF output.", default: 14.0)
-    var fontSize: Double
+    @Parameter(title: "Use App's Format Options", description: "Start from the format options saved in the app (fonts, page setup, LaTeX template and so on). Turn off to start from the defaults. The options below override either.", default: true)
+    var useAppFormatOptions: Bool
+
+    @Parameter(title: "Font Family", description: "Font family for HTML and PDF output. Leave empty to keep the app's or default font.", default: nil)
+    var fontFamily: FontFamilyOption?
+
+    @Parameter(title: "Font Size", description: "Font size in points for HTML and PDF output. Leave empty to keep the app's or default size.")
+    var fontSize: Double?
+
+    @Parameter(title: "DOCX/ODT Font", description: "Body font for DOCX and ODT output. Leave empty to keep the app's or default font.", default: nil)
+    var docxFont: DOCXFontOption?
+
+    @Parameter(title: "DOCX/ODT Font Size", description: "Body font size in points for DOCX and ODT output, 8 to 72. Leave empty to keep the app's or default size.")
+    var docxFontSize: Double?
+
+    @Parameter(title: "Page Size", description: "Paper size for PDF and Vector PDF output. Leave empty to keep the app's or default size.", default: nil)
+    var pageSize: PageSizeOption?
+
+    @Parameter(title: "Vector PDF Split", description: "How much handwriting canvas each Vector PDF page carries. Leave empty to keep the app's or default split.", default: nil)
+    var vectorSplit: VectorSplitOption?
 
     static var parameterSummary: some ParameterSummary {
         Summary("Export notes as \(\.$format) to \(\.$outputPath)") {
@@ -228,8 +415,13 @@ struct ExportNotesIntent: AppIntent {
             \.$htmlIndexes
             \.$datePrefix
             \.$dateFormat
+            \.$useAppFormatOptions
             \.$fontFamily
             \.$fontSize
+            \.$docxFont
+            \.$docxFontSize
+            \.$pageSize
+            \.$vectorSplit
         }
     }
 
@@ -246,6 +438,34 @@ struct ExportNotesIntent: AppIntent {
         }
         if concatenate, let reason = exportFormat.concatenationUnavailableReason {
             return .result(value: "Single File is not available for \(exportFormat.displayName): \(reason)")
+        }
+
+        // Built before anything touches the disk, so a rejected option
+        // leaves no empty destination folder or deleted manifest behind.
+        let configs: ExportConfigurations
+        switch ShortcutExportConfiguration.build(
+            useAppFormatOptions: useAppFormatOptions,
+            defaults: .standard,
+            general: ShortcutGeneralOptions(
+                includeAttachments: includeAttachments,
+                sharedAttachmentsFolder: sharedAttachments,
+                addDateToFilename: datePrefix,
+                filenameDateFormat: dateFormat.toFilenameDateFormat,
+                concatenateOutput: concatenate,
+                incrementalSync: incremental,
+                writeHTMLFolderIndexes: htmlIndexes
+            ),
+            overrides: ShortcutFormatOverrides(
+                htmlFontFamily: fontFamily?.toHTMLFontFamily,
+                htmlFontSize: fontSize,
+                docxFont: docxFont?.toDOCXFontFamily,
+                docxFontSize: docxFontSize,
+                pageSize: pageSize?.toPageSize,
+                vectorSplit: vectorSplit?.toSplitToken
+            )
+        ) {
+        case .success(let built): configs = built
+        case .failure(let error): return .result(value: error.message)
         }
 
         let destinationURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath).standardizedFileURL
@@ -275,24 +495,6 @@ struct ExportNotesIntent: AppIntent {
         if resetSync {
             try? FileManager.default.removeItem(at: workingURL.appendingPathComponent(SyncManifest.filename))
         }
-
-        var configs = ExportConfigurations.default
-        configs.includeAttachments = includeAttachments
-        configs.sharedAttachmentsFolder = sharedAttachments
-        configs.addDateToFilename = datePrefix
-        configs.filenameDateFormat = dateFormat.toFilenameDateFormat
-        configs.concatenateOutput = concatenate
-        configs.incrementalSync = incremental
-        configs.html.writeFolderIndexes = htmlIndexes
-        configs.html = HTMLConfiguration(
-            fontSizePoints: fontSize,
-            fontFamily: fontFamily.toHTMLFontFamily,
-            marginSize: configs.html.marginSize,
-            marginUnit: configs.html.marginUnit,
-            embedImagesInline: configs.html.embedImagesInline,
-            linkEmbeddedImages: configs.html.linkEmbeddedImages,
-            writeFolderIndexes: htmlIndexes
-        )
 
         // Same engine the CLI and the MCP server use, rather than a third
         // export loop that only ever supported a handful of these options.

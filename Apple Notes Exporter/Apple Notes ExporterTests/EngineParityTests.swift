@@ -1621,3 +1621,270 @@ final class EngineParityTests: XCTestCase {
         XCTAssertTrue(viewModel.statusTree.retryAvailable)
     }
 }
+
+/// How the Export Apple Notes Shortcut builds its configurations from the
+/// app's saved format options, its own parameters and the overrides.
+///
+/// Every test reads an isolated UserDefaults suite; nothing here touches the
+/// preferences the real app saved on this machine.
+final class ShortcutConfigurationTests: XCTestCase {
+
+    private func isolatedDefaults() -> UserDefaults {
+        let name = "ShortcutConfigurationTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    /// Format options the app might have saved, every section off its default,
+    /// plus export sheet settings the Shortcut must not pick up.
+    private func customizedAppOptions() -> ExportConfigurations {
+        var configs = ExportConfigurations.default
+        configs.html.fontFamily = .serif
+        configs.html.fontSizePoints = 18
+        configs.html.marginSize = 10
+        configs.html.writeFolderIndexes = true
+        configs.pdf.pageSize = .legal
+        configs.pdfVector.pageSize = .a5
+        configs.pdfVector.orientation = .landscape
+        configs.pdfVector.margin = 12
+        configs.pdfVector.apply(.iPad13Landscape)
+        configs.latex.template = "custom template"
+        configs.rtf.fontFamily = .monospace
+        configs.rtf.fontSizePoints = 20
+        configs.docx = DOCXConfiguration(fontFamily: .georgia, fontSizePoints: 13)
+        configs.includeAttachments = true
+        configs.sharedAttachmentsFolder = true
+        configs.addDateToFilename = true
+        configs.filenameDateFormat = .euDateTime
+        configs.incrementalSync = true
+        configs.destination = ExportDestination(layout: .singleFile, container: .zip)
+        return configs
+    }
+
+    private func build(
+        useApp: Bool = true,
+        defaults: UserDefaults,
+        general: ShortcutGeneralOptions = ShortcutGeneralOptions(),
+        overrides: ShortcutFormatOverrides = ShortcutFormatOverrides()
+    ) throws -> ExportConfigurations {
+        try ShortcutExportConfiguration.build(
+            useAppFormatOptions: useApp, defaults: defaults, general: general, overrides: overrides
+        ).get()
+    }
+
+    private func assertFormatOptionsAreDefaults(
+        _ configs: ExportConfigurations, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let defaults = ExportConfigurations.default
+        XCTAssertEqual(configs.html.fontFamily, defaults.html.fontFamily, file: file, line: line)
+        XCTAssertEqual(configs.html.fontSizePoints, defaults.html.fontSizePoints, file: file, line: line)
+        XCTAssertEqual(configs.html.marginSize, defaults.html.marginSize, file: file, line: line)
+        XCTAssertEqual(configs.pdf.pageSize, defaults.pdf.pageSize, file: file, line: line)
+        XCTAssertEqual(configs.pdfVector.pageSize, defaults.pdfVector.pageSize, file: file, line: line)
+        XCTAssertEqual(configs.pdfVector.orientation, defaults.pdfVector.orientation, file: file, line: line)
+        XCTAssertEqual(configs.pdfVector.splitMode, defaults.pdfVector.splitMode, file: file, line: line)
+        XCTAssertEqual(configs.latex.template, defaults.latex.template, file: file, line: line)
+        XCTAssertEqual(configs.rtf.fontFamily, defaults.rtf.fontFamily, file: file, line: line)
+        XCTAssertEqual(configs.docx, defaults.docx, file: file, line: line)
+    }
+
+    func test_absentSavedOptions_fallsBackToDefaults() throws {
+        let defaults = isolatedDefaults()
+        XCTAssertNil(ExportConfigurations.load(from: defaults))
+        assertFormatOptionsAreDefaults(try build(defaults: defaults))
+    }
+
+    func test_corruptSavedOptions_fallsBackToDefaults() throws {
+        let defaults = isolatedDefaults()
+        defaults.set(Data("not json".utf8), forKey: ExportConfigurations.userDefaultsKey)
+        XCTAssertNil(ExportConfigurations.load(from: defaults))
+        assertFormatOptionsAreDefaults(try build(defaults: defaults))
+
+        // Valid JSON of the wrong shape is just as unusable.
+        defaults.set(Data(#"{"html": 3}"#.utf8), forKey: ExportConfigurations.userDefaultsKey)
+        assertFormatOptionsAreDefaults(try build(defaults: defaults))
+    }
+
+    func test_presentSavedOptions_supplyEveryFormatSection() throws {
+        let defaults = isolatedDefaults()
+        customizedAppOptions().save(to: defaults)
+
+        let configs = try build(defaults: defaults)
+        XCTAssertEqual(configs.html.fontFamily, .serif)
+        XCTAssertEqual(configs.html.fontSizePoints, 18)
+        XCTAssertEqual(configs.html.marginSize, 10)
+        XCTAssertEqual(configs.pdf.pageSize, .legal)
+        XCTAssertEqual(configs.pdfVector.pageSize, .a5)
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.pdfVector.margin, 12)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+        XCTAssertEqual(configs.pdfVector.iPadModel, .thirteenInch)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .landscape)
+        XCTAssertEqual(configs.latex.template, "custom template")
+        XCTAssertEqual(configs.rtf.fontFamily, .monospace)
+        XCTAssertEqual(configs.rtf.fontSizePoints, 20)
+        XCTAssertEqual(configs.docx, DOCXConfiguration(fontFamily: .georgia, fontSizePoints: 13))
+    }
+
+    /// The app's export sheet settings describe the app's last export, not
+    /// this one. The Shortcut's own parameters decide them.
+    func test_presentSavedOptions_doNotLeakExportSheetSettings() throws {
+        let defaults = isolatedDefaults()
+        customizedAppOptions().save(to: defaults)
+
+        let configs = try build(defaults: defaults)
+        XCTAssertFalse(configs.includeAttachments)
+        XCTAssertFalse(configs.sharedAttachmentsFolder)
+        XCTAssertFalse(configs.addDateToFilename)
+        XCTAssertEqual(configs.filenameDateFormat, .iso)
+        XCTAssertFalse(configs.incrementalSync)
+        XCTAssertEqual(configs.destination, ExportDestination())
+        XCTAssertFalse(configs.html.writeFolderIndexes)
+
+        let general = ShortcutGeneralOptions(
+            includeAttachments: true, sharedAttachmentsFolder: true, addDateToFilename: true,
+            filenameDateFormat: .usDate, concatenateOutput: true, incrementalSync: true,
+            writeHTMLFolderIndexes: true
+        )
+        let explicit = try build(defaults: defaults, general: general)
+        XCTAssertTrue(explicit.includeAttachments)
+        XCTAssertTrue(explicit.sharedAttachmentsFolder)
+        XCTAssertTrue(explicit.addDateToFilename)
+        XCTAssertEqual(explicit.filenameDateFormat, .usDate)
+        XCTAssertTrue(explicit.concatenateOutput)
+        XCTAssertNil(explicit.archiveFormat)
+        XCTAssertTrue(explicit.incrementalSync)
+        XCTAssertTrue(explicit.html.writeFolderIndexes)
+        // Still the app's font: the general options touch nothing else in html.
+        XCTAssertEqual(explicit.html.fontFamily, .serif)
+    }
+
+    /// Settings saved before DOCX and Vector PDF existed have no key for
+    /// them; the sections that are there still come through.
+    func test_olderSavedOptions_decodeWithDefaultsForMissingSections() throws {
+        let defaults = isolatedDefaults()
+        let full = try JSONEncoder().encode(customizedAppOptions())
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: full) as? [String: Any])
+        object.removeValue(forKey: "docx")
+        object.removeValue(forKey: "pdfVector")
+        object.removeValue(forKey: "destination")
+        defaults.set(try JSONSerialization.data(withJSONObject: object), forKey: ExportConfigurations.userDefaultsKey)
+
+        let configs = try build(defaults: defaults)
+        XCTAssertEqual(configs.html.fontFamily, .serif)
+        XCTAssertEqual(configs.latex.template, "custom template")
+        XCTAssertEqual(configs.docx, DOCXConfiguration.defaultConfiguration)
+        XCTAssertEqual(configs.pdfVector.splitMode, .fitPage)
+        XCTAssertEqual(configs.pdfVector.pageSize, PDFVectorConfiguration.defaultConfiguration.pageSize)
+    }
+
+    func test_overrides_winOverSavedOptions() throws {
+        let defaults = isolatedDefaults()
+        customizedAppOptions().save(to: defaults)
+
+        let overrides = ShortcutFormatOverrides(
+            htmlFontFamily: .monospace, htmlFontSize: 9,
+            docxFont: .courierNew, docxFontSize: 24,
+            pageSize: .tabloid, vectorSplit: .fitPage
+        )
+        let configs = try build(defaults: defaults, overrides: overrides)
+        XCTAssertEqual(configs.html.fontFamily, .monospace)
+        XCTAssertEqual(configs.html.fontSizePoints, 9)
+        XCTAssertEqual(configs.html.marginSize, 10, "an override replaces only what it names")
+        XCTAssertEqual(configs.docx, DOCXConfiguration(fontFamily: .courierNew, fontSizePoints: 24))
+        XCTAssertEqual(configs.pdf.pageSize, .tabloid)
+        XCTAssertEqual(configs.pdfVector.pageSize, .tabloid)
+        XCTAssertEqual(configs.pdfVector.splitMode, .fitPage)
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.rtf.fontFamily, .monospace)
+    }
+
+    func test_partialOverride_keepsTheRestOfTheSavedSection() throws {
+        let defaults = isolatedDefaults()
+        customizedAppOptions().save(to: defaults)
+
+        let configs = try build(defaults: defaults, overrides: ShortcutFormatOverrides(docxFontSize: 16))
+        XCTAssertEqual(configs.docx, DOCXConfiguration(fontFamily: .georgia, fontSizePoints: 16))
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+
+        let split = try build(defaults: defaults, overrides: ShortcutFormatOverrides(vectorSplit: .iPad11Portrait))
+        XCTAssertEqual(split.pdfVector.splitMode, .iPadScreen)
+        XCTAssertEqual(split.pdfVector.iPadModel, .elevenInch)
+        XCTAssertEqual(split.pdfVector.iPadOrientation, .portrait)
+        XCTAssertEqual(split.pdfVector.pageSize, .a5)
+    }
+
+    func test_toggleOff_ignoresSavedOptionsButAppliesOverrides() throws {
+        let defaults = isolatedDefaults()
+        customizedAppOptions().save(to: defaults)
+
+        assertFormatOptionsAreDefaults(try build(useApp: false, defaults: defaults))
+
+        let configs = try build(
+            useApp: false, defaults: defaults,
+            overrides: ShortcutFormatOverrides(docxFont: .arial, pageSize: .a5, vectorSplit: .iPad11Landscape)
+        )
+        XCTAssertEqual(configs.docx, DOCXConfiguration(fontFamily: .arial, fontSizePoints: 11))
+        XCTAssertEqual(configs.pdf.pageSize, .a5)
+        XCTAssertEqual(configs.pdfVector.pageSize, .a5)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .landscape)
+        XCTAssertEqual(configs.html.fontFamily, ExportConfigurations.default.html.fontFamily)
+        XCTAssertEqual(configs.latex.template, LaTeXConfiguration.defaultTemplate)
+    }
+
+    func test_invalidDOCXFontSize_isRejectedWithTheCLIMessage() {
+        let defaults = isolatedDefaults()
+        for bad in [7.0, 100, .nan, .infinity] {
+            let result = ShortcutExportConfiguration.build(
+                useAppFormatOptions: true, defaults: defaults,
+                general: ShortcutGeneralOptions(), overrides: ShortcutFormatOverrides(docxFontSize: bad)
+            )
+            var reference = DOCXConfiguration.defaultConfiguration
+            let cliMessage = reference.apply(font: nil, size: bad)
+            XCTAssertNotNil(cliMessage)
+            XCTAssertEqual(result.failureMessage, cliMessage, "size \(bad)")
+        }
+        XCTAssertEqual(
+            ShortcutExportConfiguration.build(
+                useAppFormatOptions: false, defaults: defaults,
+                general: ShortcutGeneralOptions(), overrides: ShortcutFormatOverrides(docxFontSize: 100)
+            ).failureMessage,
+            "DOCX/ODT font size must be between 8 and 72 points; got 100.0."
+        )
+    }
+
+    /// The AppEnums must cover every case of the type they stand for, so a
+    /// font or split added to the model shows up as a failure here rather
+    /// than as an option Shortcuts silently cannot pick.
+    func test_appEnums_coverEveryModelCase() throws {
+        guard #available(macOS 13.0, *) else { throw XCTSkip("App Intents need macOS 13") }
+        XCTAssertEqual(
+            Set(DOCXFontOption.allCases.map(\.toDOCXFontFamily)),
+            Set(DOCXConfiguration.FontFamily.allCases)
+        )
+        XCTAssertEqual(DOCXFontOption.allCases.count, DOCXConfiguration.FontFamily.allCases.count)
+        for option in DOCXFontOption.allCases {
+            XCTAssertEqual(
+                String(localized: DOCXFontOption.caseDisplayRepresentations[option]!.title),
+                option.toDOCXFontFamily.displayName
+            )
+        }
+        XCTAssertEqual(
+            Set(PageSizeOption.allCases.map(\.toPageSize)),
+            Set(PDFConfiguration.PageSize.allCases)
+        )
+        XCTAssertEqual(
+            Set(VectorSplitOption.allCases.map(\.toSplitToken)),
+            Set(PDFVectorConfiguration.SplitToken.allCases)
+        )
+        XCTAssertEqual(VectorSplitOption.allCases.count, PDFVectorConfiguration.SplitToken.allCases.count)
+    }
+}
+
+private extension Result where Failure == ShortcutOptionError {
+    var failureMessage: String? {
+        if case .failure(let error) = self { return error.message }
+        return nil
+    }
+}
