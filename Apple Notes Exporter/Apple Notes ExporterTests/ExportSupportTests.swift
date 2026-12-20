@@ -1520,7 +1520,7 @@ final class ExportSupportTests: XCTestCase {
         let decoded = try JSONDecoder().decode(DOCXConfiguration.self, from: Data(legacy.utf8))
         XCTAssertEqual(decoded.fontFamily, .georgia)
         XCTAssertEqual(decoded.fontSizePoints, 9)
-        XCTAssertEqual(decoded.pageSize, .letter)
+        XCTAssertEqual(decoded.pageSize, .regionalDefault)
         XCTAssertEqual(decoded.orientation, .portrait)
         XCTAssertEqual(decoded.marginPoints, 72)
         XCTAssertEqual(decoded.lineSpacing, .default)
@@ -1547,9 +1547,24 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(decoded.docx, configs.docx)
     }
 
+    func test_pageSize_regionalDefaultFollowsCLDR() {
+        for region in ["US", "CA", "MX", "PH", "PR", "BZ", "VE", "us"] {
+            XCTAssertEqual(PDFConfiguration.PageSize.regionalDefault(region: region), .letter, region)
+        }
+        for region in ["GB", "DE", "NL", "AU", "JP", "IN", "BR", "PE", "419", ""] {
+            XCTAssertEqual(PDFConfiguration.PageSize.regionalDefault(region: region), .a4, region)
+        }
+        XCTAssertEqual(PDFConfiguration.PageSize.regionalDefault(region: nil), .a4)
+        // Every page size default uses it.
+        let regional = PDFConfiguration.PageSize.regionalDefault
+        XCTAssertEqual(PDFConfiguration.defaultConfiguration.pageSize, regional)
+        XCTAssertEqual(PDFVectorConfiguration.defaultConfiguration.pageSize, regional)
+        XCTAssertEqual(DOCXConfiguration.defaultConfiguration.pageSize, regional)
+    }
+
     func test_docxDefaultConfiguration_reproducesThePreviousPageSetup() {
         let config = DOCXConfiguration.defaultConfiguration
-        XCTAssertEqual(config.pageSize, .letter)
+        XCTAssertEqual(config.pageSize, .regionalDefault)
         XCTAssertEqual(config.orientation, .portrait)
         XCTAssertEqual(config.marginPoints, 72)
         XCTAssertEqual(config.lineSpacing, .default)

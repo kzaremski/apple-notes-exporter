@@ -136,7 +136,7 @@ struct ExportCommand: AsyncParsableCommand {
     var fontSize: Double = 14.0
 
     // Page setup, for pdf and pdf-vector
-    @Option(name: .long, help: "Page size for pdf and pdf-vector: \(PDFConfiguration.advertisedPageSizes). Defaults to letter in the US, a4 elsewhere.")
+    @Option(name: .long, help: "Page size for pdf and pdf-vector: \(PDFConfiguration.advertisedPageSizes). Default: letter or a4, by region.")
     var pageSize: String?
 
     @Flag(name: .long, help: "Lay pdf-vector pages out on their side.")
@@ -152,7 +152,7 @@ struct ExportCommand: AsyncParsableCommand {
 
     // DOCX/ODT page setup. Separate from --page-size/--landscape, which keep
     // meaning pdf and pdf-vector only.
-    @Option(name: .long, help: "Page size for docx and odt: \(PDFConfiguration.advertisedPageSizes). Default: letter.")
+    @Option(name: .long, help: "Page size for docx and odt: \(PDFConfiguration.advertisedPageSizes). Default: letter or a4, by region.")
     var docxPageSize: String?
 
     @Flag(name: .long, help: "Lay docx and odt pages out on their side.")

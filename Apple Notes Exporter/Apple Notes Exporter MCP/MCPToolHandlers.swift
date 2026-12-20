@@ -162,7 +162,7 @@ enum MCPToolHandlers {
                     // derived from the same enums so they cannot drift.
                     "page_size": .object([
                         "type": .string("string"),
-                        "description": .string("Page size for pdf and pdf-vector output (default: letter in the US, a4 elsewhere). Unknown values are rejected."),
+                        "description": .string("Page size for pdf and pdf-vector output (default: letter or a4, by region). Unknown values are rejected."),
                         "enum": .array(PDFConfiguration.pageSizeTokens.map { .string($0) })
                     ]),
                     "landscape": .object(["type": .string("boolean"),
@@ -185,7 +185,7 @@ enum MCPToolHandlers {
                     ]),
                     "docx_page_size": .object([
                         "type": .string("string"),
-                        "description": .string("Page size for docx and odt output (default: letter). Unknown values are rejected."),
+                        "description": .string("Page size for docx and odt output (default: letter or a4, by region). Unknown values are rejected."),
                         "enum": .array(PDFConfiguration.pageSizeTokens.map { .string($0) })
                     ]),
                     "docx_landscape": .object(["type": .string("boolean"),

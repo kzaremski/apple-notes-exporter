@@ -192,6 +192,30 @@ struct PDFConfiguration: ExportConfigurable {
         case legal = "Legal"
         case tabloid = "Tabloid"
 
+        /// Regions whose usual paper is US Letter, from CLDR's paperSize data
+        /// (common/supplemental/supplementalData.xml). Everywhere else is A4.
+        static let letterRegions: Set<String> = [
+            "BZ", "CA", "CL", "CO", "CR", "GT", "MX", "NI", "PA", "PH", "PR", "SV", "US", "VE",
+        ]
+
+        /// The usual paper for a region code; A4 when the region is unknown.
+        static func regionalDefault(region: String?) -> PageSize {
+            guard let region else { return .a4 }
+            return letterRegions.contains(region.uppercased()) ? .letter : .a4
+        }
+
+        /// The usual paper for the user's region, the default for every page
+        /// size setting (PDF, Vector PDF, DOCX and ODT).
+        static var regionalDefault: PageSize {
+            let region: String?
+            if #available(macOS 13, *) {
+                region = Locale.current.region?.identifier
+            } else {
+                region = Locale.current.regionCode
+            }
+            return regionalDefault(region: region)
+        }
+
         var dimensions: (width: CGFloat, height: CGFloat) {
             switch self {
             case .letter:
@@ -226,18 +250,9 @@ struct PDFConfiguration: ExportConfigurable {
     }
 
     static var defaultConfiguration: PDFConfiguration {
-        // Locale-aware default: Letter for US, A4 for rest of world
-        let isUS: Bool
-        if #available(macOS 13, *) {
-            isUS = Locale.current.region?.identifier == "US"
-        } else {
-            isUS = Locale.current.regionCode == "US"
-        }
-        let defaultPageSize: PageSize = isUS ? .letter : .a4
-
-        return PDFConfiguration(
+        PDFConfiguration(
             htmlConfiguration: .defaultConfiguration,
-            pageSize: defaultPageSize
+            pageSize: .regionalDefault
         )
     }
 }
@@ -543,7 +558,8 @@ struct DOCXConfiguration: ExportConfigurable, Equatable {
     /// still leaves text room on A5 in landscape.
     static let marginRange: ClosedRange<Double> = 18...144
     static let defaultMarginPoints: Double = 72
-    static let defaultPageSize: PDFConfiguration.PageSize = .letter
+    /// Letter or A4 by region, as for PDF.
+    static var defaultPageSize: PDFConfiguration.PageSize { .regionalDefault }
 
     init(fontFamily: FontFamily,
          fontSizePoints: Double,

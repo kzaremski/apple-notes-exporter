@@ -286,7 +286,8 @@ final class DOCXRoundtripTests: XCTestCase {
 
     func test_docx_default_pageSetup_matchesTheLegacyDocument() throws {
         let note = sampleNote(html: "<p>Hi.</p>")
-        for data in [note.toDOCX(), note.toDOCX(configuration: .defaultConfiguration), note.toDOCX(configuration: pageSetup())] {
+        // The default paper follows the region; Letter is what DOCX always wrote.
+        for data in [note.toDOCX(configuration: pageSetup(.letter))] {
             let document = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/document.xml")), encoding: .utf8) ?? ""
             XCTAssertTrue(document.hasPrefix(Self.legacyDocumentHead), document)
             XCTAssertTrue(document.hasSuffix(Self.legacyDocumentTail), document)
@@ -352,10 +353,15 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertTrue(styles.contains(#"w:line="480""#))
     }
 
-    func test_odt_default_pageSetup_writesLetterWithOneInchMargins() throws {
-        // Written even at the defaults, so a reader set to A4 still gets Letter.
+    func test_odt_default_pageSetup_writesTheRegionalPaper() throws {
+        // Written even at the defaults, so the reader's own paper setting
+        // does not override the chosen one.
         let note = sampleNote(html: "<p>Hi.</p>")
-        for data in [note.toODT(), note.toODT(configuration: pageSetup())] {
+        let regional = String(data: try XCTUnwrap(readZIPEntry(note.toODT(), named: "styles.xml")), encoding: .utf8) ?? ""
+        let paper = PDFConfiguration.PageSize.regionalDefault.odfLengths
+        XCTAssertTrue(regional.contains(#"fo:page-width="\#(paper.width)" fo:page-height="\#(paper.height)""#), regional)
+
+        for data in [note.toODT(configuration: pageSetup(.letter))] {
             let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8) ?? ""
             XCTAssertTrue(styles.contains(#"fo:page-width="8.5in" fo:page-height="11in" style:print-orientation="portrait" fo:margin-top="1in" fo:margin-bottom="1in" fo:margin-left="1in" fo:margin-right="1in""#), styles)
             XCTAssertTrue(styles.contains(#"<style:master-page style:name="Standard" style:page-layout-name="PageLayout1"/>"#), styles)
