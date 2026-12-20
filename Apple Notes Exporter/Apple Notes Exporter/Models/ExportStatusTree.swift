@@ -48,8 +48,9 @@ enum ExportItemStatus: Int, CaseIterable {
         }
     }
 
-    /// What "Errors Only" shows. Warnings are included on purpose.
-    var isProblem: Bool { self == .failed || self == .warning }
+    /// What the tree's Show Only Problems keeps: notes that failed, were
+    /// cancelled or finished with warnings.
+    var isProblem: Bool { self == .failed || self == .warning || self == .cancelled }
 
     fileprivate var rank: Int {
         switch self {
@@ -70,7 +71,8 @@ struct ExportStatusCounts: Equatable {
     var finished: Int {
         self[.succeeded] + self[.warning] + self[.failed] + self[.cancelled]
     }
-    var problems: Int { self[.failed] + self[.warning] }
+    /// Notes whose status `isProblem`.
+    var problems: Int { self[.failed] + self[.warning] + self[.cancelled] }
 
     subscript(status: ExportItemStatus) -> Int {
         get { byStatus[status.rawValue] }
@@ -93,6 +95,24 @@ enum ExportRunStatus: Equatable {
     case completed
     case cancelled
     case failed(String)
+}
+
+/// What a run writes: a folder tree with one file per note, or one artifact
+/// (an archive, or the joined Single File) that the notes went into.
+enum ExportRunOutputKind: Equatable {
+    case folder
+    /// ZIP or TAR. Notes are written to a staging folder that is archived and
+    /// then removed, so their own paths stop existing once the run ends.
+    case archive
+    /// Every note joined into one file.
+    case singleFile
+}
+
+/// Where one note was written.
+struct ExportNoteOutput: Equatable {
+    let fileURL: URL
+    /// The folder its attachments went to, when it had any.
+    let attachmentFolderURL: URL?
 }
 
 // MARK: - Status Tree
@@ -173,6 +193,25 @@ final class ExportStatusTree: ObservableObject {
     /// Note ids in build order, so a sweep over them is stable.
     private var noteIds: [String] = []
 
+    /// Whether this run writes a folder tree or one artifact. Set when the
+    /// run starts, so per-note paths into an archive's staging folder are
+    /// never recorded.
+    private(set) var outputKind: ExportRunOutputKind = .folder
+    /// What the finished run produced: the output folder, the archive or the
+    /// Single File. Nil until the run completes.
+    private(set) var artifactURL: URL?
+    /// Archive and Single File runs: the folder the artifact is written
+    /// into, which Show in Finder falls back to when there is no artifact.
+    private var artifactFolderURL: URL?
+    /// Folder runs only: the file each finished note was written to.
+    private var noteOutputs: [String: ExportNoteOutput] = [:]
+    /// The directory each account and folder's notes go to, from the layout.
+    private var containerFolderURLs: [String: URL] = [:]
+    /// Whether the export view model kept what it needs to export this run's
+    /// failed notes again. Only folder runs that got as far as laying out
+    /// their notes have it.
+    private(set) var retryAvailable = false
+
     // MARK: Publishing
 
     let publishInterval: TimeInterval
@@ -196,6 +235,117 @@ final class ExportStatusTree: ObservableObject {
 
     func failedAttachmentCount(for noteId: String) -> Int { attachmentFailures[noteId] ?? 0 }
 
+    /// True when the run writes one artifact (an archive or a Single File)
+    /// rather than a file per note.
+    var producesSingleArtifact: Bool { outputKind != .folder }
+
+    /// Where a note was written. Nil until it finishes, and always nil for an
+    /// archive or Single File run, whose notes have no file of their own.
+    func noteOutput(for noteId: String) -> ExportNoteOutput? { noteOutputs[noteId] }
+
+    /// The directory an account's or folder's notes went to, when it exists
+    /// on disk. Nil for an archive or Single File run.
+    func outputFolderURL(for containerId: String) -> URL? {
+        guard outputKind == .folder, let url = containerFolderURLs[containerId] else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        return url
+    }
+
+    /// What to show in Finder for an item: the run's artifact for an archive
+    /// or Single File run, otherwise the note's file or the container's
+    /// folder. Nil when there is nothing on disk to show yet.
+    func revealURL(for id: String) -> URL? {
+        if producesSingleArtifact {
+            guard let url = artifactURL, FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return url
+        }
+        guard let node = nodes[id] else { return nil }
+        switch node.kind {
+        case .note:
+            guard let url = noteOutputs[id]?.fileURL,
+                  FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return url
+        case .account, .folder:
+            return outputFolderURL(for: id)
+        }
+    }
+
+    /// What Show in Finder selects for an item: `revealURL(for:)` when there
+    /// is one, otherwise the nearest folder on disk at or above where the item
+    /// would have gone, up to the output root. A failed note has no file, so
+    /// it falls back to its folder. An archive or Single File run without
+    /// its artifact (cancelled, failed, or moved since) falls back to the
+    /// folder the artifact goes in. Nil when none of those exist.
+    func finderURL(for id: String) -> URL? {
+        if let url = revealURL(for: id) { return url }
+        if producesSingleArtifact {
+            guard nodes[id] != nil, let folder = artifactFolderURL else { return nil }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { return nil }
+            return folder
+        }
+        guard let node = nodes[id] else { return nil }
+        var current: String? = node.kind == .note ? node.parentId : id
+        var outermost: URL?
+        while let containerId = current {
+            if let url = outputFolderURL(for: containerId) { return url }
+            outermost = containerFolderURLs[containerId] ?? outermost
+            current = nodes[containerId]?.parentId
+        }
+        // One level above the account's folder is the output root.
+        guard let root = outermost?.deletingLastPathComponent() else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        return root
+    }
+
+    /// The item and every account or folder under it, for Expand All and
+    /// Collapse All. Empty for a note.
+    func containerIds(under id: String) -> [String] {
+        guard let node = nodes[id], node.kind != .note else { return [] }
+        return [id] + node.childIds.flatMap { containerIds(under: $0) }
+    }
+
+    /// The notes at or under an item that failed or were cancelled, in tree
+    /// order: what a retry of that item exports again.
+    func retryableNoteIds(under id: String) -> [String] {
+        guard let node = nodes[id] else { return [] }
+        switch node.kind {
+        case .note:
+            let status = statuses[id]
+            return status == .failed || status == .cancelled ? [id] : []
+        case .account, .folder:
+            return node.childIds.flatMap { retryableNoteIds(under: $0) }
+        }
+    }
+
+    /// Why an item cannot be retried right now, as its menu item's tooltip.
+    /// Nil when it can.
+    func retryBlocker(for id: String) -> String? {
+        if producesSingleArtifact {
+            return "Retry is not available for ZIP, TAR and Single File exports; run the export again"
+        }
+        if runStatus == .running || runStatus == .idle {
+            return "Retry is available once the export finishes"
+        }
+        if !retryAvailable {
+            return "Retry is not available for this export; run the export again"
+        }
+        if retryableNoteIds(under: id).isEmpty {
+            return nodes[id]?.kind == .note
+                ? "Only failed or cancelled notes can be retried"
+                : "Nothing in here failed or was cancelled"
+        }
+        return nil
+    }
+
+    /// Attachments that could not be written, over every note in the tree.
+    var totalFailedAttachments: Int { attachmentFailures.values.reduce(0, +) }
+
     /// The account and folders above an item, outermost first.
     func ancestorIds(of id: String) -> [String] {
         var ids: [String] = []
@@ -208,13 +358,32 @@ final class ExportStatusTree: ObservableObject {
         rootIds.reduce(ExportStatusCounts()) { $0.adding(counts(for: $1)) }
     }
 
-    /// True when the item, or anything under it, failed or has a warning.
+    /// True when the item, or anything under it, failed, was cancelled or
+    /// has warnings. Goes by status, so a note still exporting is not a
+    /// problem yet even if a warning was already logged for it.
     func hasProblems(_ id: String) -> Bool {
         guard let node = nodes[id] else { return false }
         switch node.kind {
         case .note: return statuses[id]?.isProblem ?? false
         case .account, .folder: return counts(for: id).problems > 0
         }
+    }
+
+    /// True when any note in the tree is a problem.
+    var hasAnyProblems: Bool { overallCounts.problems > 0 }
+
+    /// The rows to list under a container, or at the top level when `id` is
+    /// nil, in tree order. With `onlyProblems`, only the notes that are a
+    /// problem and the containers that hold one: what Show Only Problems
+    /// leaves in the tree.
+    func visibleChildIds(of id: String?, onlyProblems: Bool) -> [String] {
+        let ids: [String]
+        if let id {
+            ids = nodes[id]?.childIds ?? []
+        } else {
+            ids = rootIds
+        }
+        return onlyProblems ? ids.filter { hasProblems($0) } : ids
     }
 
     // MARK: - Building
@@ -229,6 +398,12 @@ final class ExportStatusTree: ObservableObject {
         attachmentFailures = [:]
         notesWithWarnings = []
         noteIds = []
+        noteOutputs = [:]
+        containerFolderURLs = [:]
+        outputKind = .folder
+        artifactURL = nil
+        artifactFolderURL = nil
+        retryAvailable = false
         headerSummary = nil
         currentNoteId = nil
         runStatus = .running
@@ -239,12 +414,13 @@ final class ExportStatusTree: ObservableObject {
     /// the library as loaded before the export starts; once the export has
     /// re-read the library, its own layout replaces that one, dropping notes
     /// deleted since and adding notes created since. The run's state and
-    /// messages stay. Container ids come from names, so folders the user
-    /// opened stay open.
+    /// messages stay, and so do the run's output kind and artifact. Container
+    /// ids come from names, so folders the user opened stay open.
     func replaceLayout(with placements: [NoteExportPlacement]) {
         replaceLayout(entries: placements.map {
             (noteId: $0.note.id, title: $0.note.title, folderName: $0.folderName, accountName: $0.accountName)
         })
+        recordContainerFolders(placements)
     }
 
     /// The same, without needing whole notes.
@@ -256,6 +432,8 @@ final class ExportStatusTree: ObservableObject {
         attachmentFailures = [:]
         notesWithWarnings = []
         noteIds = []
+        noteOutputs = [:]
+        containerFolderURLs = [:]
         currentNoteId = nil
         build(entries: entries)
         publishNow()
@@ -267,6 +445,23 @@ final class ExportStatusTree: ObservableObject {
         build(entries: placements.map {
             (noteId: $0.note.id, title: $0.note.title, folderName: $0.folderName, accountName: $0.accountName)
         })
+        recordContainerFolders(placements)
+    }
+
+    /// Remember the directory each container's notes go to. A placement's
+    /// `folderURL` is the note's own folder; each container above it is one
+    /// path component up, since `build` makes one folder node per component.
+    private func recordContainerFolders(_ placements: [NoteExportPlacement]) {
+        for placement in placements {
+            guard let parentId = nodes[placement.note.id]?.parentId else { continue }
+            var url = placement.folderURL
+            var current: String? = parentId
+            while let id = current, containerFolderURLs[id] == nil {
+                containerFolderURLs[id] = url
+                url = url.deletingLastPathComponent()
+                current = nodes[id]?.parentId
+            }
+        }
     }
 
     /// The same, without needing whole notes.
@@ -359,6 +554,66 @@ final class ExportStatusTree: ObservableObject {
         for id in noteIds where statuses[id] == .processed {
             setStatus(id, status)
         }
+    }
+
+    // MARK: - Output Locations
+
+    /// Say what this run writes. Called as the run starts, after the layout
+    /// is in place. `artifactFolderURL` is where an archive or Single File
+    /// will be written; it is ignored for a folder run.
+    func beginOutput(kind: ExportRunOutputKind, artifactFolderURL: URL? = nil) {
+        outputKind = kind
+        self.artifactFolderURL = kind == .folder ? nil : artifactFolderURL
+        artifactURL = nil
+        noteOutputs = [:]
+        markDirty()
+    }
+
+    /// Record the file a finished note was written to. Ignored for an archive
+    /// or Single File run: the path would be inside a staging folder that is
+    /// gone once the run ends, so the run's artifact stands in for every note.
+    func recordOutput(_ output: ExportNoteOutput, for noteId: String) {
+        guard outputKind == .folder, nodes[noteId]?.kind == .note else { return }
+        noteOutputs[noteId] = output
+        markDirty()
+    }
+
+    /// Record what the finished run produced.
+    func setArtifact(_ url: URL?) {
+        artifactURL = url
+        markDirty()
+    }
+
+    // MARK: - Retry
+
+    /// Say whether this run's failed notes can be exported again.
+    func setRetryAvailable(_ available: Bool) {
+        retryAvailable = available
+        markDirty()
+    }
+
+    /// Put failed or cancelled notes back to waiting for a retry, the one
+    /// backward move a note can make. Their messages, attachment failures,
+    /// warnings and recorded paths go with the old attempt, so the row shows
+    /// the retry alone; the flat log keeps both. The run is running again
+    /// until the retry finishes. Returns the notes that were reset, in the
+    /// order given; others are left alone.
+    @discardableResult
+    func prepareRetry(_ ids: [String]) -> [String] {
+        var reset: [String] = []
+        for id in ids {
+            guard let old = statuses[id], old == .failed || old == .cancelled else { continue }
+            messages[id] = nil
+            attachmentFailures[id] = nil
+            notesWithWarnings.remove(id)
+            noteOutputs[id] = nil
+            apply(.pending, to: id, from: old)
+            reset.append(id)
+        }
+        guard !reset.isEmpty else { return reset }
+        runStatus = .running
+        publishNow()
+        return reset
     }
 
     // MARK: - Run Outcome

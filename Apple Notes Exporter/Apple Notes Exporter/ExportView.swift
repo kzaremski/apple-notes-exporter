@@ -37,6 +37,9 @@ struct ExportView: View {
     @AppStorage("exportShowLogText") private var showLogText = false
     /// Errors and warnings only, in the log text and what Copy copies.
     @State private var logErrorsOnly = false
+    /// The tree's Show Only Problems. Kept here so it survives a trip to the
+    /// log text and back.
+    @State private var treeProblemsOnly = false
 
 
     var body: some View {
@@ -52,7 +55,9 @@ struct ExportView: View {
                     ExportLogPane(errorsOnly: logErrorsOnly)
                         .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
                 } else {
-                    ExportStatusTreeView(followsCurrentNote: true)
+                    ExportStatusTreeView(onlyProblems: $treeProblemsOnly, followsCurrentNote: true) { ids in
+                        Task { await exportViewModel.retryNotes(ids) }
+                    }
                 }
             }
             // Takes whatever height the status and buttons leave.
@@ -182,8 +187,10 @@ struct ExportView: View {
                     }
                     .disabled(exportViewModel.shouldCancel)
                 } else {
+                    // Closes the sheet only. The run stays (tree, log,
+                    // retry) for File > Show Last Export until the next
+                    // export starts.
                     Button {
-                        exportViewModel.reset()
                         sharedState.showProgressWindow = false
                     } label: {
                         Text("Done")

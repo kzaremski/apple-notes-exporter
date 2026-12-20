@@ -58,6 +58,7 @@ class AppleNotesExporterState: ObservableObject {
     @Published var triggerExport: Bool = false
     @Published var triggerMCPSetup: Bool = false
     @Published var triggerLicenses: Bool = false
+    @Published var triggerShowLastExport: Bool = false
 
     // References to the new ViewModels
     let notesViewModel: NotesViewModel
@@ -280,6 +281,13 @@ struct Apple_Notes_ExporterApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command])
                 .disabled(!canInteract)
+
+                // Done closes the export sheet but keeps the run until the
+                // next export starts; this brings the sheet back on it.
+                Button("Show Last Export") {
+                    sharedState.triggerShowLastExport = true
+                }
+                .disabled(!sharedState.licenseAccepted || !exportViewModel.hasFinishedRun)
 
                 Divider()
             }
