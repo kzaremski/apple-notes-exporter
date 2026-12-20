@@ -170,6 +170,24 @@ class ExportViewModel: ObservableObject {
     /// Single File runs, and for runs that failed before laying out notes.
     private var retryContext: RetryContext?
 
+    /// The sync manifest's bytes on disk (empty when there is none) as the
+    /// last run or retry left them. A retry saves the run's manifest over the
+    /// one on disk, so it refuses when the file has changed since, for
+    /// example after a CLI or MCP sync into the same folder.
+    private var syncManifestOnDiskAfterRun: Data?
+
+    private static func syncManifestBytes(in directory: URL) -> Data {
+        (try? Data(contentsOf: directory.appendingPathComponent(SyncManifest.filename))) ?? Data()
+    }
+
+    private func rememberSyncManifestOnDisk() {
+        guard let context = retryContext, context.isSync else {
+            syncManifestOnDiskAfterRun = nil
+            return
+        }
+        syncManifestOnDiskAfterRun = Self.syncManifestBytes(in: context.outputURL)
+    }
+
     /// True while `retryNotes` is running.
     @Published private(set) var isRetrying = false
 
@@ -225,7 +243,10 @@ class ExportViewModel: ObservableObject {
             return
         }
         isRunningExport = true
-        defer { isRunningExport = false }
+        defer {
+            isRunningExport = false
+            rememberSyncManifestOnDisk()
+        }
         // A new export replaces the last run the sheet could reopen.
         clearRunState()
         // Keep a tree laid out by prepareStatusTree just before the sheet
@@ -1146,6 +1167,15 @@ class ExportViewModel: ObservableObject {
     /// cancelled.
     func retryNotes(_ noteIds: [String]) async {
         guard let context = retryContext, !isBusy else { return }
+        if context.isSync, Self.syncManifestBytes(in: context.outputURL) != syncManifestOnDiskAfterRun {
+            // Saving the run's manifest now would drop what the later sync
+            // recorded, and the run's paths may no longer be right.
+            retryContext = nil
+            statusTree.setRetryAvailable(false)
+            log("⚠︎ The output folder was synced again after this export, so its failed notes cannot be retried. Run the export again.")
+            Logger.noteExport.info("Retry refused: the sync manifest changed since the run")
+            return
+        }
         let requested = Set(noteIds)
         let candidates = context.placements.filter { placement in
             guard requested.contains(placement.note.id) else { return false }
@@ -1168,6 +1198,7 @@ class ExportViewModel: ObservableObject {
             internalLinkMap = [:]
             retryConfigurations = nil
             isRetrying = false
+            rememberSyncManifestOnDisk()
         }
 
         shouldCancel = false

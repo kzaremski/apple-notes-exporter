@@ -1409,6 +1409,43 @@ final class EngineParityTests: XCTestCase {
     /// own manifest: the moved note goes to its new folder, not the old path,
     /// and the notes the run wrote are recorded so the next sync does not
     /// write them again.
+    func test_appExport_syncRetryIsRefusedAfterTheManifestChangedOnDisk() async throws {
+        let repository = MockNotesRepository()
+        repository.mockAccounts = [NotesAccount(id: "1", name: "iCloud", identifier: "A", accountType: .iCloud)]
+        repository.mockFolders = [
+            NotesFolder(id: "11", name: "Work", parentId: nil, accountId: "1"),
+            NotesFolder(id: "12", name: "Locked", parentId: nil, accountId: "1"),
+        ]
+        repository.mockNotes = [fixtureNote("n1", folder: "11"), fixtureNote("n2", folder: "12")]
+        let viewModel = ExportViewModel(repository: repository)
+        var configs = ExportConfigurations.default
+        configs.incrementalSync = true
+        viewModel.configurations = configs
+        let output = try makeOutputDirectory()
+        let locked = output.appendingPathComponent("iCloud/Locked")
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+
+        await viewModel.exportNotes(repository.mockNotes, toDirectory: output, format: .markdown)
+        XCTAssertEqual(viewModel.statusTree.status(of: "n2"), .failed)
+        XCTAssertNil(viewModel.statusTree.retryBlocker(for: "n2"))
+
+        // Another sync (the CLI, say) rewrites the manifest in the meantime.
+        var other = try XCTUnwrap(SyncManifest.load(from: output))
+        other.notes["elsewhere"] = other.notes["n1"]
+        try other.save(to: output)
+        let before = try Data(contentsOf: output.appendingPathComponent(SyncManifest.filename))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+
+        await viewModel.retryNotes(["n2"])
+
+        XCTAssertEqual(viewModel.statusTree.status(of: "n2"), .failed, "the retry ran over a newer manifest")
+        XCTAssertNotNil(viewModel.statusTree.retryBlocker(for: "n2"))
+        XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent(SyncManifest.filename)), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: locked.appendingPathComponent("Note n2.md").path))
+    }
+
     func test_appExport_syncRetryAfterAFailedRunUsesTheRunsManifest() async throws {
         let repository = MockNotesRepository()
         repository.mockAccounts = [NotesAccount(id: "1", name: "iCloud", identifier: "A", accountType: .iCloud)]
