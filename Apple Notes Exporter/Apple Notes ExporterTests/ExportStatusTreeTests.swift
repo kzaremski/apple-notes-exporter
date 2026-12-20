@@ -456,6 +456,137 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertNil(tree.outputFolderURL(for: folderA))
     }
 
+    // MARK: - Context Menu and Retry
+
+    func test_retryableNoteIds_collectOnlyFailedAndCancelledDescendants() {
+        let tree = makeTree()
+        tree.setStatus("n1", .failed)
+        tree.setStatus("n2", .succeeded)
+        tree.addMessage("x", for: "n3", isWarning: true)
+        tree.setStatus("n3", .succeeded)  // becomes a warning
+        tree.setStatus("n4", .cancelled)
+        XCTAssertEqual(tree.status(of: "n3"), .warning)
+
+        XCTAssertEqual(tree.retryableNoteIds(under: folderA), ["n1"])
+        XCTAssertEqual(tree.retryableNoteIds(under: folderB), [])
+        XCTAssertEqual(tree.retryableNoteIds(under: account), ["n1"])
+        XCTAssertEqual(tree.retryableNoteIds(under: ExportStatusTree.accountNodeId("On My Mac")), ["n4"])
+        XCTAssertEqual(tree.retryableNoteIds(under: "n2"), [])
+        XCTAssertEqual(tree.retryableNoteIds(under: "n4"), ["n4"])
+
+        tree.setStatus("n3", .failed)  // a final status is not downgraded
+        XCTAssertEqual(tree.retryableNoteIds(under: folderA), ["n1"])
+    }
+
+    func test_containerIds_coverTheSubtree() {
+        let tree = makeTree()
+        XCTAssertEqual(tree.containerIds(under: account), [account, folderA, folderB])
+        XCTAssertEqual(tree.containerIds(under: folderB), [folderB])
+        XCTAssertEqual(tree.containerIds(under: "n1"), [])
+    }
+
+    func test_retryBlocker_coversRunningArchiveAndNothingToRetry() {
+        let tree = makeTree()
+        tree.beginOutput(kind: .folder)
+        tree.setRetryAvailable(true)
+        tree.setStatus("n1", .failed)
+        // Still running.
+        XCTAssertEqual(tree.retryBlocker(for: "n1"), "Retry is available once the export finishes")
+        XCTAssertNotNil(tree.retryBlocker(for: folderA))
+
+        tree.finishCompleted()
+        XCTAssertNil(tree.retryBlocker(for: "n1"))
+        XCTAssertNil(tree.retryBlocker(for: folderA))
+        XCTAssertNil(tree.retryBlocker(for: account))
+        XCTAssertEqual(tree.retryBlocker(for: "n2"), "Only failed or cancelled notes can be retried")
+        XCTAssertNotNil(tree.retryBlocker(for: folderB))
+
+        // Without a kept run to retry from.
+        tree.setRetryAvailable(false)
+        XCTAssertNotNil(tree.retryBlocker(for: "n1"))
+
+        // Archive and Single File runs never retry, whatever the note did.
+        for kind in [ExportRunOutputKind.archive, .singleFile] {
+            let other = makeTree()
+            other.beginOutput(kind: kind)
+            other.setRetryAvailable(true)
+            other.setStatus("n1", .failed)
+            other.finishCompleted()
+            XCTAssertEqual(other.retryBlocker(for: "n1"),
+                           "Retry is not available for ZIP, TAR and Single File exports; run the export again")
+            XCTAssertEqual(other.retryBlocker(for: folderA), other.retryBlocker(for: "n1"))
+        }
+
+        tree.reset()
+        XCTAssertFalse(tree.retryAvailable)
+    }
+
+    func test_prepareRetry_resetsOnlyFailedAndCancelledNotes() {
+        let tree = makeTree()
+        tree.addMessage("✗ boom", for: "n1")
+        tree.recordAttachmentFailures(1, for: "n1")
+        tree.setStatus("n1", .failed)
+        tree.setStatus("n2", .succeeded)
+        tree.setStatus("n4", .cancelled)
+        tree.finishCancelled()  // n3 never ran
+        XCTAssertEqual(tree.runStatus, .cancelled)
+
+        let reset = tree.prepareRetry(["n1", "n2", "n3", "nope"])
+        XCTAssertEqual(reset, ["n1", "n3"])
+        XCTAssertEqual(tree.status(of: "n1"), .pending)
+        XCTAssertEqual(tree.status(of: "n2"), .succeeded)
+        XCTAssertEqual(tree.status(of: "n3"), .pending)
+        XCTAssertEqual(tree.status(of: "n4"), .cancelled)
+        XCTAssertEqual(tree.messages(for: "n1"), [])
+        XCTAssertEqual(tree.failedAttachmentCount(for: "n1"), 0)
+        XCTAssertEqual(tree.runStatus, .running)
+        XCTAssertEqual(tree.counts(for: folderA)[.pending], 2)
+        XCTAssertEqual(tree.counts(for: folderA)[.failed], 0)
+        XCTAssertEqual(tree.counts(for: folderA)[.cancelled], 0)
+
+        // The retried note now goes forward as usual, without the old
+        // attachment failure turning it into a warning.
+        tree.setStatus("n1", .exporting)
+        XCTAssertEqual(tree.currentNoteId, "n1")
+        tree.setStatus("n1", .succeeded)
+        XCTAssertEqual(tree.status(of: "n1"), .succeeded)
+
+        // Nothing to reset leaves the run as it was.
+        let done = makeTree()
+        done.finishCompleted()
+        XCTAssertEqual(done.prepareRetry(["n1"]), [])
+        XCTAssertEqual(done.runStatus, .completed)
+    }
+
+    func test_finderURL_fallsBackToNearestExistingFolder() throws {
+        let root = try makeOutputRoot()
+        let tree = ExportStatusTree(publishInterval: 0)
+        tree.reset()
+        tree.replaceLayout(with: [
+            placement("n1", folder: "A", account: "iCloud", root: root),
+            placement("n3", folder: "A/B", account: "iCloud", root: root),
+        ])
+        tree.beginOutput(kind: .folder)
+
+        // Nothing under the root exists yet: the root itself.
+        XCTAssertEqual(tree.finderURL(for: folderB)?.path, root.path)
+        XCTAssertEqual(tree.finderURL(for: "n3")?.path, root.path)
+
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("iCloud/A"), withIntermediateDirectories: true)
+        XCTAssertEqual(tree.finderURL(for: folderB)?.path, root.appendingPathComponent("iCloud/A").path)
+        // A note with no file shows its folder.
+        XCTAssertEqual(tree.finderURL(for: "n1")?.path, root.appendingPathComponent("iCloud/A").path)
+
+        let file = root.appendingPathComponent("iCloud/A/One.md")
+        try Data("x".utf8).write(to: file)
+        tree.recordOutput(ExportNoteOutput(fileURL: file, attachmentFolderURL: nil), for: "n1")
+        XCTAssertEqual(tree.finderURL(for: "n1"), file)
+
+        try FileManager.default.removeItem(at: root)
+        XCTAssertNil(tree.finderURL(for: folderB))
+    }
+
     // MARK: - Publishing
 
     func test_manyMutations_publishOnce() {

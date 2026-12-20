@@ -33,11 +33,16 @@ import AppKit
 /// With `followsCurrentNote` the tree opens the folders down to the note being
 /// exported and keeps it scrolled into view. Scrolling away from that row lets
 /// go; scrolling back until it is on screen picks the follow up again.
+///
+/// Right-clicking a row offers Show in Finder, and Retry for notes that failed
+/// or were cancelled once the run is over. `onRetry` receives the note ids to
+/// export again; without it, Retry is disabled.
 @MainActor
 struct ExportStatusTreeView: View {
     @EnvironmentObject var tree: ExportStatusTree
     var errorsOnly = false
     var followsCurrentNote = false
+    var onRetry: (@MainActor ([String]) -> Void)?
 
     @State private var expanded: Set<String> = []
     /// Containers the user closed while Errors Only had opened them.
@@ -65,7 +70,9 @@ struct ExportStatusTreeView: View {
                                 id: id,
                                 errorsOnly: errorsOnly,
                                 isExpanded: isExpanded,
-                                onNoteVisibility: noteVisibilityChanged
+                                setExpanded: setExpanded,
+                                onNoteVisibility: noteVisibilityChanged,
+                                onRetry: onRetry
                             )
                         }
                     }
@@ -112,6 +119,19 @@ struct ExportStatusTreeView: View {
         return "No notes to show"
     }
 
+    /// Expand All and Collapse All on a container's menu.
+    private func setExpanded(_ ids: [String], _ open: Bool) {
+        for id in ids {
+            if open {
+                expanded.insert(id)
+                collapsed.remove(id)
+            } else {
+                expanded.remove(id)
+                collapsed.insert(id)
+            }
+        }
+    }
+
     private func isExpanded(_ id: String) -> Binding<Bool> {
         Binding(
             get: {
@@ -141,13 +161,16 @@ private struct ExportStatusNodeView: View {
     let id: String
     let errorsOnly: Bool
     let isExpanded: @MainActor (String) -> Binding<Bool>
+    let setExpanded: @MainActor ([String], Bool) -> Void
     let onNoteVisibility: @MainActor (String, Bool) -> Void
+    let onRetry: (@MainActor ([String]) -> Void)?
 
     var body: some View {
         if let node = tree.node(id) {
             switch node.kind {
             case .note:
                 ExportNoteRow(node: node)
+                    .contextMenu { noteMenu(node) }
                     .id(id)
                     .onAppear { onNoteVisibility(id, true) }
                     .onDisappear { onNoteVisibility(id, false) }
@@ -158,14 +181,71 @@ private struct ExportStatusNodeView: View {
                             id: childId,
                             errorsOnly: errorsOnly,
                             isExpanded: isExpanded,
-                            onNoteVisibility: onNoteVisibility
+                            setExpanded: setExpanded,
+                            onNoteVisibility: onNoteVisibility,
+                            onRetry: onRetry
                         )
                     }
                 } label: {
                     ExportContainerRow(node: node, counts: tree.counts(for: id), isExpanded: isExpanded(id))
+                        .contextMenu { containerMenu(node) }
                 }
             }
         }
+    }
+
+    // MARK: Context Menus
+
+    @ViewBuilder
+    private func noteMenu(_ node: ExportStatusTree.Node) -> some View {
+        showInFinderButton(node.id)
+        // A note of an archive or Single File run has no file of its own.
+        let file = tree.producesSingleArtifact ? nil : tree.revealURL(for: node.id)
+        Button("Open") {
+            if let file { NSWorkspace.shared.open(file) }
+        }
+        .disabled(file == nil)
+        Divider()
+        retryButton("Retry", for: node.id)
+        Divider()
+        Button("Copy Details") {
+            let status = tree.status(of: node.id) ?? .pending
+            let text = ExportNoteDetails.text(title: node.name, status: status, messages: tree.messages(for: node.id))
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+    }
+
+    @ViewBuilder
+    private func containerMenu(_ node: ExportStatusTree.Node) -> some View {
+        showInFinderButton(node.id)
+        Divider()
+        retryButton(
+            node.kind == .account ? "Retry Failed Notes in This Account" : "Retry Failed Notes in This Folder",
+            for: node.id
+        )
+        Divider()
+        Button("Expand All") { setExpanded(tree.containerIds(under: node.id), true) }
+        Button("Collapse All") { setExpanded(tree.containerIds(under: node.id), false) }
+    }
+
+    private func showInFinderButton(_ id: String) -> some View {
+        let url = tree.finderURL(for: id)
+        return Button("Show in Finder") {
+            if let url { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
+        .disabled(url == nil)
+    }
+
+    private func retryButton(_ title: String, for id: String) -> some View {
+        let blocker = onRetry == nil ? "Retry is not available here" : tree.retryBlocker(for: id)
+        return Button(title) {
+            let ids = tree.retryableNoteIds(under: id)
+            guard !ids.isEmpty else { return }
+            onRetry?(ids)
+        }
+        .disabled(blocker != nil)
+        .help(blocker ?? "Export again with the same settings, into the same place")
     }
 
     private func visibleChildren(of node: ExportStatusTree.Node) -> [String] {
@@ -290,7 +370,7 @@ private struct ExportNoteDetails: View {
             HStack {
                 Spacer()
                 Button("Copy") {
-                    let text = ([title, status.label] + messages).joined(separator: "\n")
+                    let text = Self.text(title: title, status: status, messages: messages)
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
                 }
@@ -298,6 +378,11 @@ private struct ExportNoteDetails: View {
         }
         .padding(12)
         .frame(width: 380)
+    }
+
+    /// What Copy puts on the pasteboard, here and in the row's menu.
+    static func text(title: String, status: ExportItemStatus, messages: [String]) -> String {
+        ([title, status.label] + messages).joined(separator: "\n")
     }
 }
 

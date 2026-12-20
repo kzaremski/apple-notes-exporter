@@ -1128,4 +1128,146 @@ final class EngineParityTests: XCTestCase {
         XCTAssertNil(tree.noteOutput(for: "n1"))
         XCTAssertEqual(tree.revealURL(for: "n2"), artifact)
     }
+
+    // MARK: - Retry
+
+    /// A run where every note in iCloud/Work fails to write: the folder is
+    /// made read-only before the export, so the notes in it cannot be
+    /// created while iCloud/Home's note goes through. The permissions are put
+    /// back by the returned closure (and on teardown).
+    private func runExportWithFailingFolder(
+        configure: (inout ExportConfigurations) -> Void
+    ) async throws -> (viewModel: ExportViewModel, output: URL, unlock: () throws -> Void) {
+        let repository = MockNotesRepository()
+        repository.mockAccounts = [NotesAccount(id: "1", name: "iCloud", identifier: "A", accountType: .iCloud)]
+        repository.mockFolders = [
+            NotesFolder(id: "11", name: "Work", parentId: nil, accountId: "1"),
+            NotesFolder(id: "12", name: "Home", parentId: nil, accountId: "1"),
+        ]
+        repository.mockNotes = [("n1", "11"), ("n2", "11"), ("n3", "12")].map { id, folder in
+            NotesNote(
+                id: id, title: "Note \(id)", plaintext: "Body \(id)", htmlBody: "<p>Body \(id)</p>",
+                creationDate: Date(timeIntervalSince1970: 1_400_000_000),
+                modificationDate: Date(timeIntervalSince1970: 1_400_000_000),
+                folderId: folder, accountId: "1", attachments: [],
+                isDeleted: false, isInHiddenFolder: false
+            )
+        }
+        let viewModel = ExportViewModel(repository: repository)
+        var configs = ExportConfigurations.default
+        configure(&configs)
+        viewModel.configurations = configs
+
+        let output = try makeOutputDirectory()
+        let work = output.appendingPathComponent("iCloud/Work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: work.path)
+        let unlock = {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: work.path)
+        }
+        addTeardownBlock { try? unlock() }
+
+        await viewModel.exportNotes(repository.mockNotes, toDirectory: output, format: .markdown)
+        return (viewModel, output, unlock)
+    }
+
+    func test_appExport_retryOfFailedNotesUpdatesTreeAndManifest() async throws {
+        let (viewModel, output, unlock) = try await runExportWithFailingFolder { $0.incrementalSync = true }
+        let tree = viewModel.statusTree
+        let workId = ExportStatusTree.folderNodeId(account: "iCloud", path: "Work")
+        guard case .completed(let firstRun) = viewModel.exportState else {
+            return XCTFail("export did not complete: \(viewModel.exportState)")
+        }
+        XCTAssertEqual(firstRun.failedNotes, 2)
+        XCTAssertEqual(tree.status(of: "n1"), .failed)
+        XCTAssertEqual(tree.status(of: "n2"), .failed)
+        XCTAssertEqual(tree.status(of: "n3"), .succeeded)
+        XCTAssertTrue(tree.retryAvailable)
+        XCTAssertNil(tree.retryBlocker(for: workId))
+        XCTAssertEqual(tree.retryableNoteIds(under: workId), ["n1", "n2"])
+        let before = try XCTUnwrap(SyncManifest.load(from: output))
+        XCTAssertEqual(Set(before.notes.keys), ["n3"])
+
+        // Settings changed since the run must not leak into the retry.
+        viewModel.configurations.addDateToFilename = true
+        try unlock()
+        await viewModel.retryNotes(tree.retryableNoteIds(under: workId))
+
+        guard case .completed(let stats) = viewModel.exportState else {
+            return XCTFail("retry did not complete: \(viewModel.exportState)")
+        }
+        XCTAssertEqual(stats.failedNotes, 0)
+        XCTAssertEqual(stats.successfulNotes, 3)
+        XCTAssertEqual(tree.runStatus, .completed)
+        XCTAssertFalse(viewModel.isRetrying)
+        XCTAssertTrue(viewModel.configurations.addDateToFilename, "the user's settings were not put back")
+
+        let after = try XCTUnwrap(SyncManifest.load(from: output))
+        XCTAssertEqual(Set(after.notes.keys), ["n1", "n2", "n3"])
+        for id in ["n1", "n2"] {
+            XCTAssertEqual(tree.status(of: id), .succeeded)
+            let file = try XCTUnwrap(tree.noteOutput(for: id)?.fileURL)
+            XCTAssertEqual(file.lastPathComponent, "Note \(id).md", "retry used the current settings")
+            XCTAssertEqual(file.deletingLastPathComponent().path, output.appendingPathComponent("iCloud/Work").path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertEqual(after.notes[id]?.exportedPath, "iCloud/Work/Note \(id).md")
+            // The row shows the retry, not the old failure.
+            XCTAssertFalse(tree.messages(for: id).contains { $0.contains("✗") })
+            XCTAssertTrue(tree.messages(for: id).contains { $0.contains("✓ Exported note") })
+        }
+        XCTAssertEqual(after.notes["n3"]?.exportedPath, before.notes["n3"]?.exportedPath)
+        XCTAssertEqual(after.history.count, before.history.count + 1)
+        XCTAssertEqual(Set(after.history.last?.added.map(\.noteId) ?? []), ["n1", "n2"])
+        XCTAssertTrue(viewModel.exportLog.contains { $0.contains("Retrying 2 notes") })
+        XCTAssertEqual(tree.retryableNoteIds(under: ExportStatusTree.accountNodeId("iCloud")), [])
+    }
+
+    func test_appExport_retryOfOneNoteLeavesTheOthersFailed() async throws {
+        let (viewModel, output, unlock) = try await runExportWithFailingFolder { _ in }
+        let tree = viewModel.statusTree
+        try unlock()
+        await viewModel.retryNotes(["n2", "n3"])  // n3 succeeded, so only n2 runs
+
+        XCTAssertEqual(tree.status(of: "n1"), .failed)
+        XCTAssertEqual(tree.status(of: "n2"), .succeeded)
+        XCTAssertEqual(tree.status(of: "n3"), .succeeded)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: output.appendingPathComponent("iCloud/Work/Note n2.md").path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: output.appendingPathComponent("iCloud/Work/Note n1.md").path))
+        guard case .completed(let stats) = viewModel.exportState else {
+            return XCTFail("retry did not complete: \(viewModel.exportState)")
+        }
+        XCTAssertEqual(stats.failedNotes, 1)
+        XCTAssertEqual(stats.successfulNotes, 2)
+        XCTAssertTrue(viewModel.exportLog.contains { $0.contains("Retrying 1 note") })
+        // No manifest for a plain folder run.
+        XCTAssertNil(SyncManifest.load(from: output))
+    }
+
+    func test_appExport_retryIsUnavailableForArchiveAndSingleFileRuns() async throws {
+        for configure: (inout ExportConfigurations) -> Void in [
+            { $0.destination.container = .zip },
+            { $0.concatenateOutput = true },
+        ] {
+            let (viewModel, _) = try await runOutputLocationExport(configure: configure)
+            let tree = viewModel.statusTree
+            XCTAssertFalse(tree.retryAvailable)
+            XCTAssertEqual(tree.retryBlocker(for: "n1"),
+                           "Retry is not available for ZIP, TAR and Single File exports; run the export again")
+            let log = viewModel.exportLog
+            await viewModel.retryNotes(["n1", "n2"])
+            XCTAssertEqual(viewModel.exportLog, log, "a retry ran anyway")
+            XCTAssertEqual(tree.runStatus, .completed)
+        }
+    }
+
+    func test_appExport_retryDoesNothingWhileExporting() async throws {
+        let (viewModel, _, unlock) = try await runExportWithFailingFolder { _ in }
+        try unlock()
+        viewModel.exportState = .exporting(ExportProgress(current: 0, total: 1, message: ""))
+        await viewModel.retryNotes(["n1"])
+        XCTAssertEqual(viewModel.statusTree.status(of: "n1"), .failed)
+        XCTAssertFalse(viewModel.exportLog.contains { $0.contains("Retrying") })
+    }
 }

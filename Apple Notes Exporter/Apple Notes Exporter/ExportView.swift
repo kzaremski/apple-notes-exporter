@@ -52,7 +52,9 @@ struct ExportView: View {
                     ExportLogPane(errorsOnly: logErrorsOnly)
                         .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
                 } else {
-                    ExportStatusTreeView(followsCurrentNote: true)
+                    ExportStatusTreeView(followsCurrentNote: true) { ids in
+                        Task { await exportViewModel.retryNotes(ids) }
+                    }
                 }
             }
             // Takes whatever height the status and buttons leave.

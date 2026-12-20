@@ -132,6 +132,26 @@ class ExportViewModel: ObservableObject {
     /// clearing it.
     private var statusTreePrepared = false
 
+    /// What the last folder run needs to export some of its notes again: the
+    /// settings, the output root and each note's place, as the run had them.
+    private struct RetryContext {
+        let format: ExportFormat
+        let includeAttachments: Bool
+        let configurations: ExportConfigurations
+        let outputURL: URL
+        let isSync: Bool
+        let placements: [NoteExportPlacement]
+        let hierarchy: [String: [String: [NotesNote]]]
+        let internalLinkMap: [String: String]
+    }
+
+    /// Kept from the last run that wrote a folder tree. Nil for archive and
+    /// Single File runs, and for runs that failed before laying out notes.
+    private var retryContext: RetryContext?
+
+    /// True while `retryNotes` is running.
+    @Published private(set) var isRetrying = false
+
     // MARK: - Dependencies
 
     private let repository: NotesRepository
@@ -171,6 +191,15 @@ class ExportViewModel: ObservableObject {
         includeDeleted: Bool = false
     ) async {
         var notes = notes
+        // A retry owns the status tree and the shared run state until it
+        // finishes. The sheet shows Cancel rather than starting an export
+        // then, so this is only a backstop.
+        guard !isRetrying else {
+            Logger.noteExport.warning("Export requested while a retry is running; ignored")
+            return
+        }
+        retryContext = nil
+        statusTree.setRetryAvailable(false)
         // Reset state and clear log for new export
         shouldCancel = false
         exportLog = []
@@ -464,6 +493,23 @@ class ExportViewModel: ObservableObject {
                 avoidFilesOnDisk: isSync
             )
             defer { self.internalLinkMap = [:] }
+
+            // A folder run can export its failed notes again later, into the
+            // same paths. An archive's staging folder is gone once the run
+            // ends and a Single File cannot be patched note by note.
+            if !makeZip && singleFileURL == nil {
+                retryContext = RetryContext(
+                    format: format,
+                    includeAttachments: includeAttachments,
+                    configurations: configurations,
+                    outputURL: outputURL,
+                    isSync: isSync,
+                    placements: notesWithPaths,
+                    hierarchy: hierarchy,
+                    internalLinkMap: internalLinkMap
+                )
+                statusTree.setRetryAvailable(true)
+            }
 
             // Check if we should concatenate all notes into a single file
             let canConcatenate = format.supportsConcatenation
@@ -1055,6 +1101,135 @@ class ExportViewModel: ObservableObject {
             filename: "placeholder"
         ).directory
         return ExportNoteOutput(fileURL: fileURL, attachmentFolderURL: attachmentFolderURL)
+    }
+
+    // MARK: - Retry
+
+    /// Export some of the finished run's failed or cancelled notes again,
+    /// with the run's format, settings and output root, into the paths the
+    /// run gave them. Their tree rows, the progress line and the log update
+    /// as in a run, and a sync's manifest records the notes that now exist.
+    ///
+    /// Does nothing while an export or another retry is running, for an
+    /// archive or Single File run, or when none of `noteIds` failed or was
+    /// cancelled.
+    func retryNotes(_ noteIds: [String]) async {
+        guard let context = retryContext, !isRetrying, !exportState.isExporting else { return }
+        let requested = Set(noteIds)
+        let candidates = context.placements.filter { placement in
+            guard requested.contains(placement.note.id) else { return false }
+            let status = statusTree.status(of: placement.note.id)
+            return status == .failed || status == .cancelled
+        }
+        let resetIds = Set(statusTree.prepareRetry(candidates.map(\.note.id)))
+        let placements = candidates.filter { resetIds.contains($0.note.id) }
+        guard !placements.isEmpty else { return }
+
+        isRetrying = true
+        // The run's settings, not whatever the settings say now. Put back
+        // afterwards, so a retry never changes what the user has chosen.
+        let currentConfigurations = configurations
+        configurations = context.configurations
+        // The run's link targets, so links to and from these notes resolve
+        // to the same files they did in the run.
+        internalLinkMap = context.internalLinkMap
+        defer {
+            internalLinkMap = [:]
+            configurations = currentConfigurations
+            isRetrying = false
+        }
+
+        shouldCancel = false
+        failedNotesCount = 0
+        failedAttachmentsCount = 0
+        let count = placements.count
+        let noun = count == 1 ? "note" : "notes"
+        exportState = .exporting(ExportProgress(current: 0, total: count, message: "Retrying \(count) \(noun)..."))
+        log("Retrying \(count) \(noun)")
+        Logger.noteExport.info("Retrying \(count) notes")
+
+        let outputURL = context.outputURL
+        let format = context.format
+        do {
+            // The folders may have been removed since, or never made if the
+            // run failed early.
+            for placement in placements {
+                try FileManager.default.createDirectory(at: placement.folderURL, withIntermediateDirectories: true)
+            }
+
+            // The manifest as the run left it on disk, so a retried note that
+            // was synced before is written over its old file.
+            let manifest: SyncManifest? = context.isSync
+                ? (SyncManifest.load(from: outputURL) ?? .empty(format: format))
+                : nil
+            let syncTracker = manifest.map { SyncManifestTracker(manifest: $0) }
+
+            try await exportNotesConcurrently(
+                placements,
+                format: format,
+                includeAttachments: context.includeAttachments,
+                totalNotes: count,
+                startTime: Date(),
+                syncTracker: syncTracker,
+                syncManifest: manifest,
+                outputRootURL: outputURL
+            )
+
+            // Saved even when cancelled: it only gains notes whose files were
+            // written, and leaving them out would have the next sync write
+            // them a second time beside the first.
+            if let syncTracker {
+                await syncTracker.finishRun(pruned: [])
+                try await syncTracker.getManifest().save(to: outputURL)
+                log("✓ Sync manifest saved")
+            }
+
+            guard !shouldCancel else {
+                statusTree.finishCancelled()
+                exportState = .cancelled
+                Logger.noteExport.info("Retry cancelled by user")
+                return
+            }
+
+            // Writing the notes moved their folders' dates.
+            do {
+                try setExportFolderTimestamps(hierarchy: context.hierarchy, outputURL: outputURL)
+            } catch {
+                log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
+                Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription, privacy: .public)")
+            }
+            if format == .html && configurations.html.writeFolderIndexes {
+                try writeHTMLFolderIndexes(underRoot: outputURL)
+            }
+
+            lastExportArtifactURL = outputURL
+            statusTree.setArtifact(outputURL)
+            finishRetry()
+        } catch {
+            exportState = .error(error.localizedDescription)
+            statusTree.finishFailed(error.localizedDescription)
+            Logger.noteExport.error("Retry failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Settle the run after a retry from the whole tree, not just the notes
+    /// retried: notes a cancelled run never reached and that were not retried
+    /// still leave it cancelled.
+    private func finishRetry() {
+        let overall = statusTree.overallCounts
+        if overall[.cancelled] > 0 {
+            statusTree.finishCancelled()
+            exportState = .cancelled
+        } else {
+            exportState = .completed(ExportStatistics(
+                successfulNotes: overall[.succeeded] + overall[.warning],
+                failedNotes: overall[.failed],
+                failedAttachments: statusTree.totalFailedAttachments,
+                completionDate: Date()
+            ))
+            statusTree.finishCompleted()
+        }
+        Logger.noteExport.info("Retry finished: \(overall[.failed]) failed, \(overall[.cancelled]) cancelled notes in the run")
     }
 
     /// Cancel the current export operation

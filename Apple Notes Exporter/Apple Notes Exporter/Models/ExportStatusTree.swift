@@ -202,6 +202,10 @@ final class ExportStatusTree: ObservableObject {
     private var noteOutputs: [String: ExportNoteOutput] = [:]
     /// The directory each account and folder's notes go to, from the layout.
     private var containerFolderURLs: [String: URL] = [:]
+    /// Whether the export view model kept what it needs to export this run's
+    /// failed notes again. Only folder runs that got as far as laying out
+    /// their notes have it.
+    private(set) var retryAvailable = false
 
     // MARK: Publishing
 
@@ -260,6 +264,71 @@ final class ExportStatusTree: ObservableObject {
         }
     }
 
+    /// What Show in Finder selects for an item: `revealURL(for:)` when there
+    /// is one, otherwise the nearest folder on disk at or above where the item
+    /// would have gone, up to the output root. A failed note has no file, so
+    /// it falls back to its folder. Nil when none of those exist.
+    func finderURL(for id: String) -> URL? {
+        if let url = revealURL(for: id) { return url }
+        guard outputKind == .folder, let node = nodes[id] else { return nil }
+        var current: String? = node.kind == .note ? node.parentId : id
+        var outermost: URL?
+        while let containerId = current {
+            if let url = outputFolderURL(for: containerId) { return url }
+            outermost = containerFolderURLs[containerId] ?? outermost
+            current = nodes[containerId]?.parentId
+        }
+        // One level above the account's folder is the output root.
+        guard let root = outermost?.deletingLastPathComponent() else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        return root
+    }
+
+    /// The item and every account or folder under it, for Expand All and
+    /// Collapse All. Empty for a note.
+    func containerIds(under id: String) -> [String] {
+        guard let node = nodes[id], node.kind != .note else { return [] }
+        return [id] + node.childIds.flatMap { containerIds(under: $0) }
+    }
+
+    /// The notes at or under an item that failed or were cancelled, in tree
+    /// order: what a retry of that item exports again.
+    func retryableNoteIds(under id: String) -> [String] {
+        guard let node = nodes[id] else { return [] }
+        switch node.kind {
+        case .note:
+            let status = statuses[id]
+            return status == .failed || status == .cancelled ? [id] : []
+        case .account, .folder:
+            return node.childIds.flatMap { retryableNoteIds(under: $0) }
+        }
+    }
+
+    /// Why an item cannot be retried right now, as its menu item's tooltip.
+    /// Nil when it can.
+    func retryBlocker(for id: String) -> String? {
+        if producesSingleArtifact {
+            return "Retry is not available for ZIP, TAR and Single File exports; run the export again"
+        }
+        if runStatus == .running || runStatus == .idle {
+            return "Retry is available once the export finishes"
+        }
+        if !retryAvailable {
+            return "Retry is not available for this export; run the export again"
+        }
+        if retryableNoteIds(under: id).isEmpty {
+            return nodes[id]?.kind == .note
+                ? "Only failed or cancelled notes can be retried"
+                : "Nothing in here failed or was cancelled"
+        }
+        return nil
+    }
+
+    /// Attachments that could not be written, over every note in the tree.
+    var totalFailedAttachments: Int { attachmentFailures.values.reduce(0, +) }
+
     /// The account and folders above an item, outermost first.
     func ancestorIds(of id: String) -> [String] {
         var ids: [String] = []
@@ -297,6 +366,7 @@ final class ExportStatusTree: ObservableObject {
         containerFolderURLs = [:]
         outputKind = .folder
         artifactURL = nil
+        retryAvailable = false
         headerSummary = nil
         currentNoteId = nil
         runStatus = .running
@@ -473,6 +543,38 @@ final class ExportStatusTree: ObservableObject {
     func setArtifact(_ url: URL?) {
         artifactURL = url
         markDirty()
+    }
+
+    // MARK: - Retry
+
+    /// Say whether this run's failed notes can be exported again.
+    func setRetryAvailable(_ available: Bool) {
+        retryAvailable = available
+        markDirty()
+    }
+
+    /// Put failed or cancelled notes back to waiting for a retry, the one
+    /// backward move a note can make. Their messages, attachment failures,
+    /// warnings and recorded paths go with the old attempt, so the row shows
+    /// the retry alone; the flat log keeps both. The run is running again
+    /// until the retry finishes. Returns the notes that were reset, in the
+    /// order given; others are left alone.
+    @discardableResult
+    func prepareRetry(_ ids: [String]) -> [String] {
+        var reset: [String] = []
+        for id in ids {
+            guard let old = statuses[id], old == .failed || old == .cancelled else { continue }
+            messages[id] = nil
+            attachmentFailures[id] = nil
+            notesWithWarnings.remove(id)
+            noteOutputs[id] = nil
+            apply(.pending, to: id, from: old)
+            reset.append(id)
+        }
+        guard !reset.isEmpty else { return reset }
+        runStatus = .running
+        publishNow()
+        return reset
     }
 
     // MARK: - Run Outcome
