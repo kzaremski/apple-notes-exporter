@@ -1512,6 +1512,264 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(DOCXConfiguration(fontFamily: .calibri, fontSizePoints: .nan).clampedSize, 11)
     }
 
+    // MARK: - DOCX/ODT page setup
+
+    func test_docxConfigurationSavedBeforePageSetup_decodesWithDefaults() throws {
+        // The shape a 2.1-era settings blob has: font and size only.
+        let legacy = #"{"fontFamily":"georgia","fontSizePoints":9}"#
+        let decoded = try JSONDecoder().decode(DOCXConfiguration.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.fontFamily, .georgia)
+        XCTAssertEqual(decoded.fontSizePoints, 9)
+        XCTAssertEqual(decoded.pageSize, .letter)
+        XCTAssertEqual(decoded.orientation, .portrait)
+        XCTAssertEqual(decoded.marginPoints, 72)
+        XCTAssertEqual(decoded.lineSpacing, .default)
+        XCTAssertTrue(decoded.hasDefaultPageSetup)
+
+        // Nested in the container, too.
+        var configs = ExportConfigurations.default
+        configs.docx = DOCXConfiguration(fontFamily: .arial, fontSizePoints: 10)
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(configs)) as? [String: Any] ?? [:]
+        json["docx"] = ["fontFamily": "arial", "fontSizePoints": 10]
+        let container = try JSONDecoder().decode(
+            ExportConfigurations.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(container.docx, DOCXConfiguration(fontFamily: .arial, fontSizePoints: 10))
+
+        // An empty object decodes to the default rather than throwing.
+        XCTAssertEqual(try JSONDecoder().decode(DOCXConfiguration.self, from: Data("{}".utf8)), .defaultConfiguration)
+    }
+
+    func test_docxPageSetup_persistsThroughJSONEncoder() throws {
+        var configs = ExportConfigurations.default
+        configs.docx = DOCXConfiguration(fontFamily: .cambria, fontSizePoints: 12, pageSize: .a4,
+                                         orientation: .landscape, marginPoints: 54, lineSpacing: .oneFifteen)
+        let decoded = try JSONDecoder().decode(
+            ExportConfigurations.self, from: JSONEncoder().encode(configs))
+        XCTAssertEqual(decoded.docx, configs.docx)
+    }
+
+    func test_docxDefaultConfiguration_reproducesThePreviousPageSetup() {
+        let config = DOCXConfiguration.defaultConfiguration
+        XCTAssertEqual(config.pageSize, .letter)
+        XCTAssertEqual(config.orientation, .portrait)
+        XCTAssertEqual(config.marginPoints, 72)
+        XCTAssertEqual(config.lineSpacing, .default)
+        XCTAssertEqual(config.lineSpacing.wordLine, 259)
+        XCTAssertTrue(config.hasDefaultPageSetup)
+    }
+
+    func test_docxMarginArgument_acceptsPointsAndUnits() throws {
+        XCTAssertEqual(DOCXConfiguration.marginPoints(argument: "72"), 72)
+        XCTAssertEqual(DOCXConfiguration.marginPoints(argument: "54pt"), 54)
+        XCTAssertEqual(DOCXConfiguration.marginPoints(argument: "1in"), 72)
+        XCTAssertEqual(DOCXConfiguration.marginPoints(argument: " 0.5 IN "), 36)
+        XCTAssertEqual(try XCTUnwrap(DOCXConfiguration.marginPoints(argument: "2.54cm")), 72, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(DOCXConfiguration.marginPoints(argument: "25.4mm")), 72, accuracy: 0.0001)
+        XCTAssertNil(DOCXConfiguration.marginPoints(argument: "wide"))
+        XCTAssertNil(DOCXConfiguration.marginPoints(argument: "in"))
+        XCTAssertNil(DOCXConfiguration.marginPoints(argument: "nan"))
+        XCTAssertNil(DOCXConfiguration.marginPoints(argument: "inf"))
+        XCTAssertNil(DOCXConfiguration.marginPoints(argument: ""))
+    }
+
+    func test_docxLineSpacingToken_roundTripsAndAcceptsNumbers() {
+        for spacing in DOCXConfiguration.LineSpacing.allCases {
+            XCTAssertEqual(DOCXConfiguration.LineSpacing(token: spacing.cliToken), spacing)
+            XCTAssertTrue(DOCXConfiguration.LineSpacing.advertisedTokens.contains(spacing.cliToken))
+        }
+        XCTAssertEqual(DOCXConfiguration.LineSpacing(token: "1"), .single)
+        XCTAssertEqual(DOCXConfiguration.LineSpacing(token: "1.08"), .default)
+        XCTAssertEqual(DOCXConfiguration.LineSpacing(token: "2"), .double)
+        XCTAssertEqual(DOCXConfiguration.LineSpacing(token: "DOUBLE"), .double)
+        XCTAssertNil(DOCXConfiguration.LineSpacing(token: "3"))
+        XCTAssertNil(DOCXConfiguration.LineSpacing(token: ""))
+    }
+
+    /// The CLI and MCP both go through this, so it is their shared parser.
+    func test_docxApplyPageSetup_acceptsValidArguments() {
+        var config = DOCXConfiguration.defaultConfiguration
+        XCTAssertNil(config.apply(pageSize: "A4", landscape: true, margin: "0.75in", lineSpacing: "1.5"))
+        XCTAssertEqual(config.pageSize, .a4)
+        XCTAssertEqual(config.orientation, .landscape)
+        XCTAssertEqual(config.marginPoints, 54)
+        XCTAssertEqual(config.lineSpacing, .oneAndAHalf)
+        XCTAssertFalse(config.hasDefaultPageSetup)
+
+        // Nil arguments leave settings alone; MCP passes landscape false.
+        XCTAssertNil(config.apply(pageSize: nil, landscape: nil, margin: nil, lineSpacing: nil))
+        XCTAssertEqual(config.orientation, .landscape)
+        XCTAssertNil(config.apply(pageSize: "tabloid", landscape: false, margin: "72.0", lineSpacing: nil))
+        XCTAssertEqual(config.pageSize, .tabloid)
+        XCTAssertEqual(config.orientation, .portrait)
+        XCTAssertEqual(config.marginPoints, 72)
+
+        // Range ends are inclusive.
+        XCTAssertNil(config.apply(pageSize: nil, landscape: nil, margin: "18", lineSpacing: nil))
+        XCTAssertNil(config.apply(pageSize: nil, landscape: nil, margin: "2in", lineSpacing: nil))
+        XCTAssertEqual(config.marginPoints, 144)
+    }
+
+    func test_docxApplyPageSetup_rejectsInvalidArgumentsAtomically() {
+        let cases: [(String?, String?, String?, String)] = [
+            ("b9", nil, nil, "page size"),
+            (nil, "10", nil, "margin"),
+            (nil, "3in", nil, "margin"),
+            (nil, "wide", nil, "margin"),
+            (nil, nil, "triple", "line spacing"),
+        ]
+        for (size, margin, spacing, mentions) in cases {
+            var config = DOCXConfiguration.defaultConfiguration
+            // landscape is valid here, so a rejection must undo it too.
+            let message = config.apply(pageSize: size, landscape: true, margin: margin, lineSpacing: spacing)
+            XCTAssertNotNil(message)
+            XCTAssertTrue(message?.contains("DOCX/ODT") ?? false, message ?? "")
+            XCTAssertTrue(message?.contains(mentions) ?? false, message ?? "")
+            XCTAssertEqual(config, .defaultConfiguration, "configuration must be untouched on error")
+        }
+    }
+
+    func test_docxClampedMargin_staysInRange() {
+        func margin(_ points: Double) -> Double {
+            DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 11, marginPoints: points).clampedMarginPoints
+        }
+        XCTAssertEqual(margin(0), 18)
+        XCTAssertEqual(margin(500), 144)
+        XCTAssertEqual(margin(54), 54)
+        XCTAssertEqual(margin(.nan), 72)
+        XCTAssertEqual(margin(.infinity), 72)
+    }
+
+    // MARK: - PDF page setup (CLI --page-size/--landscape/--split, MCP page_size/landscape/split)
+
+    /// The CLI and MCP both go through this, so it is their shared parser.
+    func test_pdfApplyPageSetup_acceptsValidArguments() {
+        var configs = ExportConfigurations.default
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: "Legal", landscape: true, split: "ipad-13-landscape"))
+        XCTAssertEqual(configs.pdf.pageSize, .legal, "the page size also drives the regular PDF")
+        XCTAssertEqual(configs.pdfVector.pageSize, .legal)
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+        XCTAssertEqual(configs.pdfVector.iPadModel, .thirteenInch)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .landscape)
+
+        // Nil arguments leave settings alone; MCP may pass landscape false.
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: nil, landscape: nil, split: nil))
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: "a5", landscape: false, split: "fit-page"))
+        XCTAssertEqual(configs.pdf.pageSize, .a5)
+        XCTAssertEqual(configs.pdfVector.orientation, .portrait)
+        XCTAssertEqual(configs.pdfVector.splitMode, .fitPage)
+
+        // The short forms the CLI has always accepted still work.
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: nil, landscape: nil, split: "ipad-11"))
+        XCTAssertEqual(configs.pdfVector.iPadModel, .elevenInch)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .portrait)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+    }
+
+    func test_pdfApplyPageSetup_rejectsInvalidArgumentsAtomically() throws {
+        let cases: [(String?, String?, String)] = [
+            ("b9", nil, "Unknown page size 'b9'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."),
+            (nil, "ipad-12", "Unknown split 'ipad-12'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."),
+            // A valid size with a bad split must not keep the size.
+            ("legal", "half", "Unknown split 'half'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."),
+        ]
+        let before = try encoded(ExportConfigurations.default)
+        for (size, split, expected) in cases {
+            var configs = ExportConfigurations.default
+            // landscape is valid here, so a rejection must undo it too.
+            let message = configs.applyPDFPageSetup(pageSize: size, landscape: true, split: split)
+            XCTAssertEqual(message, expected)
+            XCTAssertEqual(try encoded(configs), before, "configuration must be untouched on error")
+        }
+    }
+
+    /// The MCP schema enums are built from these lists, and the CLI help
+    /// prints them. Every advertised value has to be accepted by the parser
+    /// both front ends share, or the schema would offer a value that fails.
+    func test_pdfPageSetup_everyAdvertisedValueIsAccepted() {
+        XCTAssertEqual(PDFConfiguration.pageSizeTokens.count, PDFConfiguration.PageSize.allCases.count)
+        XCTAssertEqual(PDFConfiguration.advertisedPageSizes, PDFConfiguration.pageSizeTokens.joined(separator: ", "))
+        for token in PDFConfiguration.pageSizeTokens {
+            var configs = ExportConfigurations.default
+            XCTAssertNil(configs.applyPDFPageSetup(pageSize: token, landscape: nil, split: nil), token)
+        }
+        for token in PDFVectorConfiguration.SplitToken.allCases {
+            var configs = ExportConfigurations.default
+            XCTAssertNil(configs.applyPDFPageSetup(pageSize: nil, landscape: nil, split: token.rawValue), token.rawValue)
+            XCTAssertEqual(PDFVectorConfiguration.SplitToken(argument: token.rawValue), token)
+        }
+    }
+
+    // MARK: - Shared page setup arguments (CLI flags and MCP export_notes)
+
+    /// The CLI and the MCP export_notes handler both build an
+    /// ExportPageSetupArguments and hand it to applyPageSetup. Every field
+    /// has to land in the settings the engine reads.
+    func test_applyPageSetup_mapsEveryArgument() {
+        var configs = ExportConfigurations.default
+        XCTAssertNil(configs.applyPageSetup(ExportPageSetupArguments(
+            pageSize: "legal", landscape: true, split: "ipad-11-landscape",
+            docxFont: "georgia", docxFontSize: 13, docxPageSize: "a4",
+            docxLandscape: true, docxMargin: "1in", docxLineSpacing: "1.5")))
+        XCTAssertEqual(configs.pdf.pageSize, .legal)
+        XCTAssertEqual(configs.pdfVector.pageSize, .legal)
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+        XCTAssertEqual(configs.pdfVector.iPadModel, .elevenInch)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .landscape)
+        XCTAssertEqual(configs.docx.fontFamily, .georgia)
+        XCTAssertEqual(configs.docx.fontSizePoints, 13)
+        XCTAssertEqual(configs.docx.pageSize, .a4)
+        XCTAssertEqual(configs.docx.orientation, .landscape)
+        XCTAssertEqual(configs.docx.marginPoints, 72)
+        XCTAssertEqual(configs.docx.lineSpacing, .oneAndAHalf)
+
+        // The docx page setup stays separate from the PDF one.
+        var pdfOnly = ExportConfigurations.default
+        XCTAssertNil(pdfOnly.applyPageSetup(ExportPageSetupArguments(pageSize: "tabloid", landscape: true)))
+        XCTAssertEqual(pdfOnly.docx, ExportConfigurations.default.docx)
+
+        // No arguments change nothing.
+        var untouched = ExportConfigurations.default
+        XCTAssertNil(untouched.applyPageSetup(ExportPageSetupArguments()))
+        XCTAssertEqual(try encoded(untouched), try encoded(ExportConfigurations.default))
+    }
+
+    func test_applyPageSetup_rejectsAnyInvalidArgumentAtomically() throws {
+        let before = try encoded(ExportConfigurations.default)
+        let valid = ExportPageSetupArguments(
+            pageSize: "a5", landscape: true, split: "fit-page",
+            docxFont: "arial", docxFontSize: 12, docxPageSize: "legal",
+            docxLandscape: true, docxMargin: "36", docxLineSpacing: "double")
+        var bad: [(ExportPageSetupArguments, String)] = []
+        var a = valid; a.split = "half"
+        bad.append((a, "Unknown split 'half'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."))
+        a = valid; a.docxFont = "comic"
+        bad.append((a, "Unknown DOCX/ODT font 'comic'. Valid fonts: \(DOCXConfiguration.FontFamily.advertisedTokens)."))
+        a = valid; a.docxMargin = "200"
+        bad.append((a, "DOCX/ODT margin must be between 18 and 144 points (0.25in to 2in); got '200'."))
+        a = valid; a.docxLineSpacing = "3"
+        bad.append((a, "Unknown DOCX/ODT line spacing '3'. Valid values: \(DOCXConfiguration.LineSpacing.advertisedTokens)."))
+        for (arguments, expected) in bad {
+            var configs = ExportConfigurations.default
+            XCTAssertEqual(configs.applyPageSetup(arguments), expected)
+            XCTAssertEqual(try encoded(configs), before, "configuration must be untouched on error")
+        }
+    }
+
+    /// The MCP takes docx_margin as a JSON number and passes it on as the
+    /// CLI's text, so a rejection quotes 200, not 200.0, as the CLI does.
+    func test_marginArgument_formatsWholeNumbersLikeTheCLI() {
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 200), "200")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 72), "72")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 54.5), "54.5")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: -3), "-3")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 1e300), String(1e300), "must not trap converting to Int")
+        XCTAssertEqual(DOCXConfiguration.marginPoints(argument: DOCXConfiguration.marginArgument(points: 54.5)), 54.5)
+    }
+
     private func encoded<T: Encodable>(_ value: T) throws -> String {
         String(data: try JSONEncoder().encode(value), encoding: .utf8) ?? "{}"
     }

@@ -150,6 +150,20 @@ struct ExportCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Body font size in points for docx and odt, 8 to 72; headings scale with it. Default: 11.")
     var docxFontSize: Double?
 
+    // DOCX/ODT page setup. Separate from --page-size/--landscape, which keep
+    // meaning pdf and pdf-vector only.
+    @Option(name: .long, help: "Page size for docx and odt: \(PDFConfiguration.advertisedPageSizes). Default: letter.")
+    var docxPageSize: String?
+
+    @Flag(name: .long, help: "Lay docx and odt pages out on their side.")
+    var docxLandscape: Bool = false
+
+    @Option(name: .long, help: "Page margin on all sides for docx and odt, in points or with a unit (1in, 2.5cm, 20mm), 0.25in to 2in. Default: 1in.")
+    var docxMargin: String?
+
+    @Option(name: .long, help: "Line spacing for docx and odt: \(DOCXConfiguration.LineSpacing.advertisedTokens). Default: default (Word's 1.08; odt leaves it to the opening app).")
+    var docxLineSpacing: String?
+
     @Option(name: .long, help: "How pdf-vector splits a canvas across pages: \(PDFVectorConfiguration.SplitToken.advertisedTokens). fit-page (the default) fills each sheet; the ipad ones put one iPad screen of canvas on each page.")
     var split: String?
 
@@ -275,28 +289,17 @@ struct ExportCommand: AsyncParsableCommand {
             )
         }
 
-        // Page setup. Rejected rather than ignored: a misspelled --split would
-        // otherwise silently produce a differently paginated export.
-        if let pageSize {
-            guard let size = PDFConfiguration.pageSize(argument: pageSize) else {
-                CLIOutput.writeError(.incompatibleOptions(
-                    "Unknown page size '\(pageSize)'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."))
-                throw ExitCode(2)
-            }
-            configs.pdf.pageSize = size
-            configs.pdfVector.pageSize = size
-        }
-        configs.pdfVector.orientation = landscape ? .landscape : .portrait
-        if let split {
-            guard let token = PDFVectorConfiguration.SplitToken(argument: split) else {
-                CLIOutput.writeError(.incompatibleOptions(
-                    "Unknown split '\(split)'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."))
-                throw ExitCode(2)
-            }
-            configs.pdfVector.apply(token)
-        }
-
-        if let message = configs.docx.apply(font: docxFont, size: docxFontSize) {
+        // Page setup, validated by the same function the MCP server uses.
+        if let message = configs.applyPageSetup(ExportPageSetupArguments(
+            pageSize: pageSize,
+            landscape: landscape,
+            split: split,
+            docxFont: docxFont,
+            docxFontSize: docxFontSize,
+            docxPageSize: docxPageSize,
+            docxLandscape: docxLandscape ? true : nil,
+            docxMargin: docxMargin,
+            docxLineSpacing: docxLineSpacing)) {
             CLIOutput.writeError(.incompatibleOptions(message))
             throw ExitCode(2)
         }

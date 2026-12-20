@@ -1038,15 +1038,22 @@ enum AnytypeMarkdown {
 
 private struct HTMLToRTFConverter {
     static func convert(_ html: String, fontFamily: String = "Helvetica", fontSize: Double = 12) -> String {
-        // Build RTF header with font table and Unicode support
+        // Colored spans become <rtfcf N> markers, and the color table lists
+        // each distinct color once. A note without color gets no \colortbl,
+        // so plain notes render exactly as before.
+        let (bodyContent, colors) = markColorSpans(extractHTMLBody(html))
+        let colorTable = colors.isEmpty ? "" : "{\\colortbl;" + colors.map { hex -> String in
+            let c = InlineTextColor.channels(ofHex: hex)
+            return "\\red\(c.r)\\green\(c.g)\\blue\(c.b);"
+        }.joined() + "}\n"
+
+        // Build RTF header with font, color table and Unicode support
         let rtfHeader = """
         {\\rtf1\\ansi\\ansicpg1252\\deff0
         {\\fonttbl{\\f0\\fnil \(fontFamily);}}
-
+        \(colorTable)
         """
         let rtfFooter = "\n}"
-
-        let bodyContent = stripInlineColorSpans(extractHTMLBody(html))
 
         // IMPORTANT: We must escape text content BEFORE converting HTML tags to RTF codes.
         // Otherwise escapeRTF would destroy the RTF control characters we insert.
@@ -1055,6 +1062,13 @@ private struct HTMLToRTFConverter {
 
         // Step 1: Escape text content between HTML tags (preserving the tags themselves)
         var escaped = escapeTextBetweenTags(bodyContent)
+
+        // Color markers become \cfN ... \cf0 now, before entity decoding,
+        // so note text that decodes to "<rtfcf ...>" cannot pose as one.
+        if !colors.isEmpty {
+            escaped = escaped.replacingOccurrences(of: "<rtfcf ([0-9]+)>", with: "\\\\cf$1 ", options: .regularExpression)
+            escaped = escaped.replacingOccurrences(of: "</rtfcf>", with: "\\cf0 ")
+        }
 
         // Step 2: Decode HTML entities (after escaping RTF special chars but before RTF conversion)
         escaped = escaped.htmlDecoded
@@ -1116,6 +1130,41 @@ private struct HTMLToRTFConverter {
         return rtfHeader + "\\f0\\fs\(baseFontSize) " + result + rtfFooter
     }
 
+
+    /// Replace NoteHTMLGenerator's inline color spans with `<rtfcf N>text</rtfcf>`
+    /// markers, N being the 1-based color table index (0 is the automatic
+    /// color). Spans without a non-default color are unwrapped, as in
+    /// `stripInlineColorSpans`. The generator emits these spans innermost
+    /// with no nested tags, which the pattern relies on.
+    static func markColorSpans(_ html: String) -> (html: String, colors: [String]) {
+        guard html.contains("<span style=\"") else { return (html, []) }
+        guard let regex = try? NSRegularExpression(pattern: "<span (style=\"[^\"]*\")>([^<]*)</span>") else {
+            return (stripInlineColorSpans(html), [])
+        }
+        var colors: [String] = []
+        var output = ""
+        let ns = html as NSString
+        var last = 0
+        for match in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+            output += ns.substring(with: NSRange(location: last, length: match.range.location - last))
+            let text = ns.substring(with: match.range(at: 2))
+            if let hex = InlineTextColor.hex(fromSpanTag: ns.substring(with: match.range(at: 1))) {
+                let index: Int
+                if let existing = colors.firstIndex(of: hex) {
+                    index = existing + 1
+                } else {
+                    colors.append(hex)
+                    index = colors.count
+                }
+                output += "<rtfcf \(index)>\(text)</rtfcf>"
+            } else {
+                output += text
+            }
+            last = match.range.location + match.range.length
+        }
+        output += ns.substring(from: last)
+        return (output, colors)
+    }
 
     /// Escape RTF special characters in plain text (not containing RTF codes)
     private static func escapeRTFText(_ text: String) -> String {
@@ -1384,6 +1433,124 @@ func stripInlineColorSpans(_ html: String) -> String {
     return html.replacingOccurrences(of: "<span style=\"[^\"]*\">([^<]*)</span>",
                                      with: "$1",
                                      options: .regularExpression)
+}
+
+/// Text colors for the rich document writers (DOCX, ODT, RTF), read from the
+/// inline `<span style="...">` markup NoteHTMLGenerator emits (#47).
+///
+/// The generator writes `color: #RRGGBB` or `color: rgba(r, g, b, a)`, and
+/// for Sequoia highlights `color: ...; background-color: ...`. Only the
+/// `color` property is read; highlight backgrounds are not carried over.
+/// `#rgb`, `rgb()` and the CSS basic color names are accepted too so
+/// hand-written HTML degrades sensibly.
+///
+/// Colors the HTML export treats as default stay default here: near-black
+/// and near-white use the generator's thresholds, so plain text keeps the
+/// document's automatic color and follows a dark-mode reader. A translucent
+/// color is blended over white, which is how the HTML export renders it on
+/// its white page.
+enum InlineTextColor {
+    /// Uppercase `RRGGBB` for the `color` property of an inline style, or
+    /// nil when it is absent, unparseable or a default color.
+    static func hex(fromStyle style: String) -> String? {
+        for declaration in style.split(separator: ";") {
+            let parts = declaration.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2,
+                  parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "color" else { continue }
+            return hex(fromCSSValue: String(parts[1]))
+        }
+        return nil
+    }
+
+    /// Uppercase `RRGGBB` for one CSS color value, or nil for a default or
+    /// unrecognized color.
+    static func hex(fromCSSValue rawValue: String) -> String? {
+        let value = rawValue.trimmingCharacters(in: .whitespaces).lowercased()
+        guard let (r, g, b, alpha) = components(value) else { return nil }
+        if alpha <= 0.01 { return nil }
+        if max(r, g, b) <= NoteHTMLGenerator.nearBlackThreshold
+            || min(r, g, b) >= NoteHTMLGenerator.nearWhiteThreshold {
+            return nil
+        }
+        func blend(_ c: Int) -> Int { Int((Double(c) * alpha + 255 * (1 - alpha)).rounded()) }
+        return String(format: "%02X%02X%02X", blend(r), blend(g), blend(b))
+    }
+
+    /// The (r, g, b) channels of an uppercase `RRGGBB` string.
+    static func channels(ofHex hex: String) -> (r: Int, g: Int, b: Int) {
+        let v = Int(hex, radix: 16) ?? 0
+        return ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+    }
+
+    /// The value of a `style="..."` or `style='...'` attribute in a raw tag.
+    static func styleAttribute(inTag tag: String) -> String? {
+        guard let range = tag.range(of: "style\\s*=\\s*[\"']", options: [.regularExpression, .caseInsensitive]) else {
+            return nil
+        }
+        let quote = tag[tag.index(before: range.upperBound)]
+        guard let end = tag[range.upperBound...].firstIndex(of: quote) else { return nil }
+        return String(tag[range.upperBound..<end])
+    }
+
+    /// The color an opening `<span ...>` tag (without the angle brackets)
+    /// sets, or nil when it sets none.
+    static func hex(fromSpanTag tag: String) -> String? {
+        styleAttribute(inTag: tag).flatMap { hex(fromStyle: $0) }
+    }
+
+    private static let namedColors: [String: (Int, Int, Int)] = [
+        "black": (0, 0, 0), "silver": (192, 192, 192), "gray": (128, 128, 128),
+        "grey": (128, 128, 128), "white": (255, 255, 255), "maroon": (128, 0, 0),
+        "red": (255, 0, 0), "purple": (128, 0, 128), "fuchsia": (255, 0, 255),
+        "magenta": (255, 0, 255), "green": (0, 128, 0), "lime": (0, 255, 0),
+        "olive": (128, 128, 0), "yellow": (255, 255, 0), "navy": (0, 0, 128),
+        "blue": (0, 0, 255), "teal": (0, 128, 128), "aqua": (0, 255, 255),
+        "cyan": (0, 255, 255), "orange": (255, 165, 0),
+    ]
+
+    private static func components(_ value: String) -> (Int, Int, Int, Double)? {
+        if value.hasPrefix("#") {
+            let digits = String(value.dropFirst())
+            guard digits.allSatisfy({ $0.isHexDigit }) else { return nil }
+            let full: String
+            switch digits.count {
+            case 3: full = digits.map { "\($0)\($0)" }.joined()
+            case 6: full = digits
+            default: return nil
+            }
+            guard let v = Int(full, radix: 16) else { return nil }
+            return ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF, 1)
+        }
+        if value.hasPrefix("rgb"), let open = value.firstIndex(of: "("), let close = value.lastIndex(of: ")"),
+           open < close {
+            let args = value[value.index(after: open)..<close]
+                .split(whereSeparator: { $0 == "," || $0 == " " || $0 == "/" })
+                .map { String($0) }
+            guard args.count == 3 || args.count == 4 else { return nil }
+            func channel(_ s: String) -> Int? {
+                if s.hasSuffix("%"), let p = Double(s.dropLast()), p.isFinite {
+                    return Int((min(max(p, 0), 100) * 255 / 100).rounded())
+                }
+                guard let d = Double(s), d.isFinite else { return nil }
+                return Int(min(max(d, 0), 255).rounded())
+            }
+            guard let r = channel(args[0]), let g = channel(args[1]), let b = channel(args[2]) else { return nil }
+            var alpha = 1.0
+            if args.count == 4 {
+                let a = args[3]
+                if a.hasSuffix("%"), let p = Double(a.dropLast()), p.isFinite {
+                    alpha = min(max(p / 100, 0), 1)
+                } else if let d = Double(a), d.isFinite {
+                    alpha = min(max(d, 0), 1)
+                } else {
+                    return nil
+                }
+            }
+            return (r, g, b, alpha)
+        }
+        if let named = namedColors[value] { return (named.0, named.1, named.2, 1) }
+        return nil
+    }
 }
 
 // MARK: - ENEX (Evernote Export) Converter
@@ -1788,7 +1955,7 @@ enum DOCXStyles {
         <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <w:docDefaults>
         <w:rPrDefault><w:rPr><w:rFonts w:ascii="\(font)" w:hAnsi="\(font)" w:cs="\(font)"/><w:sz w:val="\(body)"/><w:szCs w:val="\(body)"/></w:rPr></w:rPrDefault>
-        <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+        <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="\(configuration.lineSpacing.wordLine)" w:lineRule="auto"/></w:pPr></w:pPrDefault>
         </w:docDefaults>
         <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
         <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="240" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="\(h1)"/><w:szCs w:val="\(h1)"/></w:rPr></w:style>
@@ -1796,6 +1963,27 @@ enum DOCXStyles {
         <w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="160" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="\(h3)"/><w:szCs w:val="\(h3)"/></w:rPr></w:style>
         <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style>
         </w:styles>
+        """
+    }
+
+    /// The w:sectPr that closes w:body: paper size, orientation and margins
+    /// in twips. At the defaults this is exactly what was written before page
+    /// setup existed (Letter, portrait, 1 inch, no w:orient attribute).
+    static func sectionPropertiesXML(for configuration: DOCXConfiguration) -> String {
+        let paper = configuration.pageSize.docxTwips
+        let landscape = configuration.orientation == .landscape
+        let width = landscape ? paper.height : paper.width
+        let height = landscape ? paper.width : paper.height
+        let orient = landscape ? " w:orient=\"landscape\"" : ""
+        let margin = Int((configuration.clampedMarginPoints * 20).rounded())
+        // Header and footer sit inside the margin; 720 (half an inch) as
+        // before, pulled in when the margin itself is narrower.
+        let headerFooter = min(720, margin)
+        return """
+        <w:sectPr>
+        <w:pgSz w:w="\(width)" w:h="\(height)"\(orient)/>
+        <w:pgMar w:top="\(margin)" w:right="\(margin)" w:bottom="\(margin)" w:left="\(margin)" w:header="\(headerFooter)" w:footer="\(headerFooter)" w:gutter="0"/>
+        </w:sectPr>
         """
     }
 }
@@ -1826,10 +2014,7 @@ private struct HTMLToDOCXConverter {
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <w:body>
-        \(wordMLBody)<w:sectPr>
-        <w:pgSz w:w="12240" w:h="15840"/>
-        <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>
-        </w:sectPr>
+        \(wordMLBody)\(DOCXStyles.sectionPropertiesXML(for: configuration))
         </w:body>
         </w:document>
         """
@@ -1964,6 +2149,12 @@ private struct HTMLToWordMLParser {
         var underline = false
         var strikethrough = false
         var hyperlinkActive = false
+        /// One entry per open `<span>`: the `RRGGBB` color it sets, or nil
+        /// (attachment markers and uncolored spans) so `</span>` pops the
+        /// right one. The innermost color wins.
+        var spanColors: [String?] = []
+
+        var color: String? { spanColors.last(where: { $0 != nil }) ?? nil }
     }
 
     /// Parse HTML and return WordprocessingML paragraph elements.
@@ -2001,17 +2192,20 @@ private struct HTMLToWordMLParser {
             guard !currentText.isEmpty else { return }
             let escaped = escapeXML(currentText)
             var rpr = ""
+            // Children follow the CT_RPr order (b, i, strike, color, u).
             if style.bold { rpr += "<w:b/>" }
             if style.italic { rpr += "<w:i/>" }
-            // Apply blue+underline inside a hyperlink so the link is visually
-            // distinct in Word/LibreOffice. Explicit underline still wins
-            // outside a link.
-            if style.hyperlinkActive {
-                rpr += "<w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/>"
-            } else if style.underline {
+            if style.strikethrough { rpr += "<w:strike/>" }
+            // A note color wins; otherwise a hyperlink gets Word's link blue
+            // so it is visually distinct in Word/LibreOffice.
+            if let color = style.color {
+                rpr += "<w:color w:val=\"\(color)\"/>"
+            } else if style.hyperlinkActive {
+                rpr += "<w:color w:val=\"0563C1\"/>"
+            }
+            if style.hyperlinkActive || style.underline {
                 rpr += "<w:u w:val=\"single\"/>"
             }
-            if style.strikethrough { rpr += "<w:strike/>" }
             let rprXML = rpr.isEmpty ? "" : "<w:rPr>\(rpr)</w:rPr>"
             result += "<w:r>\(rprXML)<w:t xml:space=\"preserve\">\(escaped)</w:t></w:r>"
             currentText = ""
@@ -2065,6 +2259,10 @@ private struct HTMLToWordMLParser {
                 else if tagLower == "/u" { flushRun(); style.underline = false }
                 else if tagLower == "s" || tagLower == "strike" || tagLower == "del" { flushRun(); style.strikethrough = true }
                 else if tagLower == "/s" || tagLower == "/strike" || tagLower == "/del" { flushRun(); style.strikethrough = false }
+                else if tagLower == "span" || tagLower.hasPrefix("span ") {
+                    flushRun(); style.spanColors.append(InlineTextColor.hex(fromSpanTag: tagStr))
+                }
+                else if tagLower == "/span" { flushRun(); _ = style.spanColors.popLast() }
                 else if tagLower.hasPrefix("hrefopen") {
                     // Hyperlink marker emitted by HyperlinkExtractor.
                     var refId: String? = nil
@@ -2340,11 +2538,47 @@ enum ODTStyles {
         return (points(halfPoints: sizes.h1), points(halfPoints: sizes.h2), points(halfPoints: sizes.h3))
     }
 
-    /// The default paragraph style carries the body font and size, so every
-    /// paragraph and span inherits them.
+    /// An ODF length in inches for a value in points: 72 -> "1in", 18 -> "0.25in".
+    static func inches(points: Double) -> String {
+        var text = String(format: "%.4f", points / 72)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text + "in"
+    }
+
+    /// The page layout and the "Standard" master page that uses it, or nil
+    /// at the default page setup. ODT never carried a page layout before, so
+    /// at the defaults the opening app keeps choosing the paper and margins.
+    static func pageLayoutXML(for configuration: DOCXConfiguration) -> (automatic: String, master: String)? {
+        guard !configuration.hasDefaultPageSetup else { return nil }
+        let paper = configuration.pageSize.odfLengths
+        let landscape = configuration.orientation == .landscape
+        let width = landscape ? paper.height : paper.width
+        let height = landscape ? paper.width : paper.height
+        let margin = inches(points: configuration.clampedMarginPoints)
+        let automatic = """
+        <office:automatic-styles>
+        <style:page-layout style:name="PageLayout1"><style:page-layout-properties fo:page-width="\(width)" fo:page-height="\(height)" style:print-orientation="\(landscape ? "landscape" : "portrait")" fo:margin-top="\(margin)" fo:margin-bottom="\(margin)" fo:margin-left="\(margin)" fo:margin-right="\(margin)"/></style:page-layout>
+        </office:automatic-styles>
+        """
+        let master = """
+        <office:master-styles>
+        <style:master-page style:name="Standard" style:page-layout-name="PageLayout1"/>
+        </office:master-styles>
+        """
+        return (automatic, master)
+    }
+
+    /// The default paragraph style carries the body font, size and line
+    /// spacing, so every paragraph and span inherits them.
     static func stylesXML(for configuration: DOCXConfiguration) -> String {
         let font = HTMLToXMLConverter.escapeXML(configuration.fontFamily.wordFontName)
         let size = points(halfPoints: DOCXStyles.bodyHalfPoints(for: configuration))
+        let paragraphProperties = configuration.lineSpacing.odfLineHeight
+            .map { "<style:paragraph-properties fo:line-height=\"\($0)\"/>" } ?? ""
+        // ODF orders these sections: styles, automatic styles, master styles.
+        let pageLayout = pageLayoutXML(for: configuration)
+        let pageSections = pageLayout.map { "\n\($0.automatic)\n\($0.master)" } ?? ""
         return """
         <?xml version="1.0" encoding="UTF-8"?>
         <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2">
@@ -2352,8 +2586,8 @@ enum ODTStyles {
         <style:font-face style:name="\(font)" svg:font-family="&apos;\(font)&apos;"/>
         </office:font-face-decls>
         <office:styles>
-        <style:default-style style:family="paragraph"><style:text-properties style:font-name="\(font)" fo:font-family="&apos;\(font)&apos;" fo:font-size="\(size)"/></style:default-style>
-        </office:styles>
+        <style:default-style style:family="paragraph">\(paragraphProperties)<style:text-properties style:font-name="\(font)" fo:font-family="&apos;\(font)&apos;" fo:font-size="\(size)"/></style:default-style>
+        </office:styles>\(pageSections)
         </office:document-styles>
         """
     }
@@ -2375,11 +2609,14 @@ private struct HTMLToODTConverter {
         let (cleanedHTML, images) = EmbeddedImageExtractor.extract(html: afterLinks, startingRId: 200)
         var imagesById: [String: EmbeddedImageRef] = [:]
         for img in images { imagesById[img.rId] = img }
-        let odtBody = HTMLToODFParser.parse(
+        let (odtBody, textColors) = HTMLToODFParser.parse(
             html: cleanedHTML,
             embeddedImages: imagesById,
             hyperlinksByRId: hrefByRId
         )
+        // One automatic text style per distinct note color (and formatting
+        // style it is combined with), referenced by the colored text:span.
+        let colorStyles = HTMLToODFParser.colorStylesXML(textColors)
 
         let contentXML = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -2394,7 +2631,7 @@ private struct HTMLToODTConverter {
         <style:style style:name="Strikethrough" style:family="text"><style:text-properties style:text-line-through-style="solid"/></style:style>
         <style:style style:name="ListIndent" style:family="paragraph"><style:paragraph-properties fo:margin-left="1.27cm"/></style:style>
         <style:style style:name="Mono" style:family="text"><style:text-properties style:font-name="Courier New"/></style:style>
-        </office:automatic-styles>
+        \(colorStyles)</office:automatic-styles>
         <office:body>
         <office:text>
         \(odtBody)</office:text>
@@ -2483,7 +2720,39 @@ private struct HTMLToODFParser {
         }
     }
 
-    static func parse(html: String, embeddedImages: [String: EmbeddedImageRef] = [:], hyperlinksByRId: [String: String] = [:]) -> String {
+    /// A colored text style: a note color on top of one of the fixed
+    /// formatting styles (or none).
+    struct ColorStyle: Equatable {
+        var base: String?
+        var hex: String
+    }
+
+    /// The automatic style name for the color style at `index` in the list
+    /// `parse` returns.
+    static func colorStyleName(_ index: Int) -> String { "TextColor\(index + 1)" }
+
+    /// The text properties of the fixed formatting styles a color style can
+    /// sit on, matching their declarations in content.xml.
+    private static let baseTextProperties: [String: String] = [
+        "Bold": "fo:font-weight=\"bold\"",
+        "Italic": "fo:font-style=\"italic\"",
+        "Underline": "style:text-underline-style=\"solid\" style:text-underline-width=\"auto\"",
+        "Strikethrough": "style:text-line-through-style=\"solid\"",
+    ]
+
+    /// `<style:style>` declarations for office:automatic-styles, one per
+    /// color style, in the order `parse` returned them.
+    static func colorStylesXML(_ styles: [ColorStyle]) -> String {
+        styles.enumerated().map { index, style in
+            let base = style.base.flatMap { baseTextProperties[$0] }.map { " " + $0 } ?? ""
+            return "<style:style style:name=\"\(colorStyleName(index))\" style:family=\"text\">"
+                + "<style:text-properties fo:color=\"#\(style.hex.lowercased())\"\(base)/></style:style>\n"
+        }.joined()
+    }
+
+    /// The ODF body, plus each distinct color style in order of first use;
+    /// the caller declares them with `colorStylesXML`.
+    static func parse(html: String, embeddedImages: [String: EmbeddedImageRef] = [:], hyperlinksByRId: [String: String] = [:]) -> (body: String, colors: [ColorStyle]) {
         var content = html
         if let bodyStart = content.range(of: "<body>", options: .caseInsensitive),
            let bodyEnd = content.range(of: "</body>", options: .caseInsensitive) {
@@ -2504,6 +2773,9 @@ private struct HTMLToODFParser {
         var headingLevel = 0
         var imageCounter = 0  // 1-based for Pictures/imageN.ext
         var inHyperlink = false
+        // One entry per open <span>, as in the DOCX parser.
+        var spanColors: [String?] = []
+        var colors: [ColorStyle] = []
 
         // ODF requires text content to live inside a <text:p>. If stray
         // characters appear outside an explicit block element, auto-wrap
@@ -2531,7 +2803,21 @@ private struct HTMLToODFParser {
             guard !currentText.isEmpty else { return }
             ensureParagraph()
             let escaped = escapeXML(currentText)
-            if let sn = style.styleName {
+            // A colored run gets one automatic style that carries the color
+            // and its formatting style's properties, rather than nested
+            // spans, which TextEdit's ODT reader flattens and loses the
+            // outer formatting of. Inside text:a it overrides the link color.
+            if let color = spanColors.last(where: { $0 != nil }) ?? nil {
+                let key = ColorStyle(base: style.styleName, hex: color)
+                let index: Int
+                if let existing = colors.firstIndex(of: key) {
+                    index = existing
+                } else {
+                    colors.append(key)
+                    index = colors.count - 1
+                }
+                result += "<text:span text:style-name=\"\(colorStyleName(index))\">\(escaped)</text:span>"
+            } else if let sn = style.styleName {
                 result += "<text:span text:style-name=\"\(sn)\">\(escaped)</text:span>"
             } else {
                 result += escaped
@@ -2592,6 +2878,10 @@ private struct HTMLToODFParser {
                 else if tagLower == "/a" { flushSpan(); style.underline = false }
                 else if tagLower == "s" || tagLower == "strike" || tagLower == "del" { flushSpan(); style.strikethrough = true }
                 else if tagLower == "/s" || tagLower == "/strike" || tagLower == "/del" { flushSpan(); style.strikethrough = false }
+                else if tagLower == "span" || tagLower.hasPrefix("span ") {
+                    flushSpan(); spanColors.append(InlineTextColor.hex(fromSpanTag: tagContent))
+                }
+                else if tagLower == "/span" { flushSpan(); _ = spanColors.popLast() }
                 else if tagLower == "h1" {
                     flushSpan(); closeAutoParagraph(); headingLevel = 1
                     result += "<text:p text:style-name=\"H1\">"
@@ -2761,7 +3051,7 @@ private struct HTMLToODFParser {
             result = "<text:p/>\n"
         }
 
-        return result
+        return (result, colors)
     }
 
     private static func escapeXML(_ string: String) -> String {

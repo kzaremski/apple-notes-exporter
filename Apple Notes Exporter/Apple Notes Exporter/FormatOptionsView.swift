@@ -529,10 +529,77 @@ struct DOCXOptionsView: View {
                 Text("pt")
             }
 
-            Text("Headings scale with the body size. Bold, italic, headings and lists are kept. Text colors are not yet exported. Shared by Word (DOCX) and OpenDocument (ODT). Word and LibreOffice substitute fonts that are not installed.")
+            Text("Headings scale with the body size. Bold, italic, headings, lists and text colors are kept. Shared by Word (DOCX) and OpenDocument (ODT). Word and LibreOffice substitute fonts that are not installed.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            Text("Page Setup")
+                .font(.headline)
+
+            HStack {
+                Text("Page Size:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.pageSize) {
+                    ForEach(PDFConfiguration.PageSize.allCases, id: \.self) { size in
+                        Text(size.rawValue).tag(size)
+                    }
+                }
+                .frame(width: 150)
+            }
+
+            HStack {
+                Text("Orientation:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.orientation) {
+                    ForEach(PDFVectorConfiguration.Orientation.allCases, id: \.self) { orientation in
+                        Text(orientation.rawValue).tag(orientation)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 200)
+            }
+
+            HStack {
+                Text("Margin:")
+                    .frame(width: 120, alignment: .leading)
+                TextField("", value: $config.marginPoints, formatter: Self.marginFormatter)
+                    .frame(width: 60)
+                Stepper("", value: $config.marginPoints, in: DOCXConfiguration.marginRange, step: 9)
+                Text("pt")
+                Text(String(format: "(%.2f in)", config.clampedMarginPoints / 72))
+                    .foregroundColor(.secondary)
+            }
+
+            HStack {
+                Text("Line Spacing:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.lineSpacing) {
+                    ForEach(DOCXConfiguration.LineSpacing.allCases, id: \.self) { spacing in
+                        Text(spacing.displayName).tag(spacing)
+                    }
+                }
+                .frame(width: 150)
+            }
+
+            Text("The margin applies to all four sides, from 18 pt (0.25 in) to 144 pt (2 in). ODT files leave the paper and margins to the app that opens them until you change size, orientation or margin from Letter, Portrait and 72 pt; Default line spacing is Word's 1.08 in DOCX and the app's own in ODT.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
+
+    /// Like `sizeFormatter`: commits on end of editing, whole points only,
+    /// out-of-range input rejected.
+    private static let marginFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.maximumFractionDigits = 0
+        formatter.minimum = NSNumber(value: DOCXConfiguration.marginRange.lowerBound)
+        formatter.maximum = NSNumber(value: DOCXConfiguration.marginRange.upperBound)
+        return formatter
+    }()
 }

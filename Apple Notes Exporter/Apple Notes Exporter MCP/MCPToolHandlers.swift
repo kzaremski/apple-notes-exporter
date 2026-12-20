@@ -158,6 +158,20 @@ enum MCPToolHandlers {
                     ]),
                     "font_size": .object(["type": .string("number"),
                         "description": .string("Font size in points (default: 14).")]),
+                    // Same lists the CLI's --page-size and --split advertise,
+                    // derived from the same enums so they cannot drift.
+                    "page_size": .object([
+                        "type": .string("string"),
+                        "description": .string("Page size for pdf and pdf-vector output (default: letter in the US, a4 elsewhere). Unknown values are rejected."),
+                        "enum": .array(PDFConfiguration.pageSizeTokens.map { .string($0) })
+                    ]),
+                    "landscape": .object(["type": .string("boolean"),
+                        "description": .string("Lay pdf-vector pages out on their side (default: false).")]),
+                    "split": .object([
+                        "type": .string("string"),
+                        "description": .string("How pdf-vector splits a canvas across pages. fit-page (the default) fills each sheet; the ipad ones put one iPad screen of canvas on each page. Unknown values are rejected."),
+                        "enum": .array(PDFVectorConfiguration.SplitToken.allCases.map { .string($0.rawValue) })
+                    ]),
                     "docx_font": .object([
                         "type": .string("string"),
                         "description": .string("Body font for docx and odt output (default: calibri). Unknown values are rejected."),
@@ -168,6 +182,25 @@ enum MCPToolHandlers {
                         "description": .string("Body font size in points for docx and odt output (default: 11). Headings scale with it."),
                         "minimum": .double(DOCXConfiguration.sizeRange.lowerBound),
                         "maximum": .double(DOCXConfiguration.sizeRange.upperBound)
+                    ]),
+                    "docx_page_size": .object([
+                        "type": .string("string"),
+                        "description": .string("Page size for docx and odt output (default: letter). Unknown values are rejected."),
+                        "enum": .array(PDFConfiguration.pageSizeTokens.map { .string($0) })
+                    ]),
+                    "docx_landscape": .object(["type": .string("boolean"),
+                        "description": .string("Lay docx and odt pages out on their side (default: false).")]),
+                    "docx_margin": .object([
+                        // A number of points, or a string with a unit.
+                        "type": .array([.string("number"), .string("string")]),
+                        "description": .string("Page margin on all sides for docx and odt output, in points (default: 72, one inch). A string with a unit such as \"1in\", \"2.5cm\" or \"20mm\" is also accepted."),
+                        "minimum": .double(DOCXConfiguration.marginRange.lowerBound),
+                        "maximum": .double(DOCXConfiguration.marginRange.upperBound)
+                    ]),
+                    "docx_line_spacing": .object([
+                        "type": .string("string"),
+                        "description": .string("Line spacing for docx and odt output (default: \"default\", Word's 1.08; odt leaves it to the opening app)."),
+                        "enum": .array(DOCXConfiguration.LineSpacing.allCases.map { .string($0.cliToken) })
                     ]),
                     "date_format": .object([
                         "type": .string("string"),
@@ -451,20 +484,15 @@ enum MCPToolHandlers {
             return errorText("'concatenate' is not available for \(exportFormat.cliToken): \(reason)")
         }
 
-        // DOCX typography. Unlike font_family, which silently falls through on
-        // an unknown value, these are rejected the same way the CLI rejects
-        // them, and before anything is written to disk.
-        var docxConfig = DOCXConfiguration.defaultConfiguration
-        let docxFontArg = args["docx_font"]
-        let docxSizeArg = args["docx_font_size"]
-        if let docxFontArg, docxFontArg.stringValue == nil {
-            return errorText("'docx_font' must be a string. Valid fonts: \(DOCXConfiguration.FontFamily.advertisedTokens).")
-        }
-        let docxSize = docxSizeArg.flatMap { $0.doubleValue ?? $0.intValue.map(Double.init) }
-        if docxSizeArg != nil && docxSize == nil {
-            return errorText("'docx_font_size' must be a number.")
-        }
-        if let message = docxConfig.apply(font: docxFontArg?.stringValue, size: docxSize) {
+        // Page setup and DOCX typography. Unlike font_family, which silently
+        // falls through on an unknown value, these go through the same
+        // ExportConfigurations.applyPageSetup as the CLI's flags, so they are
+        // rejected with the CLI's messages, and before anything is written to
+        // disk.
+        var configs = ExportConfigurations.default
+        var pageSetup = ExportPageSetupArguments()
+        if let message = readPageSetupArguments(args, into: &pageSetup)
+            ?? configs.applyPageSetup(pageSetup) {
             return errorText(message)
         }
 
@@ -495,8 +523,7 @@ enum MCPToolHandlers {
             return errorText("Cannot create output directory '\(outputStr)'.")
         }
 
-        // Build configurations
-        var configs = ExportConfigurations.default
+        // Build the rest of the configuration
         configs.includeAttachments = !(args["no_attachments"]?.boolValue ?? false)
         configs.sharedAttachmentsFolder = args["shared_attachments"]?.boolValue ?? false
         configs.addDateToFilename  = args["add_date_prefix"]?.boolValue ?? false
@@ -530,8 +557,6 @@ enum MCPToolHandlers {
                 linkEmbeddedImages: configs.html.linkEmbeddedImages
             )
         }
-
-        configs.docx = docxConfig
 
         if let htmlIndexes = args["html_indexes"]?.boolValue {
             configs.html.writeFolderIndexes = htmlIndexes
@@ -797,6 +822,61 @@ enum MCPToolHandlers {
 
     private static func errorText(_ message: String) -> CallTool.Result {
         CallTool.Result(content: [.text(message)], isError: true)
+    }
+
+    private struct ArgumentTypeError: Error { let message: String }
+
+    /// Check the JSON types of the page setup and DOCX typography arguments
+    /// and copy them into `arguments`. The values themselves are validated by
+    /// `ExportConfigurations.applyPageSetup`, shared with the CLI. Returns an
+    /// error message or nil.
+    private static func readPageSetupArguments(_ args: [String: Value],
+                                               into arguments: inout ExportPageSetupArguments) -> String? {
+        let sizes = "Valid sizes: \(PDFConfiguration.advertisedPageSizes)."
+        func string(_ key: String, _ hint: String) throws -> String? {
+            guard let value = args[key] else { return nil }
+            guard let text = value.stringValue else {
+                throw ArgumentTypeError(message: "'\(key)' must be a string. \(hint)")
+            }
+            return text
+        }
+        func bool(_ key: String) throws -> Bool? {
+            guard let value = args[key] else { return nil }
+            guard let flag = value.boolValue else { throw ArgumentTypeError(message: "'\(key)' must be a boolean.") }
+            return flag
+        }
+        func number(_ value: Value) -> Double? {
+            value.doubleValue ?? value.intValue.map(Double.init)
+        }
+
+        do {
+            arguments.docxFont = try string("docx_font", "Valid fonts: \(DOCXConfiguration.FontFamily.advertisedTokens).")
+            if let sizeArg = args["docx_font_size"] {
+                guard let size = number(sizeArg) else { return "'docx_font_size' must be a number." }
+                arguments.docxFontSize = size
+            }
+            arguments.docxPageSize = try string("docx_page_size", sizes)
+            arguments.docxLandscape = try bool("docx_landscape")
+            // A number is points; a string may carry a unit ("1in", "2.5cm").
+            if let marginArg = args["docx_margin"] {
+                if let text = marginArg.stringValue {
+                    arguments.docxMargin = text
+                } else if let points = number(marginArg) {
+                    arguments.docxMargin = DOCXConfiguration.marginArgument(points: points)
+                } else {
+                    return "'docx_margin' must be a number of points or a string such as \"1in\"."
+                }
+            }
+            arguments.docxLineSpacing = try string("docx_line_spacing", "Valid values: \(DOCXConfiguration.LineSpacing.advertisedTokens).")
+            arguments.pageSize = try string("page_size", sizes)
+            arguments.landscape = try bool("landscape")
+            arguments.split = try string("split", "Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens).")
+        } catch let error as ArgumentTypeError {
+            return error.message
+        } catch {
+            return error.localizedDescription
+        }
+        return nil
     }
 
     private static func parseDate(_ string: String) -> Date? {

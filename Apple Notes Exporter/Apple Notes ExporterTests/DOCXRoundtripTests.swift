@@ -242,6 +242,166 @@ final class DOCXRoundtripTests: XCTestCase {
         _ = modTime
     }
 
+    // MARK: - DOCX/ODT page setup
+
+    /// The end of word/document.xml exactly as it was written before page
+    /// setup became configurable.
+    private static let legacyDocumentTail = """
+    <w:sectPr>
+    <w:pgSz w:w="12240" w:h="15840"/>
+    <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>
+    </w:sectPr>
+    </w:body>
+    </w:document>
+    """
+
+    private static let legacyDocumentHead = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:body>
+
+    """
+
+    /// ODT styles.xml exactly as it was written before page setup existed.
+    private static let legacyODTStylesXML = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2">
+    <office:font-face-decls>
+    <style:font-face style:name="Calibri" svg:font-family="&apos;Calibri&apos;"/>
+    </office:font-face-decls>
+    <office:styles>
+    <style:default-style style:family="paragraph"><style:text-properties style:font-name="Calibri" fo:font-family="&apos;Calibri&apos;" fo:font-size="11pt"/></style:default-style>
+    </office:styles>
+    </office:document-styles>
+    """
+
+    private func pageSetup(_ size: PDFConfiguration.PageSize = .letter,
+                           landscape: Bool = false,
+                           margin: Double = 72,
+                           spacing: DOCXConfiguration.LineSpacing = .default) -> DOCXConfiguration {
+        DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 11, pageSize: size,
+                          orientation: landscape ? .landscape : .portrait,
+                          marginPoints: margin, lineSpacing: spacing)
+    }
+
+    func test_docx_default_pageSetup_matchesTheLegacyDocument() throws {
+        let note = sampleNote(html: "<p>Hi.</p>")
+        for data in [note.toDOCX(), note.toDOCX(configuration: .defaultConfiguration), note.toDOCX(configuration: pageSetup())] {
+            let document = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/document.xml")), encoding: .utf8) ?? ""
+            XCTAssertTrue(document.hasPrefix(Self.legacyDocumentHead), document)
+            XCTAssertTrue(document.hasSuffix(Self.legacyDocumentTail), document)
+            XCTAssertEqual(document.components(separatedBy: "<w:sectPr>").count, 2, "exactly one sectPr")
+            let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/styles.xml")), encoding: .utf8)
+            XCTAssertEqual(styles, Self.legacyStylesXML)
+        }
+    }
+
+    func test_docx_pageSize_orientation_and_margin_inTwips() {
+        let a4 = DOCXStyles.sectionPropertiesXML(for: pageSetup(.a4))
+        XCTAssertTrue(a4.contains(#"<w:pgSz w:w="11906" w:h="16838"/>"#), a4)
+
+        let landscape = DOCXStyles.sectionPropertiesXML(for: pageSetup(.letter, landscape: true))
+        XCTAssertTrue(landscape.contains(#"<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>"#), landscape)
+
+        let legal = DOCXStyles.sectionPropertiesXML(for: pageSetup(.legal, margin: 36))
+        XCTAssertTrue(legal.contains(#"<w:pgSz w:w="12240" w:h="20160"/>"#), legal)
+        XCTAssertTrue(legal.contains(#"<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="720" w:footer="720" w:gutter="0"/>"#), legal)
+
+        // A margin narrower than half an inch pulls the header and footer in.
+        let narrow = DOCXStyles.sectionPropertiesXML(for: pageSetup(margin: 18))
+        XCTAssertTrue(narrow.contains(#"w:top="360" w:right="360" w:bottom="360" w:left="360" w:header="360" w:footer="360""#), narrow)
+
+        // Out-of-range margins are clamped rather than written as given.
+        let huge = DOCXStyles.sectionPropertiesXML(for: pageSetup(margin: 1000))
+        XCTAssertTrue(huge.contains(#"w:top="2880""#), huge)
+        let nan = DOCXStyles.sectionPropertiesXML(for: pageSetup(margin: .nan))
+        XCTAssertTrue(nan.contains(#"w:top="1440""#), nan)
+
+        for size in PDFConfiguration.PageSize.allCases {
+            let xml = DOCXStyles.sectionPropertiesXML(for: pageSetup(size, landscape: true))
+            let twips = size.docxTwips
+            XCTAssertTrue(xml.contains(#"<w:pgSz w:w="\#(twips.height)" w:h="\#(twips.width)" w:orient="landscape"/>"#), xml)
+        }
+    }
+
+    func test_docx_lineSpacing_inDocDefaults() {
+        let expected: [(DOCXConfiguration.LineSpacing, Int)] = [
+            (.default, 259), (.single, 240), (.oneFifteen, 276), (.oneAndAHalf, 360), (.double, 480)
+        ]
+        for (spacing, line) in expected {
+            let styles = DOCXStyles.stylesXML(for: pageSetup(spacing: spacing))
+            XCTAssertTrue(styles.contains(#"<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="\#(line)" w:lineRule="auto"/></w:pPr></w:pPrDefault>"#), styles)
+        }
+    }
+
+    func test_docx_customPageSetup_throughTheWriter() throws {
+        let note = sampleNote(html: "<h1>Title</h1><p>Body</p>")
+        let data = note.toDOCX(configuration: pageSetup(.a5, landscape: true, margin: 54, spacing: .double))
+        let document = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/document.xml")), encoding: .utf8) ?? ""
+        // sectPr is the last child of w:body.
+        XCTAssertTrue(document.hasSuffix("""
+        <w:sectPr>
+        <w:pgSz w:w="11906" w:h="8391" w:orient="landscape"/>
+        <w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="720" w:footer="720" w:gutter="0"/>
+        </w:sectPr>
+        </w:body>
+        </w:document>
+        """), document)
+        XCTAssertTrue(document.contains("Title"))
+        let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/styles.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(styles.contains(#"w:line="480""#))
+    }
+
+    func test_odt_default_pageSetup_matchesTheLegacyStyles() throws {
+        XCTAssertEqual(ODTStyles.stylesXML(for: .defaultConfiguration), Self.legacyODTStylesXML)
+        let note = sampleNote(html: "<p>Hi.</p>")
+        for data in [note.toODT(), note.toODT(configuration: pageSetup())] {
+            let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8)
+            XCTAssertEqual(styles, Self.legacyODTStylesXML)
+        }
+    }
+
+    func test_odt_pageLayout_andMasterPage() throws {
+        let styles = ODTStyles.stylesXML(for: pageSetup(.a4, landscape: true, margin: 54))
+        XCTAssertTrue(styles.contains(#"<style:page-layout style:name="PageLayout1"><style:page-layout-properties fo:page-width="29.7cm" fo:page-height="21cm" style:print-orientation="landscape" fo:margin-top="0.75in" fo:margin-bottom="0.75in" fo:margin-left="0.75in" fo:margin-right="0.75in"/></style:page-layout>"#), styles)
+        XCTAssertTrue(styles.contains(#"<style:master-page style:name="Standard" style:page-layout-name="PageLayout1"/>"#), styles)
+        // ODF order: office:styles, then automatic styles, then master styles.
+        let stylesEnd = try XCTUnwrap(styles.range(of: "</office:styles>"))
+        let automatic = try XCTUnwrap(styles.range(of: "<office:automatic-styles>"))
+        let master = try XCTUnwrap(styles.range(of: "<office:master-styles>"))
+        XCTAssertLessThan(stylesEnd.lowerBound, automatic.lowerBound)
+        XCTAssertLessThan(automatic.lowerBound, master.lowerBound)
+        XCTAssertTrue(styles.hasSuffix("</office:master-styles>\n</office:document-styles>"), styles)
+        // Parses as XML.
+        XCTAssertNoThrow(try XMLDocument(xmlString: styles, options: []))
+
+        // Any one change from the defaults writes the whole page layout.
+        let letterMargin = ODTStyles.stylesXML(for: pageSetup(margin: 36))
+        XCTAssertTrue(letterMargin.contains(#"fo:page-width="8.5in" fo:page-height="11in" style:print-orientation="portrait" fo:margin-top="0.5in""#), letterMargin)
+        let a5 = ODTStyles.stylesXML(for: pageSetup(.a5))
+        XCTAssertTrue(a5.contains(#"fo:page-width="14.8cm" fo:page-height="21cm""#), a5)
+        XCTAssertTrue(a5.contains(#"fo:margin-top="1in""#), a5)
+        XCTAssertEqual(ODTStyles.inches(points: 18), "0.25in")
+        XCTAssertEqual(ODTStyles.inches(points: 100), "1.3889in")
+    }
+
+    func test_odt_lineSpacing_onTheDefaultParagraphStyle() throws {
+        let styles = ODTStyles.stylesXML(for: pageSetup(spacing: .oneFifteen))
+        XCTAssertTrue(styles.contains(#"<style:default-style style:family="paragraph"><style:paragraph-properties fo:line-height="115%"/><style:text-properties"#), styles)
+        // Line spacing alone does not add a page layout.
+        XCTAssertFalse(styles.contains("page-layout"), styles)
+        XCTAssertNoThrow(try XMLDocument(xmlString: styles, options: []))
+        XCTAssertEqual(DOCXConfiguration.LineSpacing.single.odfLineHeight, "100%")
+        XCTAssertEqual(DOCXConfiguration.LineSpacing.oneAndAHalf.odfLineHeight, "150%")
+        XCTAssertEqual(DOCXConfiguration.LineSpacing.double.odfLineHeight, "200%")
+        XCTAssertNil(DOCXConfiguration.LineSpacing.default.odfLineHeight)
+
+        let data = sampleNote(html: "<p>Hi.</p>").toODT(configuration: pageSetup(.legal, spacing: .double))
+        let packaged = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(packaged.contains(#"fo:line-height="200%""#), packaged)
+        XCTAssertTrue(packaged.contains(#"fo:page-height="14in""#), packaged)
+    }
+
     // MARK: - ODT
 
     func test_odt_no_bare_text_outside_paragraphs() throws {
@@ -399,6 +559,32 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertTrue(cStr.contains("example"))
     }
 
+    func test_singleQuotedNoteLinks_becomeHyperlinks() throws {
+        // NoteHTMLGenerator writes <a href='...'>; those used to fall back to
+        // plain underlined text in DOCX and ODT.
+        let html = "<p><a href='https://example.com/q?a=1&amp;b=2'>quoted</a> <a href='#'>blocked</a>AFTERLINK</p><p>NEXTLINE</p>"
+        let note = sampleNote(html: html)
+
+        let docx = note.toDOCX()
+        let doc = String(data: try XCTUnwrap(readZIPEntry(docx, named: "word/document.xml")), encoding: .utf8) ?? ""
+        XCTAssertEqual(doc.components(separatedBy: "<w:hyperlink ").count - 1, 1)
+        let rels = String(data: try XCTUnwrap(readZIPEntry(docx, named: "word/_rels/document.xml.rels")), encoding: .utf8) ?? ""
+        XCTAssertTrue(rels.contains("https://example.com/q?a=1&amp;b=2"), rels)
+
+        let content = String(data: try XCTUnwrap(readZIPEntry(note.toODT(), named: "content.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(content.contains("xlink:href=\"https://example.com/q?a=1&amp;b=2\">quoted</text:a>"), content)
+        XCTAssertEqual(content.components(separatedBy: "<text:a ").count - 1, 1)
+
+        // Text after a blocked link must not inherit its underline.
+        for marker in ["AFTERLINK", "NEXTLINE"] {
+            let docRun = try XCTUnwrap(doc.range(of: "<w:r>(?:(?!<w:r>).)*?\(marker)", options: .regularExpression), doc)
+            XCTAssertFalse(doc[docRun].contains("<w:u "), "\(marker) is underlined in DOCX: \(doc[docRun])")
+            XCTAssertTrue(content.contains(marker), content)
+            XCTAssertNil(content.range(of: "text:style-name=\"Underline\">[^<]*\(marker)", options: .regularExpression),
+                         "\(marker) is underlined in ODT: \(content)")
+        }
+    }
+
     // MARK: - Heading escape for attachment cards
 
     func test_docx_div_inside_heading_drops_heading_style() throws {
@@ -520,5 +706,142 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertTrue(s.contains("&#160;"))
         XCTAssertFalse(s.contains("&nbsp;"))
         XCTAssertTrue(s.contains("xmlns=\"http://www.w3.org/1999/xhtml\""))
+    }
+
+    // MARK: - Text color (#47)
+
+    /// HTML the way the app builds it: through NoteHTMLGenerator from
+    /// hand-built attribute runs, so these are true round trips.
+    private func generatedNote(_ text: String, _ runs: [AttributeRun]) -> NotesNote {
+        sampleNote(html: NoteHTMLColorTests.html(text, runs))
+    }
+
+    private func documentXML(_ note: NotesNote) throws -> String {
+        let data = try XCTUnwrap(readZIPEntry(note.toDOCX(), named: "word/document.xml"))
+        XCTAssertTrue(XMLParser(data: data).parse(), "document.xml should be well-formed")
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func contentXML(_ note: NotesNote) throws -> String {
+        let data = try XCTUnwrap(readZIPEntry(note.toODT(), named: "content.xml"))
+        XCTAssertTrue(XMLParser(data: data).parse(), "content.xml should be well-formed")
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    /// The `<w:r>...</w:r>` whose text is exactly `text`.
+    private func docxRun(containing text: String, in xml: String) -> String? {
+        guard let t = xml.range(of: ">\(text)</w:t></w:r>"),
+              let start = xml[..<t.lowerBound].range(of: "<w:r>", options: .backwards) else { return nil }
+        return String(xml[start.lowerBound..<t.upperBound])
+    }
+
+    private static let red = NoteHTMLColorTests.red
+    private static let blue = NoteHTMLColorTests.blue
+    private static func run(_ length: Int, weight: Int32 = 0, color: (Float, Float, Float, Float)? = nil,
+                            hasAlpha: Bool = true, link: String = "") -> AttributeRun {
+        NoteHTMLColorTests.run(length, weight: weight, color: color, hasAlpha: hasAlpha, link: link)
+    }
+
+    func test_docx_coloredText_carriesRunColor() throws {
+        let xml = try documentXML(generatedNote("redplain", [Self.run(3, color: Self.red), Self.run(5)]))
+        let red = try XCTUnwrap(docxRun(containing: "red", in: xml))
+        XCTAssertTrue(red.contains("<w:rPr><w:color w:val=\"FF0000\"/></w:rPr>"), red)
+        let plain = try XCTUnwrap(docxRun(containing: "plain", in: xml))
+        XCTAssertFalse(plain.contains("w:color"), plain)
+    }
+
+    func test_docx_plainNote_hasNoColor() throws {
+        let xml = try documentXML(generatedNote("ab", [Self.run(1, weight: 1), Self.run(1)]))
+        XCTAssertFalse(xml.contains("<w:color"))
+    }
+
+    func test_docx_defaultColors_stayDefault() throws {
+        // Near-black and near-white are the HTML export's "default" colors.
+        let xml = try documentXML(generatedNote("abc", [
+            Self.run(1, color: (0, 0, 0, 1)), Self.run(1, color: (0.1, 0.1, 0.1, 1)), Self.run(1, color: (1, 1, 1, 1)),
+        ]))
+        XCTAssertFalse(xml.contains("<w:color"))
+    }
+
+    func test_docx_nestedColorBoldAndLinks() throws {
+        // Bold spanning two colors, then a colored link and a plain link.
+        let xml = try documentXML(generatedNote("abcdef", [
+            Self.run(1, weight: 1, color: Self.red),
+            Self.run(1, weight: 1, color: Self.blue),
+            Self.run(2, color: Self.red, link: "https://example.com/a"),
+            Self.run(2, link: "https://example.com/b"),
+        ]))
+        let a = try XCTUnwrap(docxRun(containing: "a", in: xml))
+        XCTAssertTrue(a.contains("<w:b/><w:color w:val=\"FF0000\"/>"), a)
+        let b = try XCTUnwrap(docxRun(containing: "b", in: xml))
+        XCTAssertTrue(b.contains("<w:b/><w:color w:val=\"0000FF\"/>"), b)
+        // The note colored this link, so its color replaces the link blue.
+        let cd = try XCTUnwrap(docxRun(containing: "cd", in: xml))
+        XCTAssertTrue(cd.contains("<w:color w:val=\"FF0000\"/><w:u w:val=\"single\"/>"), cd)
+        XCTAssertFalse(cd.contains("0563C1"))
+        let ef = try XCTUnwrap(docxRun(containing: "ef", in: xml))
+        XCTAssertTrue(ef.contains("<w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/>"), ef)
+        XCTAssertEqual(xml.components(separatedBy: "<w:hyperlink ").count - 1, 2)
+    }
+
+    func test_docx_cssColorForms() throws {
+        let html = "<html><body><span style=\"color: rgba(0, 0, 255, 0.50)\">half</span>"
+            + "<span style=\"color:#0a0\">short</span><span style='color: rgb(200, 100, 0)'>func</span>"
+            + "<span style=\"color: red\">named</span><span style=\"color: black\">black</span>"
+            + "<span style=\"color: #7A3EB1; background-color: rgba(175, 82, 222, 0.18)\">hl</span>"
+            + "<span data-attachment-id=\"A\" data-attachment-type=\"public.png\">att</span>after</body></html>"
+        let xml = try documentXML(sampleNote(html: html))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "half", in: xml)).contains("w:val=\"8080FF\""))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "short", in: xml)).contains("w:val=\"00AA00\""))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "func", in: xml)).contains("w:val=\"C86400\""))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "named", in: xml)).contains("w:val=\"FF0000\""))
+        XCTAssertFalse(try XCTUnwrap(docxRun(containing: "black", in: xml)).contains("w:color"))
+        // A highlight keeps its text color; the background is not exported.
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "hl", in: xml)).contains("w:val=\"7A3EB1\""))
+        XCTAssertFalse(try XCTUnwrap(docxRun(containing: "att", in: xml)).contains("w:color"))
+        XCTAssertFalse(try XCTUnwrap(docxRun(containing: "after", in: xml)).contains("w:color"))
+    }
+
+    func test_odt_coloredText_declaresOneStylePerColor() throws {
+        let xml = try contentXML(generatedNote("abcde", [
+            Self.run(1, color: Self.red), Self.run(1), Self.run(1, color: Self.blue),
+            Self.run(1), Self.run(1, color: Self.red),
+        ]))
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor1\" style:family=\"text\"><style:text-properties fo:color=\"#ff0000\"/></style:style>"))
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor2\" style:family=\"text\"><style:text-properties fo:color=\"#0000ff\"/></style:style>"))
+        XCTAssertFalse(xml.contains("TextColor3"))
+        XCTAssertTrue(xml.contains("<text:span text:style-name=\"TextColor1\">a</text:span>b<text:span text:style-name=\"TextColor2\">c</text:span>d<text:span text:style-name=\"TextColor1\">e</text:span>"), xml)
+        // Declared inside office:automatic-styles, before the body.
+        let styles = try XCTUnwrap(xml.range(of: "</office:automatic-styles>"))
+        XCTAssertLessThan(try XCTUnwrap(xml.range(of: "style:name=\"TextColor1\"")).lowerBound, styles.lowerBound)
+    }
+
+    func test_odt_sameColorWithAndWithoutBold_twoStyles() throws {
+        let xml = try contentXML(generatedNote("ab", [Self.run(1, color: Self.red), Self.run(1, weight: 1, color: Self.red)]))
+        XCTAssertTrue(xml.contains("<text:span text:style-name=\"TextColor1\">a</text:span><text:span text:style-name=\"TextColor2\">b</text:span>"), xml)
+        XCTAssertTrue(xml.contains("fo:color=\"#ff0000\"/>"))
+        XCTAssertTrue(xml.contains("fo:color=\"#ff0000\" fo:font-weight=\"bold\"/>"))
+    }
+
+    func test_odt_plainNote_hasNoColorStyles() throws {
+        let xml = try contentXML(generatedNote("ab", [Self.run(1, weight: 1), Self.run(1, color: (0, 0, 0, 1))]))
+        XCTAssertFalse(xml.contains("TextColor"))
+        XCTAssertFalse(xml.contains("fo:color"))
+    }
+
+    func test_odt_nestedColorBoldAndLinks() throws {
+        let xml = try contentXML(generatedNote("abcdef", [
+            Self.run(2, weight: 1, color: Self.red),
+            Self.run(2, color: Self.blue, link: "https://example.com/a"),
+            Self.run(2, link: "https://example.com/b"),
+        ]))
+        // Color and formatting share one flat style: no nested spans.
+        XCTAssertTrue(xml.contains("<text:span text:style-name=\"TextColor1\">ab</text:span>"), xml)
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor1\" style:family=\"text\"><style:text-properties fo:color=\"#ff0000\" fo:font-weight=\"bold\"/></style:style>"), xml)
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor2\" style:family=\"text\"><style:text-properties fo:color=\"#0000ff\"/></style:style>"), xml)
+        XCTAssertFalse(xml.contains("</text:span></text:span>"), xml)
+        XCTAssertTrue(xml.contains("xlink:href=\"https://example.com/a\"><text:span text:style-name=\"TextColor2\">cd</text:span></text:a>"), xml)
+        // The uncolored link keeps the link style the reader gives it.
+        XCTAssertTrue(xml.contains("xlink:href=\"https://example.com/b\">ef</text:a>"), xml)
     }
 }
