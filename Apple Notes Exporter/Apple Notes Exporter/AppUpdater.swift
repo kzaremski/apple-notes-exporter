@@ -26,13 +26,17 @@ import SwiftUI
 ///
 /// The feed URL (SUFeedURL) and the EdDSA public key (SUPublicEDKey) come
 /// from Apple-Notes-Exporter-Info.plist. Sparkle asks the user on the second
-/// launch whether to check automatically, so there is no settings UI here.
+/// launch whether to check automatically; the app menu's "Automatically Check
+/// for Updates" item changes that answer later.
 ///
 /// Sparkle is pinned below 2.10 because 2.10 raised its minimum to macOS 12
 /// and this app still supports macOS 11.
 @MainActor
 final class AppUpdater: ObservableObject {
     @Published private(set) var canCheckForUpdates = false
+    /// Mirrors Sparkle's own setting, which Sparkle stores in the app's
+    /// defaults (SUEnableAutomaticChecks) and also changes from its prompt.
+    @Published private(set) var automaticallyChecksForUpdates = false
 
     private let controller: SPUStandardUpdaterController
 
@@ -47,6 +51,13 @@ final class AppUpdater: ObservableObject {
         controller.updater.publisher(for: \.canCheckForUpdates)
             .receive(on: RunLoop.main)
             .assign(to: &$canCheckForUpdates)
+        controller.updater.publisher(for: \.automaticallyChecksForUpdates)
+            .receive(on: RunLoop.main)
+            .assign(to: &$automaticallyChecksForUpdates)
+    }
+
+    func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
+        controller.updater.automaticallyChecksForUpdates = enabled
     }
 
     func checkForUpdates() {
@@ -63,5 +74,17 @@ struct CheckForUpdatesButton: View {
             updater.checkForUpdates()
         }
         .disabled(!updater.canCheckForUpdates)
+    }
+}
+
+/// Checkable "Automatically Check for Updates" item for the app menu.
+struct AutomaticUpdatesToggle: View {
+    @ObservedObject var updater: AppUpdater
+
+    var body: some View {
+        Toggle("Automatically Check for Updates", isOn: Binding(
+            get: { updater.automaticallyChecksForUpdates },
+            set: { updater.setAutomaticallyChecksForUpdates($0) }
+        ))
     }
 }

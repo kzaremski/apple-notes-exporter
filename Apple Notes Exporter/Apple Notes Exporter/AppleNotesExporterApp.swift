@@ -165,6 +165,7 @@ struct Apple_Notes_ExporterApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 CheckForUpdatesButton(updater: updater)
+                AutomaticUpdatesToggle(updater: updater)
             }
 
             CommandGroup(replacing: .newItem) {

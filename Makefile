@@ -54,6 +54,10 @@ INFO_PLIST       = Apple Notes Exporter/Apple-Notes-Exporter-Info.plist
 APPCAST          = docs/appcast.xml
 APPCAST_STAGING  = $(RELEASE_DIR)/sparkle
 RELEASES_URL     = https://github.com/kzaremski/apple-notes-exporter/releases/download
+RELEASE_PAGE_URL = https://github.com/kzaremski/apple-notes-exporter/releases
+# Release notes shown in Sparkle's update dialog: an HTML fragment (no
+# <html> or <body>) per version, embedded into the appcast.
+RELEASE_NOTES    = release-notes/$(RELEASE_VERSION).html
 # Sparkle's command-line tools ship inside its Swift package. Look in the
 # Makefile's build folder and then in Xcode's DerivedData; set SPARKLE_BIN in
 # .env to point somewhere else.
@@ -525,17 +529,28 @@ release-appcast:
 	@if [ ! -f "$(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip" ]; then \
 		echo "❌ $(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip not found. Run 'make release' first."; exit 1; \
 	fi
+	@if [ ! -f "$(RELEASE_NOTES)" ]; then \
+		echo "❌ $(RELEASE_NOTES) not found. Write the release notes Sparkle shows in its update dialog."; exit 1; \
+	fi
 	@rm -rf "$(APPCAST_STAGING)" && mkdir -p "$(APPCAST_STAGING)" "$(dir $(APPCAST))"
-	@if [ -f "$(APPCAST)" ]; then cp "$(APPCAST)" "$(APPCAST_STAGING)/appcast.xml"; fi
+	@# The published appcast lives on main. Start from it when this branch has
+	@# no copy, so earlier releases stay in the feed.
+	@if [ -f "$(APPCAST)" ]; then cp "$(APPCAST)" "$(APPCAST_STAGING)/appcast.xml"; \
+	elif git show origin/main:$(APPCAST) > "$(APPCAST_STAGING)/appcast.xml" 2>/dev/null; then \
+		echo "ℹ️  Starting from origin/main's $(APPCAST)."; \
+	else rm -f "$(APPCAST_STAGING)/appcast.xml"; fi
 	@cp "$(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip" "$(APPCAST_STAGING)/"
+	@cp "$(RELEASE_NOTES)" "$(APPCAST_STAGING)/$(RELEASE_ZIP_NAME).html"
 	@if [ -n "$$SPARKLE_PRIVATE_KEY" ]; then \
 		printf '%s' "$$SPARKLE_PRIVATE_KEY" | "$(SPARKLE_BIN)/generate_appcast" --ed-key-file - \
 			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)$(RELEASE_SUFFIX)/" \
+			--embed-release-notes --full-release-notes-url "$(RELEASE_PAGE_URL)" --link "$(RELEASE_PAGE_URL)" \
 			"$(APPCAST_STAGING)"; \
 	else \
 		echo "ℹ️  SPARKLE_PRIVATE_KEY is not set in .env; using the key in the login Keychain."; \
 		"$(SPARKLE_BIN)/generate_appcast" \
 			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)$(RELEASE_SUFFIX)/" \
+			--embed-release-notes --full-release-notes-url "$(RELEASE_PAGE_URL)" --link "$(RELEASE_PAGE_URL)" \
 			"$(APPCAST_STAGING)"; \
 	fi
 	@cp "$(APPCAST_STAGING)/appcast.xml" "$(APPCAST)"
