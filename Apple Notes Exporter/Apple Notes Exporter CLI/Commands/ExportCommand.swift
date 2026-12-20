@@ -393,18 +393,28 @@ struct ExportCommand: AsyncParsableCommand {
             CLIOutput.writeStderr("Exporting \(filtered.count) \(plural) as .\(exportFormat.fileExtension) -> \(outputURL.path)")
         }
 
+        // On a terminal, one live line with the time left; otherwise the
+        // "[n/total]" lines scripts already read.
+        let progress = CLIProgressReporter(mode: CLIProgressReporter.currentMode())
+        if progress.mode == .live { CLIOutput.liveProgressReporter = progress }
+
         do {
-            let result = try await engine.exportNotes(
-                filtered,
-                toDirectory: outputURL,
-                format: exportFormat,
-                includeAttachments: !noAttachments,
-                verbose: verbose,
-                allKnownNoteIds: Set(allNotes.map(\.id)),
-                progressHandler: { current, total in
-                    CLIOutput.writeProgress(current, total)
+            let result: CLIExportEngine.ExportResult
+            do {
+                defer {
+                    progress.finish()
+                    CLIOutput.liveProgressReporter = nil
                 }
-            )
+                result = try await engine.exportNotes(
+                    filtered,
+                    toDirectory: outputURL,
+                    format: exportFormat,
+                    includeAttachments: !noAttachments,
+                    verbose: verbose,
+                    allKnownNoteIds: Set(allNotes.map(\.id)),
+                    progress: { progress.report($0) }
+                )
+            }
             var reported = result
             if let archiveURL {
                 if verbose { CLIOutput.writeStderr("Creating \(archiveURL.lastPathComponent)...") }

@@ -51,6 +51,22 @@ actor CLIExportEngine {
         var formatChange: SyncFormatChangeReport? = nil
     }
 
+    /// One progress update, with what a time estimate needs on top of the
+    /// note count.
+    struct ProgressEvent: Sendable {
+        /// Notes finished (or, when concatenating, started), and the total.
+        let current: Int
+        let total: Int
+        /// Cost of the note that just finished, as ExportTimeEstimator.cost
+        /// weighs it; nil when the update does not follow a finished note.
+        let finishedCost: Double?
+        /// Summed cost of every note this run exports.
+        let totalWork: Double
+        /// Seconds since the first note started, not since the run began, so
+        /// library reads and sync bookkeeping do not inflate the estimate.
+        let elapsed: TimeInterval
+    }
+
     // MARK: - Properties
 
     private let repository: NotesRepository
@@ -89,6 +105,26 @@ actor CLIExportEngine {
         verbose: Bool,
         allKnownNoteIds: Set<String>? = nil,
         progressHandler: @Sendable @escaping (Int, Int) -> Void
+    ) async throws -> ExportResult {
+        try await exportNotes(
+            notes, toDirectory: outputURL, format: format,
+            includeAttachments: includeAttachments, verbose: verbose,
+            allKnownNoteIds: allKnownNoteIds,
+            progress: { progressHandler($0.current, $0.total) }
+        )
+    }
+
+    /// Export the given notes, reporting progress with the detail a time
+    /// estimate needs. The count in each event is what the two-argument
+    /// progress handler receives.
+    func exportNotes(
+        _ notes: [NotesNote],
+        toDirectory outputURL: URL,
+        format: ExportFormat,
+        includeAttachments: Bool,
+        verbose: Bool,
+        allKnownNoteIds: Set<String>? = nil,
+        progress progressHandler: @Sendable @escaping (ProgressEvent) -> Void
     ) async throws -> ExportResult {
         let startTime = Date()
 
@@ -354,9 +390,18 @@ actor CLIExportEngine {
         outputRootURL: URL?,
         verbose: Bool,
         tracker: ExportProgressTracker,
-        progressHandler: @Sendable @escaping (Int, Int) -> Void
+        progressHandler: @Sendable @escaping (ProgressEvent) -> Void
     ) async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        // Same costs and clock as the app's export loop.
+        let notesStart = Date()
+        var costs: [String: Double] = [:]
+        for entry in notesWithPaths {
+            costs[entry.note.id] = ExportTimeEstimator.cost(of: entry.note, includeAttachments: includeAttachments)
+        }
+        let totalWork = costs.values.reduce(0, +)
+
+        // Each task returns its note's id so the event can carry its cost.
+        try await withThrowingTaskGroup(of: String.self) { group in
             var iterator = notesWithPaths.makeIterator()
             var activeTaskCount = 0
 
@@ -376,13 +421,18 @@ actor CLIExportEngine {
                         accountName: noteWithPath.accountName,
                         verbose: verbose
                     )
+                    return noteWithPath.note.id
                 }
                 activeTaskCount += 1
             }
 
-            for try await _ in group {
+            for try await finishedId in group {
                 let stats = await tracker.getStats()
-                progressHandler(stats.completed + stats.failedNotes, totalNotes)
+                progressHandler(ProgressEvent(
+                    current: stats.completed + stats.failedNotes, total: totalNotes,
+                    finishedCost: costs[finishedId] ?? 1, totalWork: totalWork,
+                    elapsed: Date().timeIntervalSince(notesStart)
+                ))
 
                 if let noteWithPath = iterator.next() {
                     let overridePath = syncManifest?.existingPath(for: noteWithPath.note.id)
@@ -400,6 +450,7 @@ actor CLIExportEngine {
                             accountName: noteWithPath.accountName,
                             verbose: verbose
                         )
+                        return noteWithPath.note.id
                     }
                 }
             }
@@ -413,14 +464,24 @@ actor CLIExportEngine {
         outputURL: URL,
         verbose: Bool,
         tracker: ExportProgressTracker,
-        progressHandler: @Sendable @escaping (Int, Int) -> Void
+        progressHandler: @Sendable @escaping (ProgressEvent) -> Void
     ) async throws {
         var contentParts: [String] = []
         let total = notesWithPaths.count
+        let notesStart = Date()
+        let costs = notesWithPaths.map {
+            ExportTimeEstimator.cost(of: $0.note, includeAttachments: includeAttachments)
+        }
+        let totalWork = costs.reduce(0, +)
 
         for (index, noteWithPath) in notesWithPaths.enumerated() {
             let note = noteWithPath.note
-            progressHandler(index, total)
+            // Sent as each note starts, so it credits the one before it.
+            progressHandler(ProgressEvent(
+                current: index, total: total,
+                finishedCost: index > 0 ? costs[index - 1] : nil, totalWork: totalWork,
+                elapsed: Date().timeIntervalSince(notesStart)
+            ))
             do {
                 var attachmentPaths: [String: String] = [:]
                 if includeAttachments && note.hasAttachments {

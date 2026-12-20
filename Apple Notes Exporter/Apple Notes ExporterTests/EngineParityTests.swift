@@ -1620,4 +1620,79 @@ final class EngineParityTests: XCTestCase {
         XCTAssertEqual(viewModel.statusTree.status(of: "n1"), .failed)
         XCTAssertTrue(viewModel.statusTree.retryAvailable)
     }
+
+    // MARK: - CLI progress events
+
+    private final class EventLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [CLIExportEngine.ProgressEvent] = []
+        func append(_ event: CLIExportEngine.ProgressEvent) { lock.lock(); stored.append(event); lock.unlock() }
+        var events: [CLIExportEngine.ProgressEvent] { lock.lock(); defer { lock.unlock() }; return stored }
+    }
+
+    func test_cliProgressEvents_carryEachFinishedNotesCost() async throws {
+        let db = try makeFixtureDatabase()
+        let output = try makeOutputDirectory()
+        let engine = CLIExportEngine(databasePath: db, configurations: .default)
+        let notes = try await DatabaseNotesRepository(databasePath: db).fetchNotes(includeDeleted: false)
+        let log = EventLog()
+        _ = try await engine.exportNotes(
+            notes, toDirectory: output, format: .markdown,
+            includeAttachments: true, verbose: false,
+            allKnownNoteIds: Set(notes.map(\.id)),
+            progress: { log.append($0) }
+        )
+        let events = log.events
+        let expectedWork = notes.map { ExportTimeEstimator.cost(of: $0, includeAttachments: true) }.reduce(0, +)
+        // One event per note. The count is read from the shared tracker, so
+        // notes finishing together can repeat it; it never goes back.
+        XCTAssertEqual(events.count, notes.count)
+        XCTAssertEqual(events.map(\.current), events.map(\.current).sorted())
+        XCTAssertEqual(events.last?.current, notes.count)
+        XCTAssertTrue(events.allSatisfy { $0.total == notes.count && $0.finishedCost != nil })
+        XCTAssertEqual(events.compactMap(\.finishedCost).reduce(0, +), expectedWork, accuracy: 1e-9)
+        XCTAssertTrue(events.allSatisfy { $0.totalWork == expectedWork })
+        XCTAssertEqual(events.map(\.elapsed), events.map(\.elapsed).sorted())
+    }
+
+    func test_cliProgressEvents_whenConcatenating_creditThePreviousNote() async throws {
+        let db = try makeFixtureDatabase()
+        let output = try makeOutputDirectory()
+        var configs = ExportConfigurations.default
+        configs.concatenateOutput = true
+        let engine = CLIExportEngine(databasePath: db, configurations: configs)
+        let notes = try await DatabaseNotesRepository(databasePath: db).fetchNotes(includeDeleted: false)
+        let log = EventLog()
+        _ = try await engine.exportNotes(
+            notes, toDirectory: output, format: .markdown,
+            includeAttachments: true, verbose: false,
+            allKnownNoteIds: Set(notes.map(\.id)),
+            progress: { log.append($0) }
+        )
+        let events = log.events
+        // Unchanged count: sent as each note starts, as before.
+        XCTAssertEqual(events.map(\.current), Array(0..<notes.count))
+        XCTAssertNil(events.first?.finishedCost)
+        XCTAssertTrue(events.dropFirst().allSatisfy { $0.finishedCost != nil })
+    }
+
+    func test_cliTwoArgumentProgressHandler_getsTheSameCounts() async throws {
+        let db = try makeFixtureDatabase()
+        let output = try makeOutputDirectory()
+        let engine = CLIExportEngine(databasePath: db, configurations: .default)
+        let notes = try await DatabaseNotesRepository(databasePath: db).fetchNotes(includeDeleted: false)
+        let log = EventLog()
+        _ = try await engine.exportNotes(
+            notes, toDirectory: output, format: .markdown,
+            includeAttachments: true, verbose: false,
+            allKnownNoteIds: Set(notes.map(\.id)),
+            progressHandler: { current, total in
+                log.append(CLIExportEngine.ProgressEvent(
+                    current: current, total: total, finishedCost: nil, totalWork: 0, elapsed: 0))
+            }
+        )
+        XCTAssertEqual(log.events.count, notes.count)
+        XCTAssertEqual(log.events.last?.current, notes.count)
+        XCTAssertTrue(log.events.allSatisfy { $0.total == notes.count })
+    }
 }

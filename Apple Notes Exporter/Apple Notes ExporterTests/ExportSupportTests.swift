@@ -2760,3 +2760,123 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(ExportTimeEstimator.describe(4800), "about 1 hr 20 min")
     }
 }
+
+// MARK: - CLI progress line
+
+final class CLIProgressReporterTests: XCTestCase {
+
+    /// Collects what a reporter writes instead of sending it to stderr.
+    private final class Sink {
+        var chunks: [String] = []
+        var text: String { chunks.joined() }
+    }
+
+    private func event(
+        _ current: Int, of total: Int, cost: Double? = 1, totalWork: Double = 100, at elapsed: TimeInterval
+    ) -> CLIExportEngine.ProgressEvent {
+        CLIExportEngine.ProgressEvent(
+            current: current, total: total, finishedCost: cost, totalWork: totalWork, elapsed: elapsed
+        )
+    }
+
+    func test_liveProgressLine_usesTheAppWording() {
+        XCTAssertEqual(CLIOutput.liveProgressLine(current: 12, total: 340, remaining: 227),
+                       "[12/340] about 4 min remaining")
+        XCTAssertEqual(CLIOutput.liveProgressLine(current: 12, total: 340, remaining: 4),
+                       "[12/340] a few seconds remaining")
+        XCTAssertEqual(CLIOutput.liveProgressLine(current: 1, total: 340, remaining: nil),
+                       "[1/340] estimating time remaining\u{2026}")
+        // Done: the count alone, whatever the estimate says.
+        XCTAssertEqual(CLIOutput.liveProgressLine(current: 340, total: 340, remaining: 30), "[340/340]")
+    }
+
+    func test_plainProgressLine_isTheCountAlone() {
+        XCTAssertEqual(CLIOutput.plainProgressLine(current: 3, total: 10), "[3/10]")
+    }
+
+    func test_mode_isLiveOnlyOnACapableTerminal() {
+        XCTAssertEqual(CLIProgressReporter.mode(stderrIsTerminal: false, environment: ["TERM": "xterm-256color"]), .lines)
+        XCTAssertEqual(CLIProgressReporter.mode(stderrIsTerminal: true, environment: ["TERM": "dumb"]), .lines)
+        XCTAssertEqual(CLIProgressReporter.mode(stderrIsTerminal: true, environment: [:]), .lines)
+        XCTAssertEqual(CLIProgressReporter.mode(stderrIsTerminal: true, environment: ["TERM": "xterm-256color"]), .live)
+    }
+
+    func test_linesMode_printsTheSameLinesAsBefore() {
+        let sink = Sink()
+        let reporter = CLIProgressReporter(mode: .lines, write: { sink.chunks.append($0) })
+        // Plenty of notes and time for an estimate; it must not appear.
+        for n in 1...30 { reporter.report(event(n, of: 30, at: Double(n))) }
+        reporter.printAbove("Warning: something")
+        reporter.finish()
+        let expected = (1...30).map { "[\($0)/30]\n" }.joined() + "Warning: something\n"
+        XCTAssertEqual(sink.text, expected)
+        XCTAssertFalse(sink.text.contains("\u{1B}"), "no terminal escapes outside a terminal")
+        XCTAssertFalse(sink.text.contains("remaining"))
+    }
+
+    func test_liveMode_rewritesOneLineWithTheTimeLeft() {
+        let sink = Sink()
+        let reporter = CLIProgressReporter(mode: .live, write: { sink.chunks.append($0) })
+        for n in 1...10 { reporter.report(event(n, of: 100, at: Double(n))) }
+        XCTAssertTrue(sink.chunks.allSatisfy { $0.hasPrefix(CLIProgressReporter.clearLine) && !$0.contains("\n") })
+        XCTAssertEqual(sink.chunks.first, CLIProgressReporter.clearLine + "[1/100] estimating time remaining\u{2026}")
+        // 1 unit/s with 90 left.
+        XCTAssertEqual(sink.chunks.last, CLIProgressReporter.clearLine + "[10/100] about 2 min remaining")
+    }
+
+    func test_liveMode_changesTheTimeLeftAtMostOncePerDisplayInterval() {
+        let sink = Sink()
+        let reporter = CLIProgressReporter(mode: .live, write: { sink.chunks.append($0) })
+        // About ten notes a second and slowing, so the raw estimate moves on
+        // nearly every note.
+        var t = 0.0
+        var lastShown: String?
+        var lastChange: TimeInterval?
+        var changes = 0
+        for n in 1...400 {
+            t += 0.1 + Double(n) * 0.0005
+            let before = sink.chunks.count
+            reporter.report(event(n, of: 1000, totalWork: 1000, at: t))
+            guard sink.chunks.count > before, let chunk = sink.chunks.last,
+                  let range = chunk.range(of: "] ") else { continue }
+            let estimate = String(chunk[range.upperBound...])
+            guard estimate != lastShown else { continue }
+            if let lastChange {
+                XCTAssertGreaterThanOrEqual(t - lastChange, ExportTimeEstimator.displayInterval - 1e-9,
+                                            "estimate changed again after \(t - lastChange) s")
+            }
+            lastShown = estimate
+            lastChange = t
+            changes += 1
+        }
+        XCTAssertGreaterThan(changes, 2, "the estimate should have moved")
+        XCTAssertEqual(sink.chunks.count, 400, "the count still updates on every note")
+    }
+
+    func test_liveMode_printsMessagesAboveTheLineAndClearsItAtTheEnd() {
+        let sink = Sink()
+        let reporter = CLIProgressReporter(mode: .live, write: { sink.chunks.append($0) })
+        reporter.printAbove("before any progress")
+        XCTAssertEqual(sink.chunks.last, "before any progress\n")
+
+        reporter.report(event(1, of: 5, at: 0.5))
+        let line = "[1/5] estimating time remaining\u{2026}"
+        reporter.printAbove("Warning: attachment missing")
+        XCTAssertEqual(sink.chunks.last,
+                       CLIProgressReporter.clearLine + "Warning: attachment missing\n" + line)
+
+        reporter.finish()
+        XCTAssertEqual(sink.chunks.last, CLIProgressReporter.clearLine)
+        let count = sink.chunks.count
+        reporter.finish()
+        XCTAssertEqual(sink.chunks.count, count, "a second finish writes nothing")
+    }
+
+    func test_liveMode_doesNotRewriteAnUnchangedLine() {
+        let sink = Sink()
+        let reporter = CLIProgressReporter(mode: .live, write: { sink.chunks.append($0) })
+        reporter.report(event(1, of: 5, at: 0.1))
+        reporter.report(event(1, of: 5, cost: nil, at: 0.2))
+        XCTAssertEqual(sink.chunks.count, 1)
+    }
+}
