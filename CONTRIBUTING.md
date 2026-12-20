@@ -44,7 +44,7 @@ Signing and version settings are kept in `Config/*.xcconfig`, not in `project.pb
 |------|-------|-----------|
 | `Config/Debug.xcconfig` | Debug signing identity and style | yes |
 | `Config/Release.xcconfig` | Developer ID signing for release builds | yes |
-| `Config/Version.xcconfig` | `MARKETING_VERSION`, `CURRENT_PROJECT_VERSION` | yes |
+| `Config/Version.xcconfig` | `MARKETING_VERSION`, `BUILD_NUMBER` (`CURRENT_PROJECT_VERSION` is derived from them) | yes |
 | `Config/Signing.xcconfig` | pulls in the local team override | yes |
 | `Config/Signing.local.xcconfig` | your `LOCAL_DEVELOPMENT_TEAM` | **no** (gitignored) |
 

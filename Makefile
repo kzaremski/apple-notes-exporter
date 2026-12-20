@@ -37,7 +37,7 @@ NOTARY_PROFILE  = ANE-NOTARYTOOL
 # with whatever the .xcconfig / project says. Slow (one xcodebuild call), so
 # only invoke when the variables are actually used (=).
 RELEASE_VERSION  = $(shell xcodebuild -project "$(PROJECT)" -scheme "$(SCHEME)" -configuration Release -showBuildSettings 2>/dev/null | awk '/^ +MARKETING_VERSION = /{print $$3}' | head -1)
-RELEASE_BUILD    = $(shell xcodebuild -project "$(PROJECT)" -scheme "$(SCHEME)" -configuration Release -showBuildSettings 2>/dev/null | awk '/^ +CURRENT_PROJECT_VERSION = /{print $$3}' | head -1)
+RELEASE_BUILD    = $(shell xcodebuild -project "$(PROJECT)" -scheme "$(SCHEME)" -configuration Release -showBuildSettings 2>/dev/null | awk '/^ +BUILD_NUMBER = /{print $$3}' | head -1)
 # Naming convention from past releases:
 #   build 1  -> AppleNotesExporter_v<VERSION>.zip
 #   build N  -> AppleNotesExporter_v<VERSION>-<N>.zip

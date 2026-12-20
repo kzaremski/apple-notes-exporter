@@ -83,9 +83,8 @@ struct NotesExportCLI: AsyncParsableCommand {
           notes-export sync-status -o ~/backups/notes
         """,
         version: {
-            let marketing = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2"
-            let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-            return "\(marketing).\(build)"
+            // CFBundleVersion is already "<version>.<build>", e.g. 2.2.1.
+            Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2.2.1"
         }(),
         subcommands: [
             ListAccountsCommand.self,

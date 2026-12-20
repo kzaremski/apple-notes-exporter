@@ -4,4 +4,13 @@
 // in the project file (which is CODEOWNERS-gated).
 
 MARKETING_VERSION = 2.2
-CURRENT_PROJECT_VERSION = 1
+
+// The build of this version: bump it for a rebuild of the same version and
+// set it back to 1 for a new version.
+BUILD_NUMBER = 1
+
+// CFBundleVersion. Sparkle decides whether an update is newer by comparing
+// this, so it has to keep growing across versions: 2.2.1 < 2.2.2 < 2.3.1. A
+// bare build number restarting at 1 would make 2.3 build 1 look older than
+// 2.2 build 2.
+CURRENT_PROJECT_VERSION = $(MARKETING_VERSION).$(BUILD_NUMBER)
