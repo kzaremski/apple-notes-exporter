@@ -538,4 +538,141 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertFalse(s.contains("&nbsp;"))
         XCTAssertTrue(s.contains("xmlns=\"http://www.w3.org/1999/xhtml\""))
     }
+
+    // MARK: - Text color (#47)
+
+    /// HTML the way the app builds it: through NoteHTMLGenerator from
+    /// hand-built attribute runs, so these are true round trips.
+    private func generatedNote(_ text: String, _ runs: [AttributeRun]) -> NotesNote {
+        sampleNote(html: NoteHTMLColorTests.html(text, runs))
+    }
+
+    private func documentXML(_ note: NotesNote) throws -> String {
+        let data = try XCTUnwrap(readZIPEntry(note.toDOCX(), named: "word/document.xml"))
+        XCTAssertTrue(XMLParser(data: data).parse(), "document.xml should be well-formed")
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func contentXML(_ note: NotesNote) throws -> String {
+        let data = try XCTUnwrap(readZIPEntry(note.toODT(), named: "content.xml"))
+        XCTAssertTrue(XMLParser(data: data).parse(), "content.xml should be well-formed")
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    /// The `<w:r>...</w:r>` whose text is exactly `text`.
+    private func docxRun(containing text: String, in xml: String) -> String? {
+        guard let t = xml.range(of: ">\(text)</w:t></w:r>"),
+              let start = xml[..<t.lowerBound].range(of: "<w:r>", options: .backwards) else { return nil }
+        return String(xml[start.lowerBound..<t.upperBound])
+    }
+
+    private static let red = NoteHTMLColorTests.red
+    private static let blue = NoteHTMLColorTests.blue
+    private static func run(_ length: Int, weight: Int32 = 0, color: (Float, Float, Float, Float)? = nil,
+                            hasAlpha: Bool = true, link: String = "") -> AttributeRun {
+        NoteHTMLColorTests.run(length, weight: weight, color: color, hasAlpha: hasAlpha, link: link)
+    }
+
+    func test_docx_coloredText_carriesRunColor() throws {
+        let xml = try documentXML(generatedNote("redplain", [Self.run(3, color: Self.red), Self.run(5)]))
+        let red = try XCTUnwrap(docxRun(containing: "red", in: xml))
+        XCTAssertTrue(red.contains("<w:rPr><w:color w:val=\"FF0000\"/></w:rPr>"), red)
+        let plain = try XCTUnwrap(docxRun(containing: "plain", in: xml))
+        XCTAssertFalse(plain.contains("w:color"), plain)
+    }
+
+    func test_docx_plainNote_hasNoColor() throws {
+        let xml = try documentXML(generatedNote("ab", [Self.run(1, weight: 1), Self.run(1)]))
+        XCTAssertFalse(xml.contains("<w:color"))
+    }
+
+    func test_docx_defaultColors_stayDefault() throws {
+        // Near-black and near-white are the HTML export's "default" colors.
+        let xml = try documentXML(generatedNote("abc", [
+            Self.run(1, color: (0, 0, 0, 1)), Self.run(1, color: (0.1, 0.1, 0.1, 1)), Self.run(1, color: (1, 1, 1, 1)),
+        ]))
+        XCTAssertFalse(xml.contains("<w:color"))
+    }
+
+    func test_docx_nestedColorBoldAndLinks() throws {
+        // Bold spanning two colors, then a colored link and a plain link.
+        let xml = try documentXML(generatedNote("abcdef", [
+            Self.run(1, weight: 1, color: Self.red),
+            Self.run(1, weight: 1, color: Self.blue),
+            Self.run(2, color: Self.red, link: "https://example.com/a"),
+            Self.run(2, link: "https://example.com/b"),
+        ]))
+        let a = try XCTUnwrap(docxRun(containing: "a", in: xml))
+        XCTAssertTrue(a.contains("<w:b/><w:color w:val=\"FF0000\"/>"), a)
+        let b = try XCTUnwrap(docxRun(containing: "b", in: xml))
+        XCTAssertTrue(b.contains("<w:b/><w:color w:val=\"0000FF\"/>"), b)
+        // The note colored this link, so its color replaces the link blue.
+        let cd = try XCTUnwrap(docxRun(containing: "cd", in: xml))
+        XCTAssertTrue(cd.contains("<w:color w:val=\"FF0000\"/><w:u w:val=\"single\"/>"), cd)
+        XCTAssertFalse(cd.contains("0563C1"))
+        let ef = try XCTUnwrap(docxRun(containing: "ef", in: xml))
+        XCTAssertTrue(ef.contains("<w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/>"), ef)
+        XCTAssertEqual(xml.components(separatedBy: "<w:hyperlink ").count - 1, 2)
+    }
+
+    func test_docx_cssColorForms() throws {
+        let html = "<html><body><span style=\"color: rgba(0, 0, 255, 0.50)\">half</span>"
+            + "<span style=\"color:#0a0\">short</span><span style='color: rgb(200, 100, 0)'>func</span>"
+            + "<span style=\"color: red\">named</span><span style=\"color: black\">black</span>"
+            + "<span style=\"color: #7A3EB1; background-color: rgba(175, 82, 222, 0.18)\">hl</span>"
+            + "<span data-attachment-id=\"A\" data-attachment-type=\"public.png\">att</span>after</body></html>"
+        let xml = try documentXML(sampleNote(html: html))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "half", in: xml)).contains("w:val=\"8080FF\""))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "short", in: xml)).contains("w:val=\"00AA00\""))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "func", in: xml)).contains("w:val=\"C86400\""))
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "named", in: xml)).contains("w:val=\"FF0000\""))
+        XCTAssertFalse(try XCTUnwrap(docxRun(containing: "black", in: xml)).contains("w:color"))
+        // A highlight keeps its text color; the background is not exported.
+        XCTAssertTrue(try XCTUnwrap(docxRun(containing: "hl", in: xml)).contains("w:val=\"7A3EB1\""))
+        XCTAssertFalse(try XCTUnwrap(docxRun(containing: "att", in: xml)).contains("w:color"))
+        XCTAssertFalse(try XCTUnwrap(docxRun(containing: "after", in: xml)).contains("w:color"))
+    }
+
+    func test_odt_coloredText_declaresOneStylePerColor() throws {
+        let xml = try contentXML(generatedNote("abcde", [
+            Self.run(1, color: Self.red), Self.run(1), Self.run(1, color: Self.blue),
+            Self.run(1), Self.run(1, color: Self.red),
+        ]))
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor1\" style:family=\"text\"><style:text-properties fo:color=\"#ff0000\"/></style:style>"))
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor2\" style:family=\"text\"><style:text-properties fo:color=\"#0000ff\"/></style:style>"))
+        XCTAssertFalse(xml.contains("TextColor3"))
+        XCTAssertTrue(xml.contains("<text:span text:style-name=\"TextColor1\">a</text:span>b<text:span text:style-name=\"TextColor2\">c</text:span>d<text:span text:style-name=\"TextColor1\">e</text:span>"), xml)
+        // Declared inside office:automatic-styles, before the body.
+        let styles = try XCTUnwrap(xml.range(of: "</office:automatic-styles>"))
+        XCTAssertLessThan(try XCTUnwrap(xml.range(of: "style:name=\"TextColor1\"")).lowerBound, styles.lowerBound)
+    }
+
+    func test_odt_sameColorWithAndWithoutBold_twoStyles() throws {
+        let xml = try contentXML(generatedNote("ab", [Self.run(1, color: Self.red), Self.run(1, weight: 1, color: Self.red)]))
+        XCTAssertTrue(xml.contains("<text:span text:style-name=\"TextColor1\">a</text:span><text:span text:style-name=\"TextColor2\">b</text:span>"), xml)
+        XCTAssertTrue(xml.contains("fo:color=\"#ff0000\"/>"))
+        XCTAssertTrue(xml.contains("fo:color=\"#ff0000\" fo:font-weight=\"bold\"/>"))
+    }
+
+    func test_odt_plainNote_hasNoColorStyles() throws {
+        let xml = try contentXML(generatedNote("ab", [Self.run(1, weight: 1), Self.run(1, color: (0, 0, 0, 1))]))
+        XCTAssertFalse(xml.contains("TextColor"))
+        XCTAssertFalse(xml.contains("fo:color"))
+    }
+
+    func test_odt_nestedColorBoldAndLinks() throws {
+        let xml = try contentXML(generatedNote("abcdef", [
+            Self.run(2, weight: 1, color: Self.red),
+            Self.run(2, color: Self.blue, link: "https://example.com/a"),
+            Self.run(2, link: "https://example.com/b"),
+        ]))
+        // Color and formatting share one flat style: no nested spans.
+        XCTAssertTrue(xml.contains("<text:span text:style-name=\"TextColor1\">ab</text:span>"), xml)
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor1\" style:family=\"text\"><style:text-properties fo:color=\"#ff0000\" fo:font-weight=\"bold\"/></style:style>"), xml)
+        XCTAssertTrue(xml.contains("<style:style style:name=\"TextColor2\" style:family=\"text\"><style:text-properties fo:color=\"#0000ff\"/></style:style>"), xml)
+        XCTAssertFalse(xml.contains("</text:span></text:span>"), xml)
+        XCTAssertTrue(xml.contains("xlink:href=\"https://example.com/a\"><text:span text:style-name=\"TextColor2\">cd</text:span></text:a>"), xml)
+        // The uncolored link keeps the link style the reader gives it.
+        XCTAssertTrue(xml.contains("xlink:href=\"https://example.com/b\">ef</text:a>"), xml)
+    }
 }

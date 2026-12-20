@@ -529,7 +529,7 @@ struct DOCXOptionsView: View {
                 Text("pt")
             }
 
-            Text("Headings scale with the body size. Bold, italic, headings and lists are kept. Text colors are not yet exported. Shared by Word (DOCX) and OpenDocument (ODT). Word and LibreOffice substitute fonts that are not installed.")
+            Text("Headings scale with the body size. Bold, italic, headings, lists and text colors are kept. Shared by Word (DOCX) and OpenDocument (ODT). Word and LibreOffice substitute fonts that are not installed.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -157,4 +157,62 @@ final class MarkdownExportTests: XCTestCase {
         XCTAssertTrue(rtf.contains("\\u169?"))
         XCTAssertTrue(rtf.contains("\\u-10179?\\u-8704?"))
     }
+
+    // MARK: - RTF text color (#47)
+
+    private func generatedRTF(_ text: String, _ runs: [AttributeRun]) -> String {
+        sampleNote(html: NoteHTMLColorTests.html(text, runs)).toRTF()
+    }
+
+    func testRTFColoredTextUsesColorTable() {
+        let rtf = generatedRTF("abcde", [
+            NoteHTMLColorTests.run(1, color: NoteHTMLColorTests.red),
+            NoteHTMLColorTests.run(1),
+            NoteHTMLColorTests.run(1, color: NoteHTMLColorTests.blue),
+            NoteHTMLColorTests.run(1),
+            NoteHTMLColorTests.run(1, color: NoteHTMLColorTests.red),
+        ])
+        XCTAssertTrue(rtf.contains("{\\fonttbl{\\f0\\fnil Helvetica;}}\n{\\colortbl;\\red255\\green0\\blue0;\\red0\\green0\\blue255;}\n"), rtf)
+        XCTAssertTrue(rtf.contains("\\cf1 a\\cf0 b\\cf2 c\\cf0 d\\cf1 e\\cf0 "), rtf)
+        XCTAssertEqual(rtf.components(separatedBy: "\\colortbl").count - 1, 1)
+    }
+
+    func testRTFColorNestsInsideBoldAndEscapesText() {
+        let rtf = generatedRTF("{a}b", [
+            NoteHTMLColorTests.run(3, weight: 1, color: NoteHTMLColorTests.red),
+            NoteHTMLColorTests.run(1, weight: 1),
+        ])
+        XCTAssertTrue(rtf.contains("{\\b \\cf1 \\{a\\}\\cf0 b}"), rtf)
+    }
+
+    func testRTFPlainAndDefaultColoredNotesHaveNoColorTable() {
+        let plain = sampleNote(html: "<html><body><b>ab</b>c</body></html>").toRTF()
+        XCTAssertFalse(plain.contains("colortbl"))
+        XCTAssertFalse(plain.contains("\\cf"))
+        XCTAssertTrue(plain.hasPrefix("{\\rtf1\\ansi\\ansicpg1252\\deff0\n{\\fonttbl{\\f0\\fnil Helvetica;}}\n\\f0\\fs24 "), plain)
+        let black = sampleNote(html: "<html><body><span style=\"color: #000000\">a</span><span style=\"color: white\">b</span></body></html>").toRTF()
+        XCTAssertFalse(black.contains("colortbl"))
+        XCTAssertTrue(black.contains("\\fs24 ab\n}"), black)
+    }
+
+    func testRTFNoteTextCannotForgeAColorMarker() {
+        let rtf = sampleNote(html: "<html><body><span style=\"color: #FF0000\">x</span>&lt;rtfcf 1&gt;y&lt;/rtfcf&gt;</body></html>").toRTF()
+        XCTAssertEqual(rtf.components(separatedBy: "\\cf1 ").count - 1, 1, rtf)
+    }
+
+    func testInlineTextColorParsesTheFormsTheWritersSee() {
+        XCTAssertEqual(InlineTextColor.hex(fromStyle: "color: #FF0000"), "FF0000")
+        XCTAssertEqual(InlineTextColor.hex(fromStyle: "color: rgba(255, 0, 0, 0.50)"), "FF8080")
+        XCTAssertEqual(InlineTextColor.hex(fromStyle: "COLOR:#0f0"), "00FF00")
+        XCTAssertEqual(InlineTextColor.hex(fromStyle: "color: rgb(10%, 20%, 90%)"), "1A33E6")
+        XCTAssertEqual(InlineTextColor.hex(fromStyle: "color: navy"), "000080")
+        XCTAssertEqual(InlineTextColor.hex(fromStyle: "background-color: #FF0000; color: #00796B"), "00796B")
+        XCTAssertNil(InlineTextColor.hex(fromStyle: "background-color: #FF0000"))
+        XCTAssertNil(InlineTextColor.hex(fromStyle: "color: black"))
+        XCTAssertNil(InlineTextColor.hex(fromStyle: "color: #1A1A1A"))
+        XCTAssertNil(InlineTextColor.hex(fromStyle: "color: #FAFAFA"))
+        XCTAssertNil(InlineTextColor.hex(fromStyle: "color: rgba(255, 0, 0, 0)"))
+        XCTAssertNil(InlineTextColor.hex(fromStyle: "color: inherit"))
+        XCTAssertNil(InlineTextColor.hex(fromStyle: "color: #12345"))
+    }
 }
