@@ -2853,6 +2853,45 @@ final class CLIProgressReporterTests: XCTestCase {
         XCTAssertEqual(sink.chunks.count, 400, "the count still updates on every note")
     }
 
+    func test_liveMode_showsTheFirstEstimateAsSoonAsThereIsOne() {
+        let sink = Sink()
+        let reporter = CLIProgressReporter(mode: .live, write: { sink.chunks.append($0) })
+        // Warm-up: under two seconds in, so no estimate yet, but the last
+        // event lands just before the first one that has an estimate.
+        reporter.report(event(1, of: 100, at: 0.5))
+        reporter.report(event(2, of: 100, at: 1.0))
+        reporter.report(event(3, of: 100, at: 1.9))
+        XCTAssertEqual(sink.chunks.last, CLIProgressReporter.clearLine + "[3/100] estimating time remaining\u{2026}")
+        reporter.report(event(4, of: 100, at: 2.0))
+        XCTAssertEqual(sink.chunks.last, CLIProgressReporter.clearLine + "[4/100] about 50 sec remaining")
+    }
+
+    func test_liveMode_eachChangeIsTheEstimatorsFreshValue() {
+        let sink = Sink()
+        let reporter = CLIProgressReporter(mode: .live, write: { sink.chunks.append($0) })
+        var estimator = ExportTimeEstimator(totalWork: 1000)
+        var lastUpdate: TimeInterval?
+        var t = 0.0
+        var checked = 0
+        for n in 1...400 {
+            t += 0.07 + Double(n % 7) * 0.02
+            reporter.report(event(n, of: 1000, totalWork: 1000, at: t))
+            estimator.noteFinished(cost: 1, elapsed: t)
+            let remaining = estimator.remaining(elapsed: t)
+            guard let remaining else { continue }
+            // The estimator blends a new value on its first estimate and
+            // then once per display interval; at those events the line must
+            // show exactly that value.
+            let fresh = lastUpdate.map { t - $0 >= ExportTimeEstimator.displayInterval } ?? true
+            guard fresh else { continue }
+            lastUpdate = t
+            let expected = CLIOutput.liveProgressLine(current: n, total: 1000, remaining: remaining)
+            XCTAssertEqual(sink.chunks.last, CLIProgressReporter.clearLine + expected, "at t=\(t)")
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 10)
+    }
+
     func test_liveMode_printsMessagesAboveTheLineAndClearsItAtTheEnd() {
         let sink = Sink()
         let reporter = CLIProgressReporter(mode: .live, write: { sink.chunks.append($0) })

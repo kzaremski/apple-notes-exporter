@@ -53,15 +53,6 @@ enum CLIOutput {
         }
     }
 
-    /// Write a plain-text progress line to stderr (visible but not captured by JSON consumers).
-    static func writeProgress(_ current: Int, _ total: Int, note: String? = nil) {
-        if let note = note {
-            fputs("\(plainProgressLine(current: current, total: total)) \(note)\n", stderr)
-        } else {
-            fputs(plainProgressLine(current: current, total: total) + "\n", stderr)
-        }
-    }
-
     /// Write an arbitrary message to stderr. While a live progress line is
     /// on screen the message goes above it, so the two do not run together.
     static func writeStderr(_ message: String) {
@@ -164,7 +155,13 @@ final class CLIProgressReporter: @unchecked Sendable {
             }
             let remaining = estimator.remaining(elapsed: event.elapsed)
             self.estimator = estimator
-            if remainingUpdatedAt.map({ event.elapsed - $0 >= ExportTimeEstimator.displayInterval }) ?? true {
+            // The first estimate shows as soon as there is one, which also
+            // starts this gate on the estimator's own clock: from then on both
+            // pass on the same event, so each change shown is the estimator's
+            // fresh value and not a countdown projected from the last one.
+            let due = shownRemaining == nil
+                || remainingUpdatedAt.map({ event.elapsed - $0 >= ExportTimeEstimator.displayInterval }) ?? true
+            if due {
                 shownRemaining = remaining
                 remainingUpdatedAt = event.elapsed
             }
