@@ -1039,4 +1039,93 @@ final class EngineParityTests: XCTestCase {
         XCTAssertTrue(messages.contains { $0.contains("remaining") },
                       "no progress message carried an estimate: \(messages)")
     }
+
+    // MARK: - Output locations (GUI)
+
+    /// Two notes in iCloud/Work, one with an attachment, through the app engine.
+    private func runOutputLocationExport(
+        configure: (inout ExportConfigurations) -> Void
+    ) async throws -> (viewModel: ExportViewModel, output: URL) {
+        let repository = MockNotesRepository()
+        repository.mockAccounts = [NotesAccount(id: "1", name: "iCloud", identifier: "A", accountType: .iCloud)]
+        repository.mockFolders = [NotesFolder(id: "11", name: "Work", parentId: nil, accountId: "1")]
+        repository.mockAttachmentData = Data([0x89, 0x50, 0x4E, 0x47])
+        repository.mockNotes = (1...2).map { i in
+            NotesNote(
+                id: "n\(i)", title: "Note \(i)", plaintext: "Body \(i)", htmlBody: "<p>Body \(i)</p>",
+                creationDate: Date(timeIntervalSince1970: 1_400_000_000),
+                modificationDate: Date(timeIntervalSince1970: 1_400_000_000),
+                folderId: "11", accountId: "1",
+                attachments: i == 1 ? [NotesAttachment(id: "att1", typeUTI: "public.png", filename: "pic.png")] : [],
+                isDeleted: false, isInHiddenFolder: false
+            )
+        }
+        let viewModel = ExportViewModel(repository: repository)
+        var configs = ExportConfigurations.default
+        configure(&configs)
+        viewModel.configurations = configs
+        let output = try makeOutputDirectory()
+        await viewModel.exportNotes(repository.mockNotes, toDirectory: output, format: .markdown)
+        if case .completed = viewModel.exportState {} else {
+            XCTFail("export did not complete: \(viewModel.exportState)")
+        }
+        return (viewModel, output)
+    }
+
+    func test_appExport_folderRunRecordsWhereEachNoteWasWritten() async throws {
+        let (viewModel, output) = try await runOutputLocationExport { _ in }
+        let tree = viewModel.statusTree
+        XCTAssertEqual(tree.outputKind, .folder)
+        XCTAssertEqual(tree.artifactURL, output)
+
+        for id in ["n1", "n2"] {
+            guard let recorded = tree.noteOutput(for: id) else {
+                XCTFail("no output recorded for \(id)"); continue
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: recorded.fileURL.path),
+                          "\(id) recorded a file that is not on disk")
+            XCTAssertEqual(recorded.fileURL.pathExtension, ExportFormat.markdown.fileExtension)
+            XCTAssertEqual(recorded.fileURL.deletingLastPathComponent().path,
+                           output.appendingPathComponent("iCloud/Work").path)
+            XCTAssertEqual(tree.revealURL(for: id), recorded.fileURL)
+        }
+
+        let attachments = try XCTUnwrap(tree.noteOutput(for: "n1")?.attachmentFolderURL)
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: attachments.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+        XCTAssertNil(tree.noteOutput(for: "n2")?.attachmentFolderURL)
+
+        let folderId = ExportStatusTree.folderNodeId(account: "iCloud", path: "Work")
+        XCTAssertEqual(tree.outputFolderURL(for: folderId)?.path, output.appendingPathComponent("iCloud/Work").path)
+        XCTAssertEqual(tree.outputFolderURL(for: ExportStatusTree.accountNodeId("iCloud"))?.path,
+                       output.appendingPathComponent("iCloud").path)
+    }
+
+    func test_appExport_archiveRunRecordsTheArchive() async throws {
+        let (viewModel, output) = try await runOutputLocationExport { $0.destination.container = .zip }
+        let tree = viewModel.statusTree
+        XCTAssertEqual(tree.outputKind, .archive)
+        let artifact = try XCTUnwrap(tree.artifactURL)
+        XCTAssertEqual(artifact, viewModel.lastExportArtifactURL)
+        XCTAssertEqual(artifact.pathExtension, "zip")
+        XCTAssertEqual(artifact.deletingLastPathComponent().path, output.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: artifact.path))
+        // No paths into the staging folder, which is gone.
+        XCTAssertNil(tree.noteOutput(for: "n1"))
+        XCTAssertEqual(tree.revealURL(for: "n1"), artifact)
+        XCTAssertNil(tree.outputFolderURL(for: ExportStatusTree.folderNodeId(account: "iCloud", path: "Work")))
+    }
+
+    func test_appExport_singleFileRunRecordsTheJoinedFile() async throws {
+        let (viewModel, output) = try await runOutputLocationExport { $0.concatenateOutput = true }
+        let tree = viewModel.statusTree
+        XCTAssertEqual(tree.outputKind, .singleFile)
+        let artifact = try XCTUnwrap(tree.artifactURL)
+        XCTAssertEqual(artifact, viewModel.lastExportArtifactURL)
+        XCTAssertEqual(artifact.deletingLastPathComponent().path, output.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: artifact.path))
+        XCTAssertNil(tree.noteOutput(for: "n1"))
+        XCTAssertEqual(tree.revealURL(for: "n2"), artifact)
+    }
 }

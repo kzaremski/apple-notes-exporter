@@ -357,6 +357,105 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertTrue(tree.messages(for: "nope").isEmpty)
     }
 
+    // MARK: - Output Locations
+
+    private func placement(_ id: String, folder: String, account: String, root: URL) -> NoteExportPlacement {
+        let note = NotesNote(
+            id: id, title: "Title \(id)", plaintext: "", htmlBody: nil,
+            creationDate: Date(timeIntervalSince1970: 0), modificationDate: Date(timeIntervalSince1970: 0),
+            folderId: "f", accountId: "a", attachments: [], isDeleted: false, isInHiddenFolder: false
+        )
+        var url = root.appendingPathComponent(account)
+        if !folder.isEmpty { url = url.appendingPathComponent(folder) }
+        return (note: note, folderURL: url, folderName: folder, accountName: account)
+    }
+
+    private func makeOutputRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tree-out-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    func test_folderRun_recordsNoteFilesAndResolvesContainerFolders() throws {
+        let root = try makeOutputRoot()
+        let tree = ExportStatusTree(publishInterval: 0)
+        tree.reset()
+        tree.replaceLayout(with: [
+            placement("n1", folder: "A", account: "iCloud", root: root),
+            placement("n3", folder: "A/B", account: "iCloud", root: root),
+        ])
+        tree.beginOutput(kind: .folder)
+
+        let folderBURL = root.appendingPathComponent("iCloud/A/B")
+        // Nothing resolves until the folder is on disk.
+        XCTAssertNil(tree.outputFolderURL(for: folderB))
+        try FileManager.default.createDirectory(at: folderBURL, withIntermediateDirectories: true)
+        XCTAssertEqual(tree.outputFolderURL(for: folderB)?.path, folderBURL.path)
+        XCTAssertEqual(tree.outputFolderURL(for: folderA)?.path, root.appendingPathComponent("iCloud/A").path)
+        XCTAssertEqual(tree.outputFolderURL(for: account)?.path, root.appendingPathComponent("iCloud").path)
+
+        let file = folderBURL.appendingPathComponent("Three.md")
+        let attachments = folderBURL.appendingPathComponent("Three (Attachments)")
+        XCTAssertNil(tree.noteOutput(for: "n3"))
+        XCTAssertNil(tree.revealURL(for: "n3"))
+        tree.recordOutput(ExportNoteOutput(fileURL: file, attachmentFolderURL: attachments), for: "n3")
+        XCTAssertEqual(tree.noteOutput(for: "n3"), ExportNoteOutput(fileURL: file, attachmentFolderURL: attachments))
+        // Recorded, but not yet on disk: nothing to reveal.
+        XCTAssertNil(tree.revealURL(for: "n3"))
+        try Data("x".utf8).write(to: file)
+        XCTAssertEqual(tree.revealURL(for: "n3"), file)
+        XCTAssertEqual(tree.revealURL(for: folderB)?.path, folderBURL.path)
+
+        // Unknown ids and containers are ignored.
+        tree.recordOutput(ExportNoteOutput(fileURL: file, attachmentFolderURL: nil), for: folderA)
+        XCTAssertNil(tree.noteOutput(for: folderA))
+        tree.recordOutput(ExportNoteOutput(fileURL: file, attachmentFolderURL: nil), for: "nope")
+        XCTAssertNil(tree.noteOutput(for: "nope"))
+    }
+
+    func test_archiveRun_recordsOnlyTheArtifact() throws {
+        let root = try makeOutputRoot()
+        let tree = ExportStatusTree(publishInterval: 0)
+        tree.reset()
+        tree.replaceLayout(with: [placement("n1", folder: "A", account: "iCloud", root: root)])
+        tree.beginOutput(kind: .archive)
+        XCTAssertTrue(tree.producesSingleArtifact)
+
+        // The staging folder exists mid-run, but is not offered.
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("iCloud/A"), withIntermediateDirectories: true)
+        XCTAssertNil(tree.outputFolderURL(for: folderA))
+        tree.recordOutput(ExportNoteOutput(
+            fileURL: root.appendingPathComponent("iCloud/A/One.md"), attachmentFolderURL: nil), for: "n1")
+        XCTAssertNil(tree.noteOutput(for: "n1"))
+        XCTAssertNil(tree.revealURL(for: "n1"))
+
+        let archive = root.appendingPathComponent("Exported Notes.zip")
+        tree.setArtifact(archive)
+        XCTAssertEqual(tree.artifactURL, archive)
+        XCTAssertEqual(tree.revealURL(for: "n1"), archive)
+        XCTAssertEqual(tree.revealURL(for: folderA), archive)
+    }
+
+    func test_replaceLayout_keepsOutputKindAndArtifact() throws {
+        let root = try makeOutputRoot()
+        let tree = ExportStatusTree(publishInterval: 0)
+        tree.reset()
+        tree.build(from: [placement("n1", folder: "A", account: "iCloud", root: root)])
+        tree.beginOutput(kind: .singleFile)
+        tree.setArtifact(root.appendingPathComponent("All.md"))
+        tree.replaceLayout(with: [placement("n2", folder: "A", account: "iCloud", root: root)])
+        XCTAssertEqual(tree.outputKind, .singleFile)
+        XCTAssertEqual(tree.artifactURL, root.appendingPathComponent("All.md"))
+
+        tree.reset()
+        XCTAssertEqual(tree.outputKind, .folder)
+        XCTAssertNil(tree.artifactURL)
+        XCTAssertNil(tree.outputFolderURL(for: folderA))
+    }
+
     // MARK: - Publishing
 
     func test_manyMutations_publishOnce() {

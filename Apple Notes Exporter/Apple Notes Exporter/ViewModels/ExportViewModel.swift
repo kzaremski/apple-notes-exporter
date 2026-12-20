@@ -226,6 +226,10 @@ class ExportViewModel: ObservableObject {
             archiveURL = destinationURL
             outputURL = destinationURL
         }
+        // Per-note paths are recorded only for a folder tree. An archive's
+        // notes sit in a staging folder that is removed once it is archived,
+        // and Single File writes no file per note, so the artifact stands in.
+        statusTree.beginOutput(kind: makeZip ? .archive : (singleFileURL != nil ? .singleFile : .folder))
 
         do {
             if makeZip {
@@ -394,6 +398,8 @@ class ExportViewModel: ObservableObject {
                     await syncTracker!.finishRun(pruned: removed)
                     let updatedManifest = await syncTracker!.getManifest()
                     try updatedManifest.save(to: outputURL)
+                    lastExportArtifactURL = outputURL
+                    statusTree.setArtifact(outputURL)
                     log(removed.isEmpty
                         ? "✓ All notes are up to date, nothing to export"
                         : "✓ All present notes are up to date; pruned \(removed.count) deleted note(s)")
@@ -537,6 +543,7 @@ class ExportViewModel: ObservableObject {
             }
 
             lastExportArtifactURL = (makeZip || singleFileURL != nil) ? archiveURL : outputURL
+            statusTree.setArtifact(lastExportArtifactURL)
 
             // Export completed successfully
             let successfulNotes = notesToExport.count - failedNotesCount
@@ -795,7 +802,7 @@ class ExportViewModel: ObservableObject {
     ) async {
         statusTree.setStatus(note.id, .exporting)
         do {
-            try await exportNoteSafely(
+            let output = try await exportNoteSafely(
                 note,
                 toDirectory: directory,
                 format: format,
@@ -808,6 +815,7 @@ class ExportViewModel: ObservableObject {
                 accountName: accountName
             )
             _ = await tracker.noteCompleted()
+            statusTree.recordOutput(output, for: note.id)
             statusTree.setStatus(note.id, .succeeded)
         } catch {
             // A note interrupted by a cancel is not a failed note: it is not
@@ -845,7 +853,9 @@ class ExportViewModel: ObservableObject {
         }
     }
 
-    /// Export a single note to disk (thread-safe version for concurrent export)
+    /// Export a single note to disk (thread-safe version for concurrent export).
+    /// Returns where the note and its attachments were written.
+    @discardableResult
     private func exportNoteSafely(
         _ note: NotesNote,
         toDirectory directory: URL,
@@ -857,7 +867,7 @@ class ExportViewModel: ObservableObject {
         outputRootURL: URL? = nil,
         folderName: String? = nil,
         accountName: String? = nil
-    ) async throws {
+    ) async throws -> ExportNoteOutput {
         // Check for cancellation before starting export
         try Task.checkCancellation()
 
@@ -1035,6 +1045,16 @@ class ExportViewModel: ObservableObject {
                 attachmentPaths: attachmentRelPaths
             )
         }
+
+        // The same folder exportNoteAttachments wrote into.
+        let attachmentFolderURL: URL? = attachmentPaths.isEmpty ? nil : attachmentExportLocation(
+            sharedDump: configurations.sharedAttachmentsFolder,
+            outputRoot: outputRootURL ?? directory,
+            noteDirectory: directory,
+            noteBaseName: uniqueBaseName,
+            filename: "placeholder"
+        ).directory
+        return ExportNoteOutput(fileURL: fileURL, attachmentFolderURL: attachmentFolderURL)
     }
 
     /// Cancel the current export operation
