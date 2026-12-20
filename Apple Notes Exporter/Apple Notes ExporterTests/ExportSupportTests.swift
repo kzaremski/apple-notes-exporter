@@ -1639,6 +1639,69 @@ final class ExportSupportTests: XCTestCase {
         XCTAssertEqual(margin(.infinity), 72)
     }
 
+    // MARK: - PDF page setup (CLI --page-size/--landscape/--split, MCP page_size/landscape/split)
+
+    /// The CLI and MCP both go through this, so it is their shared parser.
+    func test_pdfApplyPageSetup_acceptsValidArguments() {
+        var configs = ExportConfigurations.default
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: "Legal", landscape: true, split: "ipad-13-landscape"))
+        XCTAssertEqual(configs.pdf.pageSize, .legal, "the page size also drives the regular PDF")
+        XCTAssertEqual(configs.pdfVector.pageSize, .legal)
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+        XCTAssertEqual(configs.pdfVector.iPadModel, .thirteenInch)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .landscape)
+
+        // Nil arguments leave settings alone; MCP may pass landscape false.
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: nil, landscape: nil, split: nil))
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: "a5", landscape: false, split: "fit-page"))
+        XCTAssertEqual(configs.pdf.pageSize, .a5)
+        XCTAssertEqual(configs.pdfVector.orientation, .portrait)
+        XCTAssertEqual(configs.pdfVector.splitMode, .fitPage)
+
+        // The short forms the CLI has always accepted still work.
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: nil, landscape: nil, split: "ipad-11"))
+        XCTAssertEqual(configs.pdfVector.iPadModel, .elevenInch)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .portrait)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+    }
+
+    func test_pdfApplyPageSetup_rejectsInvalidArgumentsAtomically() throws {
+        let cases: [(String?, String?, String)] = [
+            ("b9", nil, "Unknown page size 'b9'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."),
+            (nil, "ipad-12", "Unknown split 'ipad-12'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."),
+            // A valid size with a bad split must not keep the size.
+            ("legal", "half", "Unknown split 'half'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."),
+        ]
+        let before = try encoded(ExportConfigurations.default)
+        for (size, split, expected) in cases {
+            var configs = ExportConfigurations.default
+            // landscape is valid here, so a rejection must undo it too.
+            let message = configs.applyPDFPageSetup(pageSize: size, landscape: true, split: split)
+            XCTAssertEqual(message, expected)
+            XCTAssertEqual(try encoded(configs), before, "configuration must be untouched on error")
+        }
+    }
+
+    /// The MCP schema enums are built from these lists, and the CLI help
+    /// prints them. Every advertised value has to be accepted by the parser
+    /// both front ends share, or the schema would offer a value that fails.
+    func test_pdfPageSetup_everyAdvertisedValueIsAccepted() {
+        XCTAssertEqual(PDFConfiguration.pageSizeTokens.count, PDFConfiguration.PageSize.allCases.count)
+        XCTAssertEqual(PDFConfiguration.advertisedPageSizes, PDFConfiguration.pageSizeTokens.joined(separator: ", "))
+        for token in PDFConfiguration.pageSizeTokens {
+            var configs = ExportConfigurations.default
+            XCTAssertNil(configs.applyPDFPageSetup(pageSize: token, landscape: nil, split: nil), token)
+        }
+        for token in PDFVectorConfiguration.SplitToken.allCases {
+            var configs = ExportConfigurations.default
+            XCTAssertNil(configs.applyPDFPageSetup(pageSize: nil, landscape: nil, split: token.rawValue), token.rawValue)
+            XCTAssertEqual(PDFVectorConfiguration.SplitToken(argument: token.rawValue), token)
+        }
+    }
+
     private func encoded<T: Encodable>(_ value: T) throws -> String {
         String(data: try JSONEncoder().encode(value), encoding: .utf8) ?? "{}"
     }

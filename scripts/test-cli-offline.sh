@@ -164,4 +164,72 @@ for bad in "--docx-page-size b9" "--docx-margin 10" "--docx-margin 3in" "--docx-
 done
 pass "export rejects invalid --docx page setup"
 
+# Invalid PDF page setup is rejected with exit 2 before the database is opened.
+for bad in "--page-size b9" "--split ipad-12" "--page-size legal --split half"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$CLI" export --output "$TMP/pdf-bad" --format pdf-vector $bad \
+    --db "$TMP/missing/NoteStore.sqlite" >"$TMP/pdf-stdout.txt" 2>"$TMP/pdf-stderr.txt"
+  prc=$?
+  set -e
+  if [ "$prc" -ne 2 ]; then
+    fail "export $bad should exit 2 (rc=$prc)"
+  fi
+  grep -q "Unknown" "$TMP/pdf-stderr.txt" "$TMP/pdf-stdout.txt" || fail "export $bad should explain the error"
+done
+pass "export rejects invalid --page-size / --split"
+
+# MCP export_notes takes page_size, landscape and split, advertises the same
+# lists as the CLI, and rejects bad values with the CLI's messages. Only
+# invalid calls are sent: they fail before the Notes database is opened, and
+# the server has no database override, so a valid call would read the real
+# NoteStore.
+MCP="$(dirname "$CLI")/notes-export-mcp"
+if [ -x "$MCP" ]; then
+  mcp_out="$TMP/mcp-out"
+  {
+    echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"offline-test","version":"1"}}}'
+    echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    id=10
+    for args in '"page_size":"b9"' '"split":"ipad-12"' '"page_size":"legal","split":"half"' '"landscape":"yes"' '"page_size":5' '"split":true'; do
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"export_notes\",\"arguments\":{\"output\":\"$mcp_out\",\"format\":\"pdf-vector\",$args}}}"
+      id=$((id + 1))
+    done
+    sleep 2
+  } | "$MCP" >"$TMP/mcp-responses.txt" 2>/dev/null || true
+  python3 - "$TMP/mcp-responses.txt" <<'PY' || fail "MCP page setup arguments"
+import json, sys
+responses = {}
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if line:
+        message = json.loads(line)
+        responses[message.get("id")] = message.get("result", {})
+props = [t for t in responses[2]["tools"] if t["name"] == "export_notes"][0]["inputSchema"]["properties"]
+assert props["page_size"]["enum"] == ["letter", "a4", "a5", "legal", "tabloid"], props["page_size"]
+assert props["landscape"]["type"] == "boolean", props["landscape"]
+assert props["split"]["enum"] == ["fit-page", "ipad-11-portrait", "ipad-11-landscape",
+                                  "ipad-13-portrait", "ipad-13-landscape"], props["split"]
+splits = "Valid splits: fit-page, ipad-11-portrait, ipad-11-landscape, ipad-13-portrait, ipad-13-landscape."
+sizes = "Valid sizes: letter, a4, a5, legal, tabloid."
+expected = {
+    10: "Unknown page size 'b9'. " + sizes,
+    11: "Unknown split 'ipad-12'. " + splits,
+    12: "Unknown split 'half'. " + splits,
+    13: "'landscape' must be a boolean.",
+    14: "'page_size' must be a string. " + sizes,
+    15: "'split' must be a string. " + splits,
+}
+for call_id, text in expected.items():
+    result = responses[call_id]
+    assert result.get("isError") is True, (call_id, result)
+    assert result["content"][0]["text"] == text, (call_id, result["content"][0]["text"])
+PY
+  [ ! -e "$mcp_out" ] || fail "MCP created the output directory for a rejected call"
+  pass "MCP page_size / landscape / split schema and rejection"
+else
+  fail "MCP not found at $MCP"
+fi
+
 echo "✅ Offline CLI checks passed"

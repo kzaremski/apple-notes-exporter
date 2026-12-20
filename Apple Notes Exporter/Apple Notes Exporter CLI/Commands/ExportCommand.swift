@@ -289,28 +289,9 @@ struct ExportCommand: AsyncParsableCommand {
             )
         }
 
-        // Page setup. Rejected rather than ignored: a misspelled --split would
-        // otherwise silently produce a differently paginated export.
-        if let pageSize {
-            guard let size = PDFConfiguration.pageSize(argument: pageSize) else {
-                CLIOutput.writeError(.incompatibleOptions(
-                    "Unknown page size '\(pageSize)'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."))
-                throw ExitCode(2)
-            }
-            configs.pdf.pageSize = size
-            configs.pdfVector.pageSize = size
-        }
-        configs.pdfVector.orientation = landscape ? .landscape : .portrait
-        if let split {
-            guard let token = PDFVectorConfiguration.SplitToken(argument: split) else {
-                CLIOutput.writeError(.incompatibleOptions(
-                    "Unknown split '\(split)'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."))
-                throw ExitCode(2)
-            }
-            configs.pdfVector.apply(token)
-        }
-
-        if let message = configs.docx.apply(font: docxFont, size: docxFontSize)
+        // Page setup, validated by the same functions the MCP server uses.
+        if let message = configs.applyPDFPageSetup(pageSize: pageSize, landscape: landscape, split: split)
+            ?? configs.docx.apply(font: docxFont, size: docxFontSize)
             ?? configs.docx.apply(pageSize: docxPageSize,
                                   landscape: docxLandscape ? true : nil,
                                   margin: docxMargin,

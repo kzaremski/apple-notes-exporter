@@ -216,8 +216,13 @@ struct PDFConfiguration: ExportConfigurable {
         PageSize.allCases.first { $0.rawValue.lowercased() == argument.lowercased() }
     }
 
+    /// The page size names the CLI help and MCP schemas advertise.
+    static var pageSizeTokens: [String] {
+        PageSize.allCases.map { $0.rawValue.lowercased() }
+    }
+
     static var advertisedPageSizes: String {
-        PageSize.allCases.map { $0.rawValue.lowercased() }.joined(separator: ", ")
+        pageSizeTokens.joined(separator: ", ")
     }
 
     static var defaultConfiguration: PDFConfiguration {
@@ -926,6 +931,38 @@ struct ExportConfigurations: Codable {
 
     /// The archive being produced, or nil when writing a folder tree.
     var archiveFormat: ExportArchiveFormat? { destination.archiveFormat }
+
+    /// Apply the PDF page setup arguments: the CLI's --page-size, --landscape
+    /// and --split, or the MCP's page_size, landscape and split. Both front
+    /// ends call this so they accept and reject the same values with the same
+    /// messages. Returns an error message, leaving the configuration
+    /// untouched, when any value is invalid.
+    ///
+    /// The page size is shared by PDF and Vector PDF; orientation and split
+    /// apply to Vector PDF only, as they always have on the command line.
+    /// Rejected rather than ignored: a misspelled split would otherwise
+    /// silently produce a differently paginated export.
+    mutating func applyPDFPageSetup(pageSize: String?, landscape: Bool?, split: String?) -> String? {
+        var updated = self
+        if let pageSize {
+            guard let size = PDFConfiguration.pageSize(argument: pageSize) else {
+                return "Unknown page size '\(pageSize)'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."
+            }
+            updated.pdf.pageSize = size
+            updated.pdfVector.pageSize = size
+        }
+        if let landscape {
+            updated.pdfVector.orientation = landscape ? .landscape : .portrait
+        }
+        if let split {
+            guard let token = PDFVectorConfiguration.SplitToken(argument: split) else {
+                return "Unknown split '\(split)'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."
+            }
+            updated.pdfVector.apply(token)
+        }
+        self = updated
+        return nil
+    }
 
     static var `default`: ExportConfigurations {
         ExportConfigurations(

@@ -1620,4 +1620,56 @@ final class EngineParityTests: XCTestCase {
         XCTAssertEqual(viewModel.statusTree.status(of: "n1"), .failed)
         XCTAssertTrue(viewModel.statusTree.retryAvailable)
     }
+
+    // MARK: - PDF page setup reaching the engine
+
+    /// The CLI and MCP both build their configuration with
+    /// applyPDFPageSetup and hand it to CLIExportEngine. Check that what the
+    /// engine holds is what Vector PDF renders with, and that the page size
+    /// lands on the PDF it writes. The fixture has no handwriting, so the
+    /// pdf-vector export takes the regular PDF path, which uses the shared
+    /// page size.
+    func test_pdfPageSetup_reachesCLIExportEngineAndItsOutput() async throws {
+        var configs = ExportConfigurations.default
+        XCTAssertNil(configs.applyPDFPageSetup(pageSize: "legal", landscape: true, split: "ipad-11-portrait"))
+
+        let db = try makeFixtureDatabase()
+        let engine = CLIExportEngine(databasePath: db, configurations: configs)
+        let held = await engine.configurations
+        XCTAssertEqual(held.pdf.pageSize, .legal)
+        XCTAssertEqual(held.pdfVector.pageSize, .legal)
+        XCTAssertEqual(held.pdfVector.orientation, .landscape)
+
+        // What PaperVectorPDF is given: Legal on its side, one 11-inch iPad
+        // screen in portrait per page.
+        let options = held.pdfVector.renderOptions()
+        XCTAssertEqual(options.pageSize, CGSize(width: 1008, height: 612))
+        let aspect = try XCTUnwrap(options.sliceAspectRatio)
+        XCTAssertEqual(aspect, 1194.0 / 834.0, accuracy: 1e-9)
+
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ane-pdf-setup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: output) }
+        let notes = try await DatabaseNotesRepository(databasePath: db).fetchNotes(includeDeleted: false)
+        let result = try await engine.exportNotes(
+            notes, toDirectory: output, format: .pdfVector,
+            includeAttachments: true, verbose: false,
+            allKnownNoteIds: Set(notes.map(\.id)),
+            progressHandler: { _, _ in }
+        )
+        XCTAssertEqual(result.failed, 0)
+        XCTAssertEqual(result.exported, notes.count)
+
+        let pdfs = filesUnder(output).keys.filter { $0.hasSuffix(".pdf") }
+        XCTAssertEqual(pdfs.count, notes.count)
+        for path in pdfs {
+            let url = output.appendingPathComponent(path)
+            let document = try XCTUnwrap(CGPDFDocument(url as CFURL), path)
+            let page = try XCTUnwrap(document.page(at: 1), path)
+            let box = page.getBoxRect(.mediaBox)
+            XCTAssertEqual(box.width, 612, accuracy: 1, path)
+            XCTAssertEqual(box.height, 1008, accuracy: 1, path)
+        }
+    }
 }

@@ -158,6 +158,20 @@ enum MCPToolHandlers {
                     ]),
                     "font_size": .object(["type": .string("number"),
                         "description": .string("Font size in points (default: 14).")]),
+                    // Same lists the CLI's --page-size and --split advertise,
+                    // derived from the same enums so they cannot drift.
+                    "page_size": .object([
+                        "type": .string("string"),
+                        "description": .string("Page size for pdf and pdf-vector output (default: letter in the US, a4 elsewhere). Unknown values are rejected."),
+                        "enum": .array(PDFConfiguration.pageSizeTokens.map { .string($0) })
+                    ]),
+                    "landscape": .object(["type": .string("boolean"),
+                        "description": .string("Lay pdf-vector pages out on their side (default: false).")]),
+                    "split": .object([
+                        "type": .string("string"),
+                        "description": .string("How pdf-vector splits a canvas across pages. fit-page (the default) fills each sheet; the ipad ones put one iPad screen of canvas on each page. Unknown values are rejected."),
+                        "enum": .array(PDFVectorConfiguration.SplitToken.allCases.map { .string($0.rawValue) })
+                    ]),
                     "docx_font": .object([
                         "type": .string("string"),
                         "description": .string("Body font for docx and odt output (default: calibri). Unknown values are rejected."),
@@ -172,7 +186,7 @@ enum MCPToolHandlers {
                     "docx_page_size": .object([
                         "type": .string("string"),
                         "description": .string("Page size for docx and odt output (default: letter). Unknown values are rejected."),
-                        "enum": .array(PDFConfiguration.PageSize.allCases.map { .string($0.rawValue.lowercased()) })
+                        "enum": .array(PDFConfiguration.pageSizeTokens.map { .string($0) })
                     ]),
                     "docx_landscape": .object(["type": .string("boolean"),
                         "description": .string("Lay docx and odt pages out on their side (default: false).")]),
@@ -488,6 +502,12 @@ enum MCPToolHandlers {
         if let message = applyDOCXPageSetup(args, to: &docxConfig) {
             return errorText(message)
         }
+        // PDF and Vector PDF page setup, checked here too so a bad value
+        // fails before the output directory is created.
+        var pdfPageSetup = ExportConfigurations.default
+        if let message = applyPDFPageSetup(args, to: &pdfPageSetup) {
+            return errorText(message)
+        }
 
         // With zip the export is staged in a folder beside the archive and the
         // archive replaces it, so the caller's directory never holds loose
@@ -553,6 +573,8 @@ enum MCPToolHandlers {
         }
 
         configs.docx = docxConfig
+        configs.pdf.pageSize = pdfPageSetup.pdf.pageSize
+        configs.pdfVector = pdfPageSetup.pdfVector
 
         if let htmlIndexes = args["html_indexes"]?.boolValue {
             configs.html.writeFolderIndexes = htmlIndexes
@@ -851,6 +873,28 @@ enum MCPToolHandlers {
                             landscape: landscapeArg?.boolValue,
                             margin: margin,
                             lineSpacing: lineSpacingArg?.stringValue)
+    }
+
+    /// Check the JSON types of the pdf page setup arguments, then hand the
+    /// values to the same `ExportConfigurations.applyPDFPageSetup` the CLI
+    /// uses for --page-size, --landscape and --split. Returns an error
+    /// message or nil.
+    private static func applyPDFPageSetup(_ args: [String: Value], to configs: inout ExportConfigurations) -> String? {
+        let pageSizeArg = args["page_size"]
+        if let pageSizeArg, pageSizeArg.stringValue == nil {
+            return "'page_size' must be a string. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."
+        }
+        let landscapeArg = args["landscape"]
+        if let landscapeArg, landscapeArg.boolValue == nil {
+            return "'landscape' must be a boolean."
+        }
+        let splitArg = args["split"]
+        if let splitArg, splitArg.stringValue == nil {
+            return "'split' must be a string. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."
+        }
+        return configs.applyPDFPageSetup(pageSize: pageSizeArg?.stringValue,
+                                         landscape: landscapeArg?.boolValue,
+                                         split: splitArg?.stringValue)
     }
 
     private static func parseDate(_ string: String) -> Date? {
