@@ -399,6 +399,23 @@ final class DOCXRoundtripTests: XCTestCase {
         XCTAssertTrue(cStr.contains("example"))
     }
 
+    func test_singleQuotedNoteLinks_becomeHyperlinks() throws {
+        // NoteHTMLGenerator writes <a href='...'>; those used to fall back to
+        // plain underlined text in DOCX and ODT.
+        let html = "<p><a href='https://example.com/q?a=1&amp;b=2'>quoted</a> <a href='#'>blocked</a></p>"
+        let note = sampleNote(html: html)
+
+        let docx = note.toDOCX()
+        let doc = String(data: try XCTUnwrap(readZIPEntry(docx, named: "word/document.xml")), encoding: .utf8) ?? ""
+        XCTAssertEqual(doc.components(separatedBy: "<w:hyperlink ").count - 1, 1)
+        let rels = String(data: try XCTUnwrap(readZIPEntry(docx, named: "word/_rels/document.xml.rels")), encoding: .utf8) ?? ""
+        XCTAssertTrue(rels.contains("https://example.com/q?a=1&amp;b=2"), rels)
+
+        let content = String(data: try XCTUnwrap(readZIPEntry(note.toODT(), named: "content.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(content.contains("xlink:href=\"https://example.com/q?a=1&amp;b=2\">quoted</text:a>"), content)
+        XCTAssertEqual(content.components(separatedBy: "<text:a ").count - 1, 1)
+    }
+
     // MARK: - Heading escape for attachment cards
 
     func test_docx_div_inside_heading_drops_heading_style() throws {

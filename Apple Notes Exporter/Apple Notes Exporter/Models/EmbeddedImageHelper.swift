@@ -267,9 +267,14 @@ enum HyperlinkExtractor {
     }
 
     private static func extractHref(_ tag: String) -> String? {
-        guard let r = tag.range(of: "href=\"", options: .caseInsensitive) else { return nil }
+        // NoteHTMLGenerator quotes note links with single quotes
+        // (`<a href='...'>`), so both quote styles must be accepted.
+        guard let r = tag.range(of: "href\\s*=\\s*[\"']", options: [.regularExpression, .caseInsensitive]) else {
+            return nil
+        }
+        let quote = tag[tag.index(before: r.upperBound)]
         let after = tag[r.upperBound...]
-        guard let end = after.firstIndex(of: "\"") else { return nil }
+        guard let end = after.firstIndex(of: quote) else { return nil }
         let raw = String(after[..<end])
         // Decode the common XML entities so the URL is usable.
         return raw
@@ -284,7 +289,9 @@ enum HyperlinkExtractor {
     /// or anchors with no target.
     private static func isSupportedHref(_ href: String) -> Bool {
         let trimmed = href.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty { return false }
+        // "#" is what NoteHTMLGenerator writes for a link scheme it does
+        // not allow; it has no target outside the HTML page.
+        if trimmed.isEmpty || trimmed == "#" { return false }
         let lower = trimmed.lowercased()
         if lower.hasPrefix("javascript:") { return false }
         return true
