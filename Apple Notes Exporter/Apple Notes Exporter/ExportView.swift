@@ -184,8 +184,10 @@ struct ExportView: View {
                     }
                     .disabled(exportViewModel.shouldCancel)
                 } else {
+                    // Closes the sheet only. The run stays (tree, log,
+                    // retry) for File > Show Last Export until the next
+                    // export starts.
                     Button {
-                        exportViewModel.reset()
                         sharedState.showProgressWindow = false
                     } label: {
                         Text("Done")

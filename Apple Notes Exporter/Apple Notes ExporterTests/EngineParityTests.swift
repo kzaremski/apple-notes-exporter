@@ -1270,4 +1270,110 @@ final class EngineParityTests: XCTestCase {
         XCTAssertEqual(viewModel.statusTree.status(of: "n1"), .failed)
         XCTAssertFalse(viewModel.exportLog.contains { $0.contains("Retrying") })
     }
+
+    // MARK: - Last export
+
+    func test_lastRun_hasFinishedRunFollowsTheExportState() {
+        let viewModel = ExportViewModel(repository: MockNotesRepository())
+        XCTAssertFalse(viewModel.hasFinishedRun, "nothing has run yet")
+        viewModel.exportState = .exporting(ExportProgress(current: 0, total: 1, message: ""))
+        XCTAssertFalse(viewModel.hasFinishedRun)
+        XCTAssertTrue(viewModel.isBusy)
+        for finished: ExportState in [.completed(ExportStatistics()), .cancelled, .error("disk full")] {
+            viewModel.exportState = finished
+            XCTAssertTrue(viewModel.hasFinishedRun, "\(finished)")
+            XCTAssertFalse(viewModel.isBusy)
+        }
+    }
+
+    func test_lastRun_isKeptAfterTheRunAndCanStillBeRetried() async throws {
+        let (viewModel, output, unlock) = try await runExportWithFailingFolder { _ in }
+        // Done only closes the sheet; nothing in the view model is cleared.
+        XCTAssertTrue(viewModel.hasFinishedRun)
+        XCTAssertFalse(viewModel.isBusy)
+        XCTAssertFalse(viewModel.exportLog.isEmpty)
+        XCTAssertEqual(viewModel.lastExportArtifactURL, output)
+        let tree = viewModel.statusTree
+        XCTAssertEqual(tree.runStatus, .completed)
+        XCTAssertEqual(tree.artifactURL, output)
+        XCTAssertTrue(tree.retryAvailable)
+        XCTAssertEqual(tree.status(of: "n1"), .failed)
+        XCTAssertEqual(tree.status(of: "n3"), .succeeded)
+
+        // The reopened sheet's Retry still works on the kept run.
+        try unlock()
+        await viewModel.retryNotes(["n1"])
+        XCTAssertEqual(tree.status(of: "n1"), .succeeded)
+        XCTAssertTrue(viewModel.hasFinishedRun)
+    }
+
+    func test_lastRun_clearLastRunDropsEverything() async throws {
+        let (viewModel, _, unlock) = try await runExportWithFailingFolder { _ in }
+        viewModel.clearLastRun()
+
+        XCTAssertEqual(viewModel.exportState, .idle)
+        XCTAssertFalse(viewModel.hasFinishedRun)
+        XCTAssertFalse(viewModel.shouldCancel)
+        XCTAssertTrue(viewModel.exportLog.isEmpty)
+        XCTAssertNil(viewModel.lastExportArtifactURL)
+        // The tree's reset leaves it ready for the next run (runStatus
+        // .running); nothing shows it until that run starts.
+        let tree = viewModel.statusTree
+        XCTAssertTrue(tree.rootIds.isEmpty)
+        XCTAssertNil(tree.status(of: "n1"))
+        XCTAssertNil(tree.artifactURL)
+        XCTAssertFalse(tree.retryAvailable)
+
+        // Nothing left to retry.
+        try unlock()
+        await viewModel.retryNotes(["n1"])
+        XCTAssertTrue(viewModel.exportLog.isEmpty, "a retry ran on a cleared run")
+        XCTAssertEqual(viewModel.exportState, .idle)
+    }
+
+    func test_lastRun_startingANewExportClearsIt() async throws {
+        let (viewModel, output, unlock) = try await runExportWithFailingFolder { _ in }
+        let accounts = [NotesAccount(id: "1", name: "iCloud", identifier: "A", accountType: .iCloud)]
+        let folders = [NotesFolder(id: "12", name: "Home", parentId: nil, accountId: "1")]
+        let note = NotesNote(
+            id: "n9", title: "Note n9", plaintext: "Body", htmlBody: "<p>Body</p>",
+            creationDate: Date(timeIntervalSince1970: 1_400_000_000),
+            modificationDate: Date(timeIntervalSince1970: 1_400_000_000),
+            folderId: "12", accountId: "1", attachments: [],
+            isDeleted: false, isInHiddenFolder: false
+        )
+        viewModel.prepareStatusTree(for: [note], accounts: accounts, folders: folders, outputRoot: output)
+
+        XCTAssertFalse(viewModel.hasFinishedRun, "the sheet would reopen the old run")
+        XCTAssertTrue(viewModel.isBusy)
+        XCTAssertTrue(viewModel.exportLog.isEmpty)
+        XCTAssertNil(viewModel.lastExportArtifactURL)
+        let tree = viewModel.statusTree
+        XCTAssertNil(tree.status(of: "n1"), "the old run's rows survived")
+        XCTAssertEqual(tree.status(of: "n9"), .pending)
+        XCTAssertNil(tree.artifactURL)
+        XCTAssertFalse(tree.retryAvailable)
+
+        // The old run's retry context is gone too.
+        try unlock()
+        viewModel.exportState = .completed(ExportStatistics())
+        await viewModel.retryNotes(["n1"])
+        XCTAssertTrue(viewModel.exportLog.isEmpty, "a retry ran on the old run")
+    }
+
+    func test_lastRun_isNotClearedWhileARunIsInProgress() async throws {
+        let (viewModel, output, _) = try await runExportWithFailingFolder { _ in }
+        let log = viewModel.exportLog
+        let running = ExportState.exporting(ExportProgress(current: 0, total: 3, message: ""))
+        viewModel.exportState = running
+
+        viewModel.clearLastRun()
+        viewModel.prepareStatusTree(for: [], accounts: [], folders: [], outputRoot: output)
+
+        XCTAssertEqual(viewModel.exportState, running)
+        XCTAssertEqual(viewModel.exportLog, log)
+        XCTAssertEqual(viewModel.lastExportArtifactURL, output)
+        XCTAssertEqual(viewModel.statusTree.status(of: "n1"), .failed)
+        XCTAssertTrue(viewModel.statusTree.retryAvailable)
+    }
 }

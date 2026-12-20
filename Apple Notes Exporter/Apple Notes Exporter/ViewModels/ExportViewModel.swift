@@ -198,20 +198,14 @@ class ExportViewModel: ObservableObject {
             Logger.noteExport.warning("Export requested while a retry is running; ignored")
             return
         }
-        retryContext = nil
-        statusTree.setRetryAvailable(false)
-        // Reset state and clear log for new export
-        shouldCancel = false
-        exportLog = []
+        // A new export replaces the last run the sheet could reopen.
+        clearRunState()
         // Keep a tree laid out by prepareStatusTree just before the sheet
         // opened; the layout is replaced once the library is re-read.
         if !statusTreePrepared {
             statusTree.reset()
         }
         statusTreePrepared = false
-        failedNotesCount = 0
-        failedAttachmentsCount = 0
-        lastExportArtifactURL = nil
         // Show an empty bar while the library is re-read and the selection is
         // resolved, which can take a few seconds before the first note starts.
         exportState = .exporting(ExportProgress(
@@ -1237,10 +1231,49 @@ class ExportViewModel: ObservableObject {
         shouldCancel = true
     }
 
-    /// Reset export state
-    func reset() {
+    /// True while an export or a retry is running.
+    var isBusy: Bool {
+        exportState.isExporting || isRetrying
+    }
+
+    /// Whether there is a finished run the export sheet can show again:
+    /// one that completed, was cancelled or failed, and is not being
+    /// retried. Closing the sheet keeps the run; only a new export (or
+    /// `clearLastRun`) drops it.
+    var hasFinishedRun: Bool {
+        guard !isRetrying else { return false }
+        switch exportState {
+        case .completed, .cancelled, .error:
+            return true
+        case .idle, .exporting:
+            return false
+        }
+    }
+
+    /// Forget the last run: its state, log, status tree, artifact and what a
+    /// retry would need. Refused while an export or a retry is running, since
+    /// that run still writes into all of these.
+    func clearLastRun() {
+        guard !isBusy else {
+            Logger.noteExport.warning("Clearing the last run was requested while one is running; ignored")
+            return
+        }
+        clearRunState()
+        statusTree.reset()
+        statusTreePrepared = false
         exportState = .idle
+    }
+
+    /// Everything a run leaves behind except its status tree and state, which
+    /// the callers handle themselves (exportNotes keeps a prepared tree).
+    private func clearRunState() {
+        retryContext = nil
+        statusTree.setRetryAvailable(false)
         shouldCancel = false
+        exportLog = []
+        failedNotesCount = 0
+        failedAttachmentsCount = 0
+        lastExportArtifactURL = nil
     }
 
     /// Prune manifest entries for notes that have left Apple Notes, and delete
@@ -1523,13 +1556,16 @@ class ExportViewModel: ObservableObject {
     /// Lay out the export tree and show the empty progress bar before the
     /// export sheet opens, from the library as the note selector loaded it.
     /// No database read, so the sheet opens with its tree already there.
+    /// Does nothing while an export or a retry is running.
     func prepareStatusTree(
         for notes: [NotesNote],
         accounts: [NotesAccount],
         folders: [NotesFolder],
         outputRoot: URL
     ) {
-        statusTree.reset()
+        guard !isBusy else { return }
+        // The sheet is about to show this export, not the last one.
+        clearLastRun()
         let hierarchy = Self.groupNotesForExport(notes, accounts: accounts, folders: folders)
         statusTree.build(from: flattenExportHierarchy(hierarchy, outputRoot: outputRoot))
         statusTreePrepared = true

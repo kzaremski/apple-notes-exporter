@@ -46,6 +46,10 @@ struct AppleNotesExporterView: View {
     }
 
     func triggerExportNotes() {
+        // The Export menu item stays enabled under the sheet. A second export
+        // while one (or a retry) is running would clear the running one's tree.
+        guard !exportViewModel.isBusy else { return }
+
         // ** Validate
         // No notes selected
         if self.sharedState.selectedNotesCount == 0 {
@@ -96,6 +100,18 @@ struct AppleNotesExporterView: View {
         }
     }
     
+    /// Reopen the export sheet on the finished run Done closed. Only one
+    /// sheet can be up at a time, so this waits for the others to close.
+    func showLastExport() {
+        guard exportViewModel.hasFinishedRun else { return }
+        guard !showNoteSelectorView, !showFormatOptionsView, !showMCPSetupView,
+              !showLicensePermissionsView else {
+            NSSound.beep()
+            return
+        }
+        setProgressWindow(true)
+    }
+
     /**
      Select the output folder.
      */
@@ -756,6 +772,12 @@ struct AppleNotesExporterView: View {
             if triggered {
                 sharedState.triggerExport = false
                 triggerExportNotes()
+            }
+        }
+        .onReceive(sharedState.$triggerShowLastExport) { triggered in
+            if triggered {
+                sharedState.triggerShowLastExport = false
+                showLastExport()
             }
         }
         .sheet(isPresented: $sharedState.showProgressWindow) {
