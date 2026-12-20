@@ -43,8 +43,7 @@ struct NotesMCPServer {
     }
 
     static func runServer() async throws {
-        // CFBundleVersion is already "<version>.<build>", e.g. 2.2.1.
-        let version = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2.2.1"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0"
 
         let server = Server(
             name: "apple-notes-exporter",

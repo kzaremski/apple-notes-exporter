@@ -37,12 +37,7 @@ NOTARY_PROFILE  = ANE-NOTARYTOOL
 # with whatever the .xcconfig / project says. Slow (one xcodebuild call), so
 # only invoke when the variables are actually used (=).
 RELEASE_VERSION  = $(shell xcodebuild -project "$(PROJECT)" -scheme "$(SCHEME)" -configuration Release -showBuildSettings 2>/dev/null | awk '/^ +MARKETING_VERSION = /{print $$3}' | head -1)
-RELEASE_BUILD    = $(shell xcodebuild -project "$(PROJECT)" -scheme "$(SCHEME)" -configuration Release -showBuildSettings 2>/dev/null | awk '/^ +BUILD_NUMBER = /{print $$3}' | head -1)
-# Naming convention from past releases:
-#   build 1  -> AppleNotesExporter_v<VERSION>.zip
-#   build N  -> AppleNotesExporter_v<VERSION>-<N>.zip
-RELEASE_SUFFIX   = $(if $(filter 1,$(RELEASE_BUILD)),,-$(RELEASE_BUILD))
-RELEASE_ZIP_NAME = AppleNotesExporter_v$(RELEASE_VERSION)$(RELEASE_SUFFIX)
+RELEASE_ZIP_NAME = AppleNotesExporter_v$(RELEASE_VERSION)
 
 # Sparkle (automatic updates). Local secrets live in .env, which is gitignored;
 # see .env.example. SPARKLE_PRIVATE_KEY signs the appcast. Without it,
@@ -282,7 +277,7 @@ release: release-archive release-export release-notarize release-zip
 	@echo "✅ Release complete."
 	@echo "    Artifact: $(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip"
 	@echo "    Upload to GitHub Releases via:"
-	@echo "      gh release create v$(RELEASE_VERSION)$(RELEASE_SUFFIX) \\"
+	@echo "      gh release create v$(RELEASE_VERSION) \\"
 	@echo "        $(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip"
 	@echo "    Then publish the update to Sparkle users:"
 	@echo "      make release-appcast   (and commit $(APPCAST) to main)"
@@ -543,13 +538,13 @@ release-appcast:
 	@cp "$(RELEASE_NOTES)" "$(APPCAST_STAGING)/$(RELEASE_ZIP_NAME).html"
 	@if [ -n "$$SPARKLE_PRIVATE_KEY" ]; then \
 		printf '%s' "$$SPARKLE_PRIVATE_KEY" | "$(SPARKLE_BIN)/generate_appcast" --ed-key-file - \
-			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)$(RELEASE_SUFFIX)/" \
+			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)/" \
 			--embed-release-notes --full-release-notes-url "$(RELEASE_PAGE_URL)" --link "$(RELEASE_PAGE_URL)" \
 			"$(APPCAST_STAGING)"; \
 	else \
 		echo "ℹ️  SPARKLE_PRIVATE_KEY is not set in .env; using the key in the login Keychain."; \
 		"$(SPARKLE_BIN)/generate_appcast" \
-			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)$(RELEASE_SUFFIX)/" \
+			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)/" \
 			--embed-release-notes --full-release-notes-url "$(RELEASE_PAGE_URL)" --link "$(RELEASE_PAGE_URL)" \
 			"$(APPCAST_STAGING)"; \
 	fi

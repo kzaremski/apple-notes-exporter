@@ -22,5 +22,5 @@ import Foundation
 
 // MARK: - Shared Constants (used by both GUI app and CLI)
 
-let APP_VERSION = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2"
+let APP_VERSION = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0"
 

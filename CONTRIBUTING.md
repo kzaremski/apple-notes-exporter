@@ -44,7 +44,7 @@ Signing and version settings are kept in `Config/*.xcconfig`, not in `project.pb
 |------|-------|-----------|
 | `Config/Debug.xcconfig` | Debug signing identity and style | yes |
 | `Config/Release.xcconfig` | Developer ID signing for release builds | yes |
-| `Config/Version.xcconfig` | `MARKETING_VERSION`, `BUILD_NUMBER` (`CURRENT_PROJECT_VERSION` is derived from them) | yes |
+| `Config/Version.xcconfig` | `MARKETING_VERSION` (`MAJOR.MINOR.PATCH`; `CURRENT_PROJECT_VERSION` follows it) | yes |
 | `Config/Signing.xcconfig` | pulls in the local team override | yes |
 | `Config/Signing.local.xcconfig` | your `LOCAL_DEVELOPMENT_TEAM` | **no** (gitignored) |
 
@@ -52,6 +52,11 @@ The app, `notes-export`, and `notes-export-mcp` targets use `Debug.xcconfig` and
 `Release.xcconfig` as their base configurations. Bumping the version for a
 release is therefore a one-line change in `Version.xcconfig` rather than six
 edits scattered through the project file.
+
+Versions are `MAJOR.MINOR.PATCH` (2.2.0) with no separate build number. Every
+published build needs a higher version than the last, since Sparkle compares
+versions to decide what is an update: a rebuild of a published release, even
+with no code change, is a patch bump. Rebuilds before publishing need none.
 
 **Do not put `DEVELOPMENT_TEAM` or `CODE_SIGN_IDENTITY` in `project.pbxproj`.**
 A target-level value silently overrides the xcconfig, which is how one

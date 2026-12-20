@@ -3,14 +3,12 @@
 // bump is a one-line diff in a plain text file instead of six scattered edits
 // in the project file (which is CODEOWNERS-gated).
 
-MARKETING_VERSION = 2.2
+// MAJOR.MINOR.PATCH, one number for everything: the About panel, the CLI
+// and MCP server, the git tag, the release zip and the Sparkle appcast.
+// Every published build needs a higher version than the last, because
+// Sparkle compares versions part by part (2.2.0 < 2.2.1 < 2.3.0) to decide
+// what is an update. A rebuild of a published release is a patch bump.
+MARKETING_VERSION = 2.2.0
 
-// The build of this version: bump it for a rebuild of the same version and
-// set it back to 1 for a new version.
-BUILD_NUMBER = 1
-
-// CFBundleVersion. Sparkle decides whether an update is newer by comparing
-// this, so it has to keep growing across versions: 2.2.1 < 2.2.2 < 2.3.1. A
-// bare build number restarting at 1 would make 2.3 build 1 look older than
-// 2.2 build 2.
-CURRENT_PROJECT_VERSION = $(MARKETING_VERSION).$(BUILD_NUMBER)
+// CFBundleVersion, which Sparkle compares, is the same string.
+CURRENT_PROJECT_VERSION = $(MARKETING_VERSION)
