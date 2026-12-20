@@ -562,7 +562,7 @@ final class DOCXRoundtripTests: XCTestCase {
     func test_singleQuotedNoteLinks_becomeHyperlinks() throws {
         // NoteHTMLGenerator writes <a href='...'>; those used to fall back to
         // plain underlined text in DOCX and ODT.
-        let html = "<p><a href='https://example.com/q?a=1&amp;b=2'>quoted</a> <a href='#'>blocked</a></p>"
+        let html = "<p><a href='https://example.com/q?a=1&amp;b=2'>quoted</a> <a href='#'>blocked</a>AFTERLINK</p><p>NEXTLINE</p>"
         let note = sampleNote(html: html)
 
         let docx = note.toDOCX()
@@ -574,6 +574,15 @@ final class DOCXRoundtripTests: XCTestCase {
         let content = String(data: try XCTUnwrap(readZIPEntry(note.toODT(), named: "content.xml")), encoding: .utf8) ?? ""
         XCTAssertTrue(content.contains("xlink:href=\"https://example.com/q?a=1&amp;b=2\">quoted</text:a>"), content)
         XCTAssertEqual(content.components(separatedBy: "<text:a ").count - 1, 1)
+
+        // Text after a blocked link must not inherit its underline.
+        for marker in ["AFTERLINK", "NEXTLINE"] {
+            let docRun = try XCTUnwrap(doc.range(of: "<w:r>(?:(?!<w:r>).)*?\(marker)", options: .regularExpression), doc)
+            XCTAssertFalse(doc[docRun].contains("<w:u "), "\(marker) is underlined in DOCX: \(doc[docRun])")
+            XCTAssertTrue(content.contains(marker), content)
+            XCTAssertNil(content.range(of: "text:style-name=\"Underline\">[^<]*\(marker)", options: .regularExpression),
+                         "\(marker) is underlined in ODT: \(content)")
+        }
     }
 
     // MARK: - Heading escape for attachment cards
