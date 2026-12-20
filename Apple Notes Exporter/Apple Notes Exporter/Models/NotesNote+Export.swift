@@ -1955,7 +1955,7 @@ enum DOCXStyles {
         <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <w:docDefaults>
         <w:rPrDefault><w:rPr><w:rFonts w:ascii="\(font)" w:hAnsi="\(font)" w:cs="\(font)"/><w:sz w:val="\(body)"/><w:szCs w:val="\(body)"/></w:rPr></w:rPrDefault>
-        <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+        <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="\(configuration.lineSpacing.wordLine)" w:lineRule="auto"/></w:pPr></w:pPrDefault>
         </w:docDefaults>
         <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
         <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="240" w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="\(h1)"/><w:szCs w:val="\(h1)"/></w:rPr></w:style>
@@ -1963,6 +1963,27 @@ enum DOCXStyles {
         <w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:spacing w:before="160" w:after="40"/></w:pPr><w:rPr><w:b/><w:sz w:val="\(h3)"/><w:szCs w:val="\(h3)"/></w:rPr></w:style>
         <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style>
         </w:styles>
+        """
+    }
+
+    /// The w:sectPr that closes w:body: paper size, orientation and margins
+    /// in twips. At the defaults this is exactly what was written before page
+    /// setup existed (Letter, portrait, 1 inch, no w:orient attribute).
+    static func sectionPropertiesXML(for configuration: DOCXConfiguration) -> String {
+        let paper = configuration.pageSize.docxTwips
+        let landscape = configuration.orientation == .landscape
+        let width = landscape ? paper.height : paper.width
+        let height = landscape ? paper.width : paper.height
+        let orient = landscape ? " w:orient=\"landscape\"" : ""
+        let margin = Int((configuration.clampedMarginPoints * 20).rounded())
+        // Header and footer sit inside the margin; 720 (half an inch) as
+        // before, pulled in when the margin itself is narrower.
+        let headerFooter = min(720, margin)
+        return """
+        <w:sectPr>
+        <w:pgSz w:w="\(width)" w:h="\(height)"\(orient)/>
+        <w:pgMar w:top="\(margin)" w:right="\(margin)" w:bottom="\(margin)" w:left="\(margin)" w:header="\(headerFooter)" w:footer="\(headerFooter)" w:gutter="0"/>
+        </w:sectPr>
         """
     }
 }
@@ -1993,10 +2014,7 @@ private struct HTMLToDOCXConverter {
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <w:body>
-        \(wordMLBody)<w:sectPr>
-        <w:pgSz w:w="12240" w:h="15840"/>
-        <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>
-        </w:sectPr>
+        \(wordMLBody)\(DOCXStyles.sectionPropertiesXML(for: configuration))
         </w:body>
         </w:document>
         """
@@ -2520,11 +2538,47 @@ enum ODTStyles {
         return (points(halfPoints: sizes.h1), points(halfPoints: sizes.h2), points(halfPoints: sizes.h3))
     }
 
-    /// The default paragraph style carries the body font and size, so every
-    /// paragraph and span inherits them.
+    /// An ODF length in inches for a value in points: 72 -> "1in", 18 -> "0.25in".
+    static func inches(points: Double) -> String {
+        var text = String(format: "%.4f", points / 72)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text + "in"
+    }
+
+    /// The page layout and the "Standard" master page that uses it, or nil
+    /// at the default page setup. ODT never carried a page layout before, so
+    /// at the defaults the opening app keeps choosing the paper and margins.
+    static func pageLayoutXML(for configuration: DOCXConfiguration) -> (automatic: String, master: String)? {
+        guard !configuration.hasDefaultPageSetup else { return nil }
+        let paper = configuration.pageSize.odfLengths
+        let landscape = configuration.orientation == .landscape
+        let width = landscape ? paper.height : paper.width
+        let height = landscape ? paper.width : paper.height
+        let margin = inches(points: configuration.clampedMarginPoints)
+        let automatic = """
+        <office:automatic-styles>
+        <style:page-layout style:name="PageLayout1"><style:page-layout-properties fo:page-width="\(width)" fo:page-height="\(height)" style:print-orientation="\(landscape ? "landscape" : "portrait")" fo:margin-top="\(margin)" fo:margin-bottom="\(margin)" fo:margin-left="\(margin)" fo:margin-right="\(margin)"/></style:page-layout>
+        </office:automatic-styles>
+        """
+        let master = """
+        <office:master-styles>
+        <style:master-page style:name="Standard" style:page-layout-name="PageLayout1"/>
+        </office:master-styles>
+        """
+        return (automatic, master)
+    }
+
+    /// The default paragraph style carries the body font, size and line
+    /// spacing, so every paragraph and span inherits them.
     static func stylesXML(for configuration: DOCXConfiguration) -> String {
         let font = HTMLToXMLConverter.escapeXML(configuration.fontFamily.wordFontName)
         let size = points(halfPoints: DOCXStyles.bodyHalfPoints(for: configuration))
+        let paragraphProperties = configuration.lineSpacing.odfLineHeight
+            .map { "<style:paragraph-properties fo:line-height=\"\($0)\"/>" } ?? ""
+        // ODF orders these sections: styles, automatic styles, master styles.
+        let pageLayout = pageLayoutXML(for: configuration)
+        let pageSections = pageLayout.map { "\n\($0.automatic)\n\($0.master)" } ?? ""
         return """
         <?xml version="1.0" encoding="UTF-8"?>
         <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2">
@@ -2532,8 +2586,8 @@ enum ODTStyles {
         <style:font-face style:name="\(font)" svg:font-family="&apos;\(font)&apos;"/>
         </office:font-face-decls>
         <office:styles>
-        <style:default-style style:family="paragraph"><style:text-properties style:font-name="\(font)" fo:font-family="&apos;\(font)&apos;" fo:font-size="\(size)"/></style:default-style>
-        </office:styles>
+        <style:default-style style:family="paragraph">\(paragraphProperties)<style:text-properties style:font-name="\(font)" fo:font-family="&apos;\(font)&apos;" fo:font-size="\(size)"/></style:default-style>
+        </office:styles>\(pageSections)
         </office:document-styles>
         """
     }

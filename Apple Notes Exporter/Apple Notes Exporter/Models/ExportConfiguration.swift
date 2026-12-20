@@ -520,14 +520,185 @@ struct RTFConfiguration: ExportConfigurable {
 
 // MARK: - DOCX Configuration
 
-/// Body typography for DOCX output. Written into word/styles.xml, so it
-/// applies to every paragraph that does not set its own font.
+/// Body typography and page setup for DOCX and ODT output. Typography is
+/// written into word/styles.xml (styles.xml for ODT), so it applies to every
+/// paragraph that does not set its own font.
 struct DOCXConfiguration: ExportConfigurable, Equatable {
     var fontFamily: FontFamily
     var fontSizePoints: Double
+    /// Paper size. Letter is what DOCX has always written.
+    var pageSize: PDFConfiguration.PageSize
+    var orientation: PDFVectorConfiguration.Orientation
+    /// One margin on all four sides, in points.
+    var marginPoints: Double
+    var lineSpacing: LineSpacing
 
     /// One range shared by the model clamp, the GUI stepper, the CLI and MCP
-    /// validation. It matches the RTF stepper and covers the usual 9-12pt.
+    /// validation: a quarter inch to two inches. Two inches on both sides
+    /// still leaves text room on A5 in landscape.
+    static let marginRange: ClosedRange<Double> = 18...144
+    static let defaultMarginPoints: Double = 72
+    static let defaultPageSize: PDFConfiguration.PageSize = .letter
+
+    init(fontFamily: FontFamily,
+         fontSizePoints: Double,
+         pageSize: PDFConfiguration.PageSize = DOCXConfiguration.defaultPageSize,
+         orientation: PDFVectorConfiguration.Orientation = .portrait,
+         marginPoints: Double = DOCXConfiguration.defaultMarginPoints,
+         lineSpacing: LineSpacing = .default) {
+        self.fontFamily = fontFamily
+        self.fontSizePoints = fontSizePoints
+        self.pageSize = pageSize
+        self.orientation = orientation
+        self.marginPoints = marginPoints
+        self.lineSpacing = lineSpacing
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case fontFamily, fontSizePoints, pageSize, orientation, marginPoints, lineSpacing
+    }
+
+    /// Every key is optional so settings saved before any of them existed
+    /// still decode, picking up the default for whatever is missing.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = DOCXConfiguration.defaultConfiguration
+        fontFamily = try c.decodeIfPresent(FontFamily.self, forKey: .fontFamily) ?? fallback.fontFamily
+        fontSizePoints = try c.decodeIfPresent(Double.self, forKey: .fontSizePoints) ?? fallback.fontSizePoints
+        pageSize = try c.decodeIfPresent(PDFConfiguration.PageSize.self, forKey: .pageSize) ?? fallback.pageSize
+        orientation = try c.decodeIfPresent(PDFVectorConfiguration.Orientation.self, forKey: .orientation) ?? fallback.orientation
+        marginPoints = try c.decodeIfPresent(Double.self, forKey: .marginPoints) ?? fallback.marginPoints
+        lineSpacing = try c.decodeIfPresent(LineSpacing.self, forKey: .lineSpacing) ?? fallback.lineSpacing
+    }
+
+    /// Line spacing for body paragraphs. `.default` is what the writers have
+    /// always produced: Word's 1.08 (w:line="259") in DOCX and the opening
+    /// app's own default in ODT, which carries no line height.
+    enum LineSpacing: String, Codable, CaseIterable {
+        case `default`
+        case single
+        case oneFifteen = "1.15"
+        case oneAndAHalf = "1.5"
+        case double
+
+        var displayName: String {
+            switch self {
+            case .default:     return "Default (1.08)"
+            case .single:      return "Single"
+            case .oneFifteen:  return "1.15"
+            case .oneAndAHalf: return "1.5"
+            case .double:      return "Double"
+            }
+        }
+
+        /// Token accepted by --docx-line-spacing and docx_line_spacing.
+        var cliToken: String { rawValue }
+
+        /// w:line in 240ths of a line, with w:lineRule="auto".
+        var wordLine: Int {
+            switch self {
+            case .default:     return 259
+            case .single:      return 240
+            case .oneFifteen:  return 276
+            case .oneAndAHalf: return 360
+            case .double:      return 480
+            }
+        }
+
+        /// fo:line-height for the ODT default paragraph style, or nil to
+        /// leave it out as before.
+        var odfLineHeight: String? {
+            switch self {
+            case .default:     return nil
+            case .single:      return "100%"
+            case .oneFifteen:  return "115%"
+            case .oneAndAHalf: return "150%"
+            case .double:      return "200%"
+            }
+        }
+
+        /// Case-insensitive lookup by token, plus the numeric spellings
+        /// "1", "1.0", "1.08" and "2".
+        init?(token: String) {
+            let wanted = token.trimmingCharacters(in: .whitespaces).lowercased()
+            switch wanted {
+            case "1", "1.0":  self = .single; return
+            case "1.08":      self = .default; return
+            case "2", "2.0":  self = .double; return
+            default: break
+            }
+            guard let match = Self.allCases.first(where: { $0.cliToken == wanted }) else { return nil }
+            self = match
+        }
+
+        static var advertisedTokens: String {
+            allCases.map(\.cliToken).joined(separator: ", ")
+        }
+    }
+
+    /// A margin argument in points ("72", "72pt") or with a unit ("1in",
+    /// "2.5cm", "20mm"). Returns points, or nil when it does not parse.
+    static func marginPoints(argument: String) -> Double? {
+        let text = argument.trimmingCharacters(in: .whitespaces).lowercased()
+        let units: [(suffix: String, points: Double)] = [
+            ("pt", 1), ("in", 72), ("cm", 72 / 2.54), ("mm", 72 / 25.4)
+        ]
+        for unit in units where text.hasSuffix(unit.suffix) {
+            let number = text.dropLast(unit.suffix.count).trimmingCharacters(in: .whitespaces)
+            guard let value = Double(number), value.isFinite else { return nil }
+            return value * unit.points
+        }
+        guard let value = Double(text), value.isFinite else { return nil }
+        return value
+    }
+
+    /// Apply the CLI or MCP page setup arguments. Both front ends call this
+    /// so they accept and reject exactly the same values. Returns an error
+    /// message, leaving the configuration untouched, when any is invalid.
+    mutating func apply(pageSize: String?, landscape: Bool?, margin: String?, lineSpacing: String?) -> String? {
+        var updated = self
+        if let pageSize {
+            guard let size = PDFConfiguration.pageSize(argument: pageSize) else {
+                return "Unknown DOCX/ODT page size '\(pageSize)'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."
+            }
+            updated.pageSize = size
+        }
+        if let landscape {
+            updated.orientation = landscape ? .landscape : .portrait
+        }
+        if let margin {
+            guard let points = Self.marginPoints(argument: margin), Self.marginRange.contains(points) else {
+                return "DOCX/ODT margin must be between \(Int(Self.marginRange.lowerBound)) and \(Int(Self.marginRange.upperBound)) points (0.25in to 2in); got '\(margin)'."
+            }
+            updated.marginPoints = points
+        }
+        if let lineSpacing {
+            guard let spacing = LineSpacing(token: lineSpacing) else {
+                return "Unknown DOCX/ODT line spacing '\(lineSpacing)'. Valid values: \(LineSpacing.advertisedTokens)."
+            }
+            updated.lineSpacing = spacing
+        }
+        self = updated
+        return nil
+    }
+
+    /// The margin actually written, kept inside `marginRange`. A non-finite
+    /// value falls back to the default.
+    var clampedMarginPoints: Double {
+        guard marginPoints.isFinite else { return Self.defaultMarginPoints }
+        return min(max(marginPoints, Self.marginRange.lowerBound), Self.marginRange.upperBound)
+    }
+
+    /// True when size, orientation and margin are all the defaults. ODT then
+    /// writes no page layout, exactly as before page setup existed.
+    var hasDefaultPageSetup: Bool {
+        pageSize == Self.defaultPageSize
+            && orientation == .portrait
+            && clampedMarginPoints == Self.defaultMarginPoints
+    }
+
+    /// Font size range, shared the same way as `marginRange`. It matches the
+    /// RTF stepper and covers the usual 9-12pt.
     static let sizeRange: ClosedRange<Double> = 8...72
 
     /// A closed list rather than free text: every name is a font Word and
@@ -617,6 +788,31 @@ struct DOCXConfiguration: ExportConfigurable, Equatable {
 
     static var defaultConfiguration: DOCXConfiguration {
         DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 11)
+    }
+}
+
+extension PDFConfiguration.PageSize {
+    /// Exact paper size in twips (1/20 pt) for w:pgSz, portrait. Not derived
+    /// from `dimensions`, which rounds the metric sizes to whole points.
+    var docxTwips: (width: Int, height: Int) {
+        switch self {
+        case .letter:  return (12240, 15840)
+        case .a4:      return (11906, 16838)
+        case .a5:      return (8391, 11906)
+        case .legal:   return (12240, 20160)
+        case .tabloid: return (15840, 24480)
+        }
+    }
+
+    /// Exact paper size as ODF lengths for fo:page-width/height, portrait.
+    var odfLengths: (width: String, height: String) {
+        switch self {
+        case .letter:  return ("8.5in", "11in")
+        case .a4:      return ("21cm", "29.7cm")
+        case .a5:      return ("14.8cm", "21cm")
+        case .legal:   return ("8.5in", "14in")
+        case .tabloid: return ("11in", "17in")
+        }
     }
 }
 

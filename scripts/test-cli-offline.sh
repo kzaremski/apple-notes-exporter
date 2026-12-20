@@ -144,4 +144,24 @@ for bad in "--docx-font comic-sans" "--docx-font-size 5" "--docx-font-size 100";
 done
 pass "export rejects invalid --docx-font / --docx-font-size"
 
+for flag in docx-page-size docx-landscape docx-margin docx-line-spacing; do
+  "$CLI" export --help 2>&1 | grep -q -- "--$flag" || fail "export --help mentions $flag"
+done
+pass "export --docx page setup help"
+
+# Invalid DOCX/ODT page setup is rejected the same way.
+for bad in "--docx-page-size b9" "--docx-margin 10" "--docx-margin 3in" "--docx-margin wide" "--docx-line-spacing 3"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$CLI" export --output "$TMP/docx-bad" --format odt $bad \
+    --db "$TMP/missing/NoteStore.sqlite" >"$TMP/docx-stdout.txt" 2>"$TMP/docx-stderr.txt"
+  drc=$?
+  set -e
+  if [ "$drc" -ne 2 ]; then
+    fail "export $bad should exit 2 (rc=$drc)"
+  fi
+  grep -qi "docx" "$TMP/docx-stderr.txt" || fail "export $bad should explain the DOCX error"
+done
+pass "export rejects invalid --docx page setup"
+
 echo "✅ Offline CLI checks passed"

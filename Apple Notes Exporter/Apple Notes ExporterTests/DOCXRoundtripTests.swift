@@ -242,6 +242,166 @@ final class DOCXRoundtripTests: XCTestCase {
         _ = modTime
     }
 
+    // MARK: - DOCX/ODT page setup
+
+    /// The end of word/document.xml exactly as it was written before page
+    /// setup became configurable.
+    private static let legacyDocumentTail = """
+    <w:sectPr>
+    <w:pgSz w:w="12240" w:h="15840"/>
+    <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>
+    </w:sectPr>
+    </w:body>
+    </w:document>
+    """
+
+    private static let legacyDocumentHead = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:body>
+
+    """
+
+    /// ODT styles.xml exactly as it was written before page setup existed.
+    private static let legacyODTStylesXML = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2">
+    <office:font-face-decls>
+    <style:font-face style:name="Calibri" svg:font-family="&apos;Calibri&apos;"/>
+    </office:font-face-decls>
+    <office:styles>
+    <style:default-style style:family="paragraph"><style:text-properties style:font-name="Calibri" fo:font-family="&apos;Calibri&apos;" fo:font-size="11pt"/></style:default-style>
+    </office:styles>
+    </office:document-styles>
+    """
+
+    private func pageSetup(_ size: PDFConfiguration.PageSize = .letter,
+                           landscape: Bool = false,
+                           margin: Double = 72,
+                           spacing: DOCXConfiguration.LineSpacing = .default) -> DOCXConfiguration {
+        DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 11, pageSize: size,
+                          orientation: landscape ? .landscape : .portrait,
+                          marginPoints: margin, lineSpacing: spacing)
+    }
+
+    func test_docx_default_pageSetup_matchesTheLegacyDocument() throws {
+        let note = sampleNote(html: "<p>Hi.</p>")
+        for data in [note.toDOCX(), note.toDOCX(configuration: .defaultConfiguration), note.toDOCX(configuration: pageSetup())] {
+            let document = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/document.xml")), encoding: .utf8) ?? ""
+            XCTAssertTrue(document.hasPrefix(Self.legacyDocumentHead), document)
+            XCTAssertTrue(document.hasSuffix(Self.legacyDocumentTail), document)
+            XCTAssertEqual(document.components(separatedBy: "<w:sectPr>").count, 2, "exactly one sectPr")
+            let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/styles.xml")), encoding: .utf8)
+            XCTAssertEqual(styles, Self.legacyStylesXML)
+        }
+    }
+
+    func test_docx_pageSize_orientation_and_margin_inTwips() {
+        let a4 = DOCXStyles.sectionPropertiesXML(for: pageSetup(.a4))
+        XCTAssertTrue(a4.contains(#"<w:pgSz w:w="11906" w:h="16838"/>"#), a4)
+
+        let landscape = DOCXStyles.sectionPropertiesXML(for: pageSetup(.letter, landscape: true))
+        XCTAssertTrue(landscape.contains(#"<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>"#), landscape)
+
+        let legal = DOCXStyles.sectionPropertiesXML(for: pageSetup(.legal, margin: 36))
+        XCTAssertTrue(legal.contains(#"<w:pgSz w:w="12240" w:h="20160"/>"#), legal)
+        XCTAssertTrue(legal.contains(#"<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="720" w:footer="720" w:gutter="0"/>"#), legal)
+
+        // A margin narrower than half an inch pulls the header and footer in.
+        let narrow = DOCXStyles.sectionPropertiesXML(for: pageSetup(margin: 18))
+        XCTAssertTrue(narrow.contains(#"w:top="360" w:right="360" w:bottom="360" w:left="360" w:header="360" w:footer="360""#), narrow)
+
+        // Out-of-range margins are clamped rather than written as given.
+        let huge = DOCXStyles.sectionPropertiesXML(for: pageSetup(margin: 1000))
+        XCTAssertTrue(huge.contains(#"w:top="2880""#), huge)
+        let nan = DOCXStyles.sectionPropertiesXML(for: pageSetup(margin: .nan))
+        XCTAssertTrue(nan.contains(#"w:top="1440""#), nan)
+
+        for size in PDFConfiguration.PageSize.allCases {
+            let xml = DOCXStyles.sectionPropertiesXML(for: pageSetup(size, landscape: true))
+            let twips = size.docxTwips
+            XCTAssertTrue(xml.contains(#"<w:pgSz w:w="\#(twips.height)" w:h="\#(twips.width)" w:orient="landscape"/>"#), xml)
+        }
+    }
+
+    func test_docx_lineSpacing_inDocDefaults() {
+        let expected: [(DOCXConfiguration.LineSpacing, Int)] = [
+            (.default, 259), (.single, 240), (.oneFifteen, 276), (.oneAndAHalf, 360), (.double, 480)
+        ]
+        for (spacing, line) in expected {
+            let styles = DOCXStyles.stylesXML(for: pageSetup(spacing: spacing))
+            XCTAssertTrue(styles.contains(#"<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="\#(line)" w:lineRule="auto"/></w:pPr></w:pPrDefault>"#), styles)
+        }
+    }
+
+    func test_docx_customPageSetup_throughTheWriter() throws {
+        let note = sampleNote(html: "<h1>Title</h1><p>Body</p>")
+        let data = note.toDOCX(configuration: pageSetup(.a5, landscape: true, margin: 54, spacing: .double))
+        let document = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/document.xml")), encoding: .utf8) ?? ""
+        // sectPr is the last child of w:body.
+        XCTAssertTrue(document.hasSuffix("""
+        <w:sectPr>
+        <w:pgSz w:w="11906" w:h="8391" w:orient="landscape"/>
+        <w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="720" w:footer="720" w:gutter="0"/>
+        </w:sectPr>
+        </w:body>
+        </w:document>
+        """), document)
+        XCTAssertTrue(document.contains("Title"))
+        let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "word/styles.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(styles.contains(#"w:line="480""#))
+    }
+
+    func test_odt_default_pageSetup_matchesTheLegacyStyles() throws {
+        XCTAssertEqual(ODTStyles.stylesXML(for: .defaultConfiguration), Self.legacyODTStylesXML)
+        let note = sampleNote(html: "<p>Hi.</p>")
+        for data in [note.toODT(), note.toODT(configuration: pageSetup())] {
+            let styles = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8)
+            XCTAssertEqual(styles, Self.legacyODTStylesXML)
+        }
+    }
+
+    func test_odt_pageLayout_andMasterPage() throws {
+        let styles = ODTStyles.stylesXML(for: pageSetup(.a4, landscape: true, margin: 54))
+        XCTAssertTrue(styles.contains(#"<style:page-layout style:name="PageLayout1"><style:page-layout-properties fo:page-width="29.7cm" fo:page-height="21cm" style:print-orientation="landscape" fo:margin-top="0.75in" fo:margin-bottom="0.75in" fo:margin-left="0.75in" fo:margin-right="0.75in"/></style:page-layout>"#), styles)
+        XCTAssertTrue(styles.contains(#"<style:master-page style:name="Standard" style:page-layout-name="PageLayout1"/>"#), styles)
+        // ODF order: office:styles, then automatic styles, then master styles.
+        let stylesEnd = try XCTUnwrap(styles.range(of: "</office:styles>"))
+        let automatic = try XCTUnwrap(styles.range(of: "<office:automatic-styles>"))
+        let master = try XCTUnwrap(styles.range(of: "<office:master-styles>"))
+        XCTAssertLessThan(stylesEnd.lowerBound, automatic.lowerBound)
+        XCTAssertLessThan(automatic.lowerBound, master.lowerBound)
+        XCTAssertTrue(styles.hasSuffix("</office:master-styles>\n</office:document-styles>"), styles)
+        // Parses as XML.
+        XCTAssertNoThrow(try XMLDocument(xmlString: styles, options: []))
+
+        // Any one change from the defaults writes the whole page layout.
+        let letterMargin = ODTStyles.stylesXML(for: pageSetup(margin: 36))
+        XCTAssertTrue(letterMargin.contains(#"fo:page-width="8.5in" fo:page-height="11in" style:print-orientation="portrait" fo:margin-top="0.5in""#), letterMargin)
+        let a5 = ODTStyles.stylesXML(for: pageSetup(.a5))
+        XCTAssertTrue(a5.contains(#"fo:page-width="14.8cm" fo:page-height="21cm""#), a5)
+        XCTAssertTrue(a5.contains(#"fo:margin-top="1in""#), a5)
+        XCTAssertEqual(ODTStyles.inches(points: 18), "0.25in")
+        XCTAssertEqual(ODTStyles.inches(points: 100), "1.3889in")
+    }
+
+    func test_odt_lineSpacing_onTheDefaultParagraphStyle() throws {
+        let styles = ODTStyles.stylesXML(for: pageSetup(spacing: .oneFifteen))
+        XCTAssertTrue(styles.contains(#"<style:default-style style:family="paragraph"><style:paragraph-properties fo:line-height="115%"/><style:text-properties"#), styles)
+        // Line spacing alone does not add a page layout.
+        XCTAssertFalse(styles.contains("page-layout"), styles)
+        XCTAssertNoThrow(try XMLDocument(xmlString: styles, options: []))
+        XCTAssertEqual(DOCXConfiguration.LineSpacing.single.odfLineHeight, "100%")
+        XCTAssertEqual(DOCXConfiguration.LineSpacing.oneAndAHalf.odfLineHeight, "150%")
+        XCTAssertEqual(DOCXConfiguration.LineSpacing.double.odfLineHeight, "200%")
+        XCTAssertNil(DOCXConfiguration.LineSpacing.default.odfLineHeight)
+
+        let data = sampleNote(html: "<p>Hi.</p>").toODT(configuration: pageSetup(.legal, spacing: .double))
+        let packaged = String(data: try XCTUnwrap(readZIPEntry(data, named: "styles.xml")), encoding: .utf8) ?? ""
+        XCTAssertTrue(packaged.contains(#"fo:line-height="200%""#), packaged)
+        XCTAssertTrue(packaged.contains(#"fo:page-height="14in""#), packaged)
+    }
+
     // MARK: - ODT
 
     func test_odt_no_bare_text_outside_paragraphs() throws {

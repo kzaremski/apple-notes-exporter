@@ -150,6 +150,20 @@ struct ExportCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Body font size in points for docx and odt, 8 to 72; headings scale with it. Default: 11.")
     var docxFontSize: Double?
 
+    // DOCX/ODT page setup. Separate from --page-size/--landscape, which keep
+    // meaning pdf and pdf-vector only.
+    @Option(name: .long, help: "Page size for docx and odt: \(PDFConfiguration.advertisedPageSizes). Default: letter.")
+    var docxPageSize: String?
+
+    @Flag(name: .long, help: "Lay docx and odt pages out on their side.")
+    var docxLandscape: Bool = false
+
+    @Option(name: .long, help: "Page margin on all sides for docx and odt, in points or with a unit (1in, 2.5cm, 20mm), 0.25in to 2in. Default: 1in.")
+    var docxMargin: String?
+
+    @Option(name: .long, help: "Line spacing for docx and odt: \(DOCXConfiguration.LineSpacing.advertisedTokens). Default: default (Word's 1.08; odt leaves it to the opening app).")
+    var docxLineSpacing: String?
+
     @Option(name: .long, help: "How pdf-vector splits a canvas across pages: \(PDFVectorConfiguration.SplitToken.advertisedTokens). fit-page (the default) fills each sheet; the ipad ones put one iPad screen of canvas on each page.")
     var split: String?
 
@@ -296,7 +310,11 @@ struct ExportCommand: AsyncParsableCommand {
             configs.pdfVector.apply(token)
         }
 
-        if let message = configs.docx.apply(font: docxFont, size: docxFontSize) {
+        if let message = configs.docx.apply(font: docxFont, size: docxFontSize)
+            ?? configs.docx.apply(pageSize: docxPageSize,
+                                  landscape: docxLandscape ? true : nil,
+                                  margin: docxMargin,
+                                  lineSpacing: docxLineSpacing) {
             CLIOutput.writeError(.incompatibleOptions(message))
             throw ExitCode(2)
         }

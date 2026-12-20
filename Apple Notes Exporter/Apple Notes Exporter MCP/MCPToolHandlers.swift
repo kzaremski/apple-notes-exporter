@@ -169,6 +169,24 @@ enum MCPToolHandlers {
                         "minimum": .double(DOCXConfiguration.sizeRange.lowerBound),
                         "maximum": .double(DOCXConfiguration.sizeRange.upperBound)
                     ]),
+                    "docx_page_size": .object([
+                        "type": .string("string"),
+                        "description": .string("Page size for docx and odt output (default: letter). Unknown values are rejected."),
+                        "enum": .array(PDFConfiguration.PageSize.allCases.map { .string($0.rawValue.lowercased()) })
+                    ]),
+                    "docx_landscape": .object(["type": .string("boolean"),
+                        "description": .string("Lay docx and odt pages out on their side (default: false).")]),
+                    "docx_margin": .object([
+                        "type": .string("number"),
+                        "description": .string("Page margin on all sides for docx and odt output, in points (default: 72, one inch). A string with a unit such as \"1in\", \"2.5cm\" or \"20mm\" is also accepted."),
+                        "minimum": .double(DOCXConfiguration.marginRange.lowerBound),
+                        "maximum": .double(DOCXConfiguration.marginRange.upperBound)
+                    ]),
+                    "docx_line_spacing": .object([
+                        "type": .string("string"),
+                        "description": .string("Line spacing for docx and odt output (default: \"default\", Word's 1.08; odt leaves it to the opening app)."),
+                        "enum": .array(DOCXConfiguration.LineSpacing.allCases.map { .string($0.cliToken) })
+                    ]),
                     "date_format": .object([
                         "type": .string("string"),
                         "description": .string("Date format for the filename prefix. Only used with add_date_prefix."),
@@ -465,6 +483,9 @@ enum MCPToolHandlers {
             return errorText("'docx_font_size' must be a number.")
         }
         if let message = docxConfig.apply(font: docxFontArg?.stringValue, size: docxSize) {
+            return errorText(message)
+        }
+        if let message = applyDOCXPageSetup(args, to: &docxConfig) {
             return errorText(message)
         }
 
@@ -797,6 +818,39 @@ enum MCPToolHandlers {
 
     private static func errorText(_ message: String) -> CallTool.Result {
         CallTool.Result(content: [.text(message)], isError: true)
+    }
+
+    /// Check the JSON types of the docx page setup arguments, then hand the
+    /// values to the same `DOCXConfiguration.apply` the CLI uses, so both
+    /// accept and reject the same values. Returns an error message or nil.
+    private static func applyDOCXPageSetup(_ args: [String: Value], to config: inout DOCXConfiguration) -> String? {
+        let pageSizeArg = args["docx_page_size"]
+        if let pageSizeArg, pageSizeArg.stringValue == nil {
+            return "'docx_page_size' must be a string. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."
+        }
+        let landscapeArg = args["docx_landscape"]
+        if let landscapeArg, landscapeArg.boolValue == nil {
+            return "'docx_landscape' must be a boolean."
+        }
+        // A number is points; a string may carry a unit ("1in", "2.5cm").
+        var margin: String?
+        if let marginArg = args["docx_margin"] {
+            if let text = marginArg.stringValue {
+                margin = text
+            } else if let number = marginArg.doubleValue ?? marginArg.intValue.map(Double.init) {
+                margin = String(number)
+            } else {
+                return "'docx_margin' must be a number of points or a string such as \"1in\"."
+            }
+        }
+        let lineSpacingArg = args["docx_line_spacing"]
+        if let lineSpacingArg, lineSpacingArg.stringValue == nil {
+            return "'docx_line_spacing' must be a string. Valid values: \(DOCXConfiguration.LineSpacing.advertisedTokens)."
+        }
+        return config.apply(pageSize: pageSizeArg?.stringValue,
+                            landscape: landscapeArg?.boolValue,
+                            margin: margin,
+                            lineSpacing: lineSpacingArg?.stringValue)
     }
 
     private static func parseDate(_ string: String) -> Date? {
