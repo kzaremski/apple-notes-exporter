@@ -192,7 +192,7 @@ if [ -x "$MCP" ]; then
     echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
     echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
     id=10
-    for args in '"page_size":"b9"' '"split":"ipad-12"' '"page_size":"legal","split":"half"' '"landscape":"yes"' '"page_size":5' '"split":true'; do
+    for args in '"page_size":"b9"' '"split":"ipad-12"' '"page_size":"legal","split":"half"' '"landscape":"yes"' '"page_size":5' '"split":true' '"docx_margin":200' '"docx_margin":true' '"docx_margin":"9in"'; do
       echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"export_notes\",\"arguments\":{\"output\":\"$mcp_out\",\"format\":\"pdf-vector\",$args}}}"
       id=$((id + 1))
     done
@@ -209,6 +209,7 @@ for line in open(sys.argv[1]):
 props = [t for t in responses[2]["tools"] if t["name"] == "export_notes"][0]["inputSchema"]["properties"]
 assert props["page_size"]["enum"] == ["letter", "a4", "a5", "legal", "tabloid"], props["page_size"]
 assert props["landscape"]["type"] == "boolean", props["landscape"]
+assert props["docx_margin"]["type"] == ["number", "string"], props["docx_margin"]
 assert props["split"]["enum"] == ["fit-page", "ipad-11-portrait", "ipad-11-landscape",
                                   "ipad-13-portrait", "ipad-13-landscape"], props["split"]
 splits = "Valid splits: fit-page, ipad-11-portrait, ipad-11-landscape, ipad-13-portrait, ipad-13-landscape."
@@ -220,6 +221,10 @@ expected = {
     13: "'landscape' must be a boolean.",
     14: "'page_size' must be a string. " + sizes,
     15: "'split' must be a string. " + splits,
+    # A JSON number is quoted the way the CLI quotes --docx-margin 200.
+    16: "DOCX/ODT margin must be between 18 and 144 points (0.25in to 2in); got '200'.",
+    17: "'docx_margin' must be a number of points or a string such as \"1in\".",
+    18: "DOCX/ODT margin must be between 18 and 144 points (0.25in to 2in); got '9in'.",
 }
 for call_id, text in expected.items():
     result = responses[call_id]
@@ -227,7 +232,7 @@ for call_id, text in expected.items():
     assert result["content"][0]["text"] == text, (call_id, result["content"][0]["text"])
 PY
   [ ! -e "$mcp_out" ] || fail "MCP created the output directory for a rejected call"
-  pass "MCP page_size / landscape / split schema and rejection"
+  pass "MCP page_size / landscape / split / docx_margin schema and rejection"
 else
   fail "MCP not found at $MCP"
 fi

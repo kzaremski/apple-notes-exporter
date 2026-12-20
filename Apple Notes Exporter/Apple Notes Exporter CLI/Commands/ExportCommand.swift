@@ -289,13 +289,17 @@ struct ExportCommand: AsyncParsableCommand {
             )
         }
 
-        // Page setup, validated by the same functions the MCP server uses.
-        if let message = configs.applyPDFPageSetup(pageSize: pageSize, landscape: landscape, split: split)
-            ?? configs.docx.apply(font: docxFont, size: docxFontSize)
-            ?? configs.docx.apply(pageSize: docxPageSize,
-                                  landscape: docxLandscape ? true : nil,
-                                  margin: docxMargin,
-                                  lineSpacing: docxLineSpacing) {
+        // Page setup, validated by the same function the MCP server uses.
+        if let message = configs.applyPageSetup(ExportPageSetupArguments(
+            pageSize: pageSize,
+            landscape: landscape,
+            split: split,
+            docxFont: docxFont,
+            docxFontSize: docxFontSize,
+            docxPageSize: docxPageSize,
+            docxLandscape: docxLandscape ? true : nil,
+            docxMargin: docxMargin,
+            docxLineSpacing: docxLineSpacing)) {
             CLIOutput.writeError(.incompatibleOptions(message))
             throw ExitCode(2)
         }

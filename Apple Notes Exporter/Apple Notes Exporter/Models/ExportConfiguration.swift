@@ -657,6 +657,16 @@ struct DOCXConfiguration: ExportConfigurable, Equatable {
         return value
     }
 
+    /// A margin given as a JSON number (MCP) in the form the CLI's
+    /// --docx-margin takes, so error messages quote it the same way: 200
+    /// becomes "200", not "200.0".
+    static func marginArgument(points: Double) -> String {
+        if points.isFinite, points.rounded() == points, abs(points) < 1e15 {
+            return String(Int(points))
+        }
+        return String(points)
+    }
+
     /// Apply the CLI or MCP page setup arguments. Both front ends call this
     /// so they accept and reject exactly the same values. Returns an error
     /// message, leaving the configuration untouched, when any is invalid.
@@ -964,6 +974,26 @@ struct ExportConfigurations: Codable {
         return nil
     }
 
+    /// Apply every page setup and DOCX typography argument the CLI and the
+    /// MCP export_notes tool take, in one place so both front ends map and
+    /// validate them identically. Returns the first error message, leaving
+    /// the configuration untouched, or nil once everything is applied.
+    mutating func applyPageSetup(_ arguments: ExportPageSetupArguments) -> String? {
+        var updated = self
+        if let message = updated.applyPDFPageSetup(pageSize: arguments.pageSize,
+                                                   landscape: arguments.landscape,
+                                                   split: arguments.split)
+            ?? updated.docx.apply(font: arguments.docxFont, size: arguments.docxFontSize)
+            ?? updated.docx.apply(pageSize: arguments.docxPageSize,
+                                  landscape: arguments.docxLandscape,
+                                  margin: arguments.docxMargin,
+                                  lineSpacing: arguments.docxLineSpacing) {
+            return message
+        }
+        self = updated
+        return nil
+    }
+
     static var `default`: ExportConfigurations {
         ExportConfigurations(
             html: .defaultConfiguration,
@@ -1078,4 +1108,21 @@ struct ExportConfigurations: Codable {
         // contradict the destination.
         try c.encode(destination, forKey: .destination)
     }
+}
+
+/// The page setup and DOCX typography arguments of one export, as the CLI
+/// flags or the MCP export_notes arguments give them. nil means not given.
+struct ExportPageSetupArguments: Equatable {
+    /// --page-size / page_size, for pdf and pdf-vector.
+    var pageSize: String?
+    /// --landscape / landscape, for pdf-vector.
+    var landscape: Bool?
+    /// --split / split, for pdf-vector.
+    var split: String?
+    var docxFont: String?
+    var docxFontSize: Double?
+    var docxPageSize: String?
+    var docxLandscape: Bool?
+    var docxMargin: String?
+    var docxLineSpacing: String?
 }

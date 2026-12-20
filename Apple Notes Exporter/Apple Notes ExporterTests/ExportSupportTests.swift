@@ -1702,6 +1702,74 @@ final class ExportSupportTests: XCTestCase {
         }
     }
 
+    // MARK: - Shared page setup arguments (CLI flags and MCP export_notes)
+
+    /// The CLI and the MCP export_notes handler both build an
+    /// ExportPageSetupArguments and hand it to applyPageSetup. Every field
+    /// has to land in the settings the engine reads.
+    func test_applyPageSetup_mapsEveryArgument() {
+        var configs = ExportConfigurations.default
+        XCTAssertNil(configs.applyPageSetup(ExportPageSetupArguments(
+            pageSize: "legal", landscape: true, split: "ipad-11-landscape",
+            docxFont: "georgia", docxFontSize: 13, docxPageSize: "a4",
+            docxLandscape: true, docxMargin: "1in", docxLineSpacing: "1.5")))
+        XCTAssertEqual(configs.pdf.pageSize, .legal)
+        XCTAssertEqual(configs.pdfVector.pageSize, .legal)
+        XCTAssertEqual(configs.pdfVector.orientation, .landscape)
+        XCTAssertEqual(configs.pdfVector.splitMode, .iPadScreen)
+        XCTAssertEqual(configs.pdfVector.iPadModel, .elevenInch)
+        XCTAssertEqual(configs.pdfVector.iPadOrientation, .landscape)
+        XCTAssertEqual(configs.docx.fontFamily, .georgia)
+        XCTAssertEqual(configs.docx.fontSizePoints, 13)
+        XCTAssertEqual(configs.docx.pageSize, .a4)
+        XCTAssertEqual(configs.docx.orientation, .landscape)
+        XCTAssertEqual(configs.docx.marginPoints, 72)
+        XCTAssertEqual(configs.docx.lineSpacing, .oneAndAHalf)
+
+        // The docx page setup stays separate from the PDF one.
+        var pdfOnly = ExportConfigurations.default
+        XCTAssertNil(pdfOnly.applyPageSetup(ExportPageSetupArguments(pageSize: "tabloid", landscape: true)))
+        XCTAssertEqual(pdfOnly.docx, ExportConfigurations.default.docx)
+
+        // No arguments change nothing.
+        var untouched = ExportConfigurations.default
+        XCTAssertNil(untouched.applyPageSetup(ExportPageSetupArguments()))
+        XCTAssertEqual(try encoded(untouched), try encoded(ExportConfigurations.default))
+    }
+
+    func test_applyPageSetup_rejectsAnyInvalidArgumentAtomically() throws {
+        let before = try encoded(ExportConfigurations.default)
+        let valid = ExportPageSetupArguments(
+            pageSize: "a5", landscape: true, split: "fit-page",
+            docxFont: "arial", docxFontSize: 12, docxPageSize: "legal",
+            docxLandscape: true, docxMargin: "36", docxLineSpacing: "double")
+        var bad: [(ExportPageSetupArguments, String)] = []
+        var a = valid; a.split = "half"
+        bad.append((a, "Unknown split 'half'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."))
+        a = valid; a.docxFont = "comic"
+        bad.append((a, "Unknown DOCX/ODT font 'comic'. Valid fonts: \(DOCXConfiguration.FontFamily.advertisedTokens)."))
+        a = valid; a.docxMargin = "200"
+        bad.append((a, "DOCX/ODT margin must be between 18 and 144 points (0.25in to 2in); got '200'."))
+        a = valid; a.docxLineSpacing = "3"
+        bad.append((a, "Unknown DOCX/ODT line spacing '3'. Valid values: \(DOCXConfiguration.LineSpacing.advertisedTokens)."))
+        for (arguments, expected) in bad {
+            var configs = ExportConfigurations.default
+            XCTAssertEqual(configs.applyPageSetup(arguments), expected)
+            XCTAssertEqual(try encoded(configs), before, "configuration must be untouched on error")
+        }
+    }
+
+    /// The MCP takes docx_margin as a JSON number and passes it on as the
+    /// CLI's text, so a rejection quotes 200, not 200.0, as the CLI does.
+    func test_marginArgument_formatsWholeNumbersLikeTheCLI() {
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 200), "200")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 72), "72")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 54.5), "54.5")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: -3), "-3")
+        XCTAssertEqual(DOCXConfiguration.marginArgument(points: 1e300), String(1e300), "must not trap converting to Int")
+        XCTAssertEqual(DOCXConfiguration.marginPoints(argument: DOCXConfiguration.marginArgument(points: 54.5)), 54.5)
+    }
+
     private func encoded<T: Encodable>(_ value: T) throws -> String {
         String(data: try JSONEncoder().encode(value), encoding: .utf8) ?? "{}"
     }
