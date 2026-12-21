@@ -1,6 +1,54 @@
-<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Apple Notes Exporter</title>
+        <item>
+            <title>2.2.0</title>
+            <pubDate>Sun, 20 Dec 2026 23:19:57 -0700</pubDate>
+            <link>https://github.com/kzaremski/apple-notes-exporter/releases</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/kzaremski/apple-notes-exporter/releases</sparkle:fullReleaseNotesLink>
+            <sparkle:version>2.2.0</sparkle:version>
+            <sparkle:shortVersionString>2.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<h2>Apple Notes Exporter 2.2</h2>
+
+<h3>Before you update</h3>
+<ul>
+  <li><strong>Automatic updates.</strong> 2.2 adds an updater (Sparkle). Once a day at most, and only if you allow it, the app downloads a small file from the project's GitHub Pages site to see whether a newer version exists. Nothing about your notes is sent. You can turn this off under Apple Notes Exporter &gt; Automatically Check for Updates, or check by hand with Check for Updates. Updating from 2.1 to 2.2 is a manual download, once.</li>
+  <li><strong>Recently Deleted and hidden folders are left out by default.</strong> Notes in Recently Deleted, and folders that Apple Notes itself hides, no longer appear or export unless you turn on Include Recently Deleted. On the first incremental sync after updating, files previously exported from those folders are removed from the export folder.</li>
+  <li><strong>reStructuredText and AsciiDoc are removed.</strong> Scripts that use <code>-f rst</code> or <code>-f adoc</code> need another format.</li>
+  <li><strong>The MCP server checks folder filters.</strong> A folder it does not recognize is now an error; before, it exported the whole library.</li>
+</ul>
+
+<h3>New</h3>
+<ul>
+  <li><strong>Anytype</strong> export format.</li>
+  <li><strong>Vector PDF</strong> for handwritten notes: Apple Pencil drawings redrawn as sharp vector art. It keeps only the handwriting; use PDF for everything else.</li>
+  <li><strong>Text colors</strong> in HTML, PDF, DOCX, ODT and RTF.</li>
+  <li><strong>DOCX and ODT options:</strong> body font and size, page size, orientation, margins and line spacing.</li>
+  <li><strong>Export progress tree</strong> showing every note as it exports. Right-click a note to show it in Finder, open it, retry it if it failed, or copy its details; right-click anywhere for Show Only Problems. File &gt; Show Last Export brings the finished export back.</li>
+  <li><strong>Better time estimate</strong> that accounts for notes with many or large attachments, also on the command line.</li>
+  <li>The app remembers the format, its options, the destination and the selected notes between launches.</li>
+  <li>Shortcuts can use the format options saved in the app.</li>
+  <li>The default paper size follows your region: Letter in North America and a few other regions, A4 elsewhere.</li>
+</ul>
+
+<h3>Fixed</h3>
+<ul>
+  <li>Hundreds of empty notes titled "2001-01-01" in exports (#45).</li>
+  <li>Hidden and deleted folders appearing in the account picker and exports (#56).</li>
+  <li>Incremental sync from the app missed deleted and renamed notes and reported everything up to date (#49).</li>
+  <li>Incremental sync now notices a change of format and re-exports in the new one, and never overwrites files it did not create.</li>
+  <li>Notes whose titles differ only in capitalization overwriting each other (#52).</li>
+  <li>Links in DOCX and ODT exports are real hyperlinks again.</li>
+  <li>ZIP exports kept file dates an hour off during daylight saving time.</li>
+  <li>Temporary copies of the Notes database left behind after each run.</li>
+  <li>Faster exports of notes with attachments.</li>
+</ul>
+
+<p>Thanks to MuhannadYT (Vector PDF), vzd3v (faster attachment export) and camilledamore (filename case fix) for their contributions.</p>
+]]></description>
+            <enclosure url="https://github.com/kzaremski/apple-notes-exporter/releases/download/v2.2.0/AppleNotesExporter_v2.2.0.zip" length="14202214" type="application/octet-stream" sparkle:edSignature="gM9L9GhDmDK4S+lqL5lt6tcZstH0C0xM+2Qhfarc4EShDztzgwBivBSH6l6STgnM54rVYbANnnyNKhldegmjDw=="/>
+        </item>
     </channel>
 </rss>
