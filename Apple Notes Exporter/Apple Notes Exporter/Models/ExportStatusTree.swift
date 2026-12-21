@@ -26,7 +26,7 @@ import Combine
 /// Where one note stands in the current export.
 ///
 /// A note only ever moves forward through these, so a late report cannot undo
-/// a final outcome: a note that was cancelled stays cancelled even if its task
+/// a final outcome: a note that was canceled stays canceled even if its task
 /// then throws on the way out.
 enum ExportItemStatus: Int, CaseIterable {
     case pending
@@ -49,7 +49,7 @@ enum ExportItemStatus: Int, CaseIterable {
     }
 
     /// What the tree's Show Only Problems keeps: notes that failed, were
-    /// cancelled or finished with warnings.
+    /// canceled or finished with warnings.
     var isProblem: Bool { self == .failed || self == .warning || self == .cancelled }
 
     fileprivate var rank: Int {
@@ -276,7 +276,7 @@ final class ExportStatusTree: ObservableObject {
     /// is one, otherwise the nearest folder on disk at or above where the item
     /// would have gone, up to the output root. A failed note has no file, so
     /// it falls back to its folder. An archive or Single File run without
-    /// its artifact (cancelled, failed, or moved since) falls back to the
+    /// its artifact (canceled, failed, or moved since) falls back to the
     /// folder the artifact goes in. Nil when none of those exist.
     func finderURL(for id: String) -> URL? {
         if let url = revealURL(for: id) { return url }
@@ -310,7 +310,7 @@ final class ExportStatusTree: ObservableObject {
         return [id] + node.childIds.flatMap { containerIds(under: $0) }
     }
 
-    /// The notes at or under an item that failed or were cancelled, in tree
+    /// The notes at or under an item that failed or were canceled, in tree
     /// order: what a retry of that item exports again.
     func retryableNoteIds(under id: String) -> [String] {
         guard let node = nodes[id] else { return [] }
@@ -337,8 +337,8 @@ final class ExportStatusTree: ObservableObject {
         }
         if retryableNoteIds(under: id).isEmpty {
             return nodes[id]?.kind == .note
-                ? "Only failed or cancelled notes can be retried"
-                : "Nothing in here failed or was cancelled"
+                ? "Only failed or canceled notes can be retried"
+                : "Nothing in here failed or was canceled"
         }
         return nil
     }
@@ -358,7 +358,7 @@ final class ExportStatusTree: ObservableObject {
         rootIds.reduce(ExportStatusCounts()) { $0.adding(counts(for: $1)) }
     }
 
-    /// True when the item, or anything under it, failed, was cancelled or
+    /// True when the item, or anything under it, failed, was canceled or
     /// has warnings. Goes by status, so a note still exporting is not a
     /// problem yet even if a warning was already logged for it.
     func hasProblems(_ id: String) -> Bool {
@@ -506,7 +506,7 @@ final class ExportStatusTree: ObservableObject {
     // MARK: - Updating Notes
 
     /// Move a note to a new status. Backward moves are ignored, which is what
-    /// keeps a cancelled note from turning red when its task throws on the
+    /// keeps a canceled note from turning red when its task throws on the
     /// way out. A note that would succeed becomes a warning instead when it
     /// had a failed attachment or a warning message.
     func setStatus(_ noteId: String, _ newStatus: ExportItemStatus) {
@@ -592,7 +592,7 @@ final class ExportStatusTree: ObservableObject {
         markDirty()
     }
 
-    /// Put failed or cancelled notes back to waiting for a retry, the one
+    /// Put failed or canceled notes back to waiting for a retry, the one
     /// backward move a note can make. Their messages, attachment failures,
     /// warnings and recorded paths go with the old attempt, so the row shows
     /// the retry alone; the flat log keeps both. The run is running again
@@ -631,7 +631,7 @@ final class ExportStatusTree: ObservableObject {
     }
 
     /// The run threw. Rendered-but-unwritten notes failed with it; notes that
-    /// never got going were not attempted, so they read as cancelled.
+    /// never got going were not attempted, so they read as canceled.
     func finishFailed(_ message: String) {
         resolveProcessed(as: .failed)
         markRemaining(as: .cancelled)
@@ -651,7 +651,7 @@ final class ExportStatusTree: ObservableObject {
     /// The status a note's task ends in when it throws. A CancellationError
     /// is a cancellation. After the user asked to cancel, an error whose
     /// domain and code say "cancelled" (an interrupted WebKit or URL load, a
-    /// cancelled Cocoa operation) is one too. Any other error is a real
+    /// canceled Cocoa operation) is one too. Any other error is a real
     /// failure of the note, even when it lands just after a cancel request,
     /// so the tree, the log and the failure count agree on it.
     nonisolated static func terminalStatus(for error: Error, cancelRequested: Bool) -> ExportItemStatus {

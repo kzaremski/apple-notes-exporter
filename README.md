@@ -335,11 +335,11 @@ Make sure that you have "App Store and Identified Developers" set as your app in
 
 **As of Version 0.4 Build 5, we are distributing a notarized executable.** *For older versions, go to the "Privacy & Security" pane of System Settings and click "Open Anyway" under the "Security" section towards the bottom of the pane. See Apple's article https://support.apple.com/en-us/HT202491 if you need more help or a better explanation on how to make an exception for the app to run.*
 
-## Acknowledgements
+## Acknowledgments
 
 This project benefited from the groundwork and research done by [threeplanetssoftware](https://github.com/threeplanetssoftware) on Apple Notes protobuf formats and database parsing in their [apple_cloud_notes_parser](https://github.com/threeplanetssoftware/apple_cloud_notes_parser) project. Their work was instrumental in understanding the Apple Notes database structure, enabling the transition from AppleScript-based export to the more efficient database-driven approach used in version 1.0.
 
-Apple Notes Exporter builds on a number of open source Swift packages, including SwiftProtobuf, swift-html-to-pdf, FullDiskAccess, swift-argument-parser, and the Model Context Protocol Swift SDK. Their licences are bundled with the app and shown under **Acknowledgements** in the licence screen.
+Apple Notes Exporter builds on a number of open source Swift packages, including SwiftProtobuf, swift-html-to-pdf, FullDiskAccess, swift-argument-parser, and the Model Context Protocol Swift SDK. Their licenses are bundled with the app and shown under **Acknowledgments** in the license screen.
 
 Thanks to everyone who has contributed to this project:
 
@@ -349,7 +349,7 @@ Thanks to everyone who has contributed to this project:
 * [Vaughan Risher (@vrisher)](https://github.com/vrisher) - Preserved image attachments in Markdown exports
 * [David Ginsburg (@davideg)](https://github.com/davideg) - Fixed Markdown export to decode HTML entities
 * [Sascha Schneppmüller (@Schneppi)](https://github.com/Schneppi) - Redesigned app icon for v2.0
-* [Christian Hovenbitzer (@AnotherCoolDude)](https://github.com/AnotherCoolDude) - CLI and MCP server targets for v2.0
+* [Christian Hovenbitzer (@AnotherCoolDude)](https://github.com/AnotherCoolDude) - CLI and MCP server targets for v2.0, and a fix for handwritten note titles
 * [Sergey Nikolsky (@nikolsky2)](https://github.com/nikolsky2) - Fixed a crash when AppleScript returned empty notes
 
 See [CONTRIBUTORS.txt](CONTRIBUTORS.txt) for the full list.
@@ -428,8 +428,8 @@ copy has to come with the same freedoms: released under the GPL, with the
 corresponding source available to whoever receives it. It is provided without
 warranty of any kind.
 
-The full terms are in [LICENSE](LICENSE). The app bundles the licences of its
-open source dependencies, listed under **Acknowledgements** in the licence
+The full terms are in [LICENSE](LICENSE). The app bundles the licenses of its
+open source dependencies, listed under **Acknowledgments** in the license
 screen.
 
 ## Star History

@@ -145,7 +145,7 @@ class ExportViewModel: ObservableObject {
         let internalLinkMap: [String: String]
         /// A sync run's manifest as the run left it in memory: healed,
         /// holding every note the run wrote, and kept even when the run was
-        /// cancelled or failed before saving it. The copy on disk can be the
+        /// canceled or failed before saving it. The copy on disk can be the
         /// one from before the run.
         let syncTracker: SyncManifestTracker?
     }
@@ -161,7 +161,7 @@ class ExportViewModel: ObservableObject {
     }
 
     /// True from the moment `exportNotes` starts until it returns. A
-    /// cancelled run sets its state to `.cancelled` before its in-flight
+    /// canceled run sets its state to `.cancelled` before its in-flight
     /// notes have drained and before its tail has run, so the state alone
     /// cannot say the run is over.
     @Published private(set) var isRunningExport = false
@@ -590,7 +590,7 @@ class ExportViewModel: ObservableObject {
                 )
             }
 
-            // Check if export was cancelled before marking as completed
+            // Check if export was canceled before marking as completed
             guard !shouldCancel else {
                 // State already set to .cancelled in exportNotesConcurrently.
                 // Settled only now, after the task group has drained, so the
@@ -719,7 +719,7 @@ class ExportViewModel: ObservableObject {
                 if shouldCancel {
                     group.cancelAll()
                     exportState = .cancelled
-                    Logger.noteExport.info("Export cancelled by user")
+                    Logger.noteExport.info("Export canceled by user")
                     return
                 }
 
@@ -783,7 +783,7 @@ class ExportViewModel: ObservableObject {
         for (index, noteWithPath) in notesWithPaths.enumerated() {
             guard !shouldCancel else {
                 exportState = .cancelled
-                Logger.noteExport.info("Export cancelled by user")
+                Logger.noteExport.info("Export canceled by user")
                 return
             }
 
@@ -923,7 +923,7 @@ class ExportViewModel: ObservableObject {
             let terminal = ExportStatusTree.terminalStatus(for: error, cancelRequested: shouldCancel)
             statusTree.setStatus(note.id, terminal)
             if terminal == .cancelled {
-                log("Cancelled export of note '\(note.title)'", item: note.id)
+                log("Canceled export of note '\(note.title)'", item: note.id)
                 return
             }
             await tracker.noteFailed()
@@ -1157,14 +1157,14 @@ class ExportViewModel: ObservableObject {
 
     // MARK: - Retry
 
-    /// Export some of the finished run's failed or cancelled notes again,
+    /// Export some of the finished run's failed or canceled notes again,
     /// with the run's format, settings and output root, into the paths the
     /// run gave them. Their tree rows, the progress line and the log update
     /// as in a run, and a sync's manifest records the notes that now exist.
     ///
     /// Does nothing while an export or another retry is running, for an
     /// archive or Single File run, or when none of `noteIds` failed or was
-    /// cancelled.
+    /// canceled.
     func retryNotes(_ noteIds: [String]) async {
         guard let context = retryContext, !isBusy else { return }
         if context.isSync, Self.syncManifestBytes(in: context.outputURL) != syncManifestOnDiskAfterRun {
@@ -1220,7 +1220,7 @@ class ExportViewModel: ObservableObject {
             }
 
             // The manifest the run worked from, not the one on disk: a
-            // cancelled or failed sync never saved its own, so the disk copy
+            // canceled or failed sync never saved its own, so the disk copy
             // can still list a moved note at the path the run gave up (and
             // whose name the run may have handed to another note), and lacks
             // the notes the run wrote. A retried note that was synced before
@@ -1239,7 +1239,7 @@ class ExportViewModel: ObservableObject {
                 outputRootURL: outputURL
             )
 
-            // Saved even when cancelled: it only gains notes whose files were
+            // Saved even when canceled: it only gains notes whose files were
             // written, and leaving them out would have the next sync write
             // them a second time beside the first. That includes the run's
             // own notes when the run never got to save it.
@@ -1252,7 +1252,7 @@ class ExportViewModel: ObservableObject {
             guard !shouldCancel else {
                 statusTree.finishCancelled()
                 exportState = .cancelled
-                Logger.noteExport.info("Retry cancelled by user")
+                Logger.noteExport.info("Retry canceled by user")
                 return
             }
 
@@ -1278,8 +1278,8 @@ class ExportViewModel: ObservableObject {
     }
 
     /// Settle the run after a retry from the whole tree, not just the notes
-    /// retried: notes a cancelled run never reached and that were not retried
-    /// still leave it cancelled.
+    /// retried: notes a canceled run never reached and that were not retried
+    /// still leave it canceled.
     private func finishRetry() {
         let overall = statusTree.overallCounts
         if overall[.cancelled] > 0 {
@@ -1294,7 +1294,7 @@ class ExportViewModel: ObservableObject {
             ))
             statusTree.finishCompleted()
         }
-        Logger.noteExport.info("Retry finished: \(overall[.failed]) failed, \(overall[.cancelled]) cancelled notes in the run")
+        Logger.noteExport.info("Retry finished: \(overall[.failed]) failed, \(overall[.cancelled]) canceled notes in the run")
     }
 
     /// Cancel the current export operation
@@ -1302,14 +1302,14 @@ class ExportViewModel: ObservableObject {
         shouldCancel = true
     }
 
-    /// True while an export or a retry is running, including a cancelled
+    /// True while an export or a retry is running, including a canceled
     /// export that is still draining its in-flight notes.
     var isBusy: Bool {
         exportState.isExporting || isRetrying || isRunningExport
     }
 
     /// Whether there is a finished run the export sheet can show again:
-    /// one that completed, was cancelled or failed, and is not being
+    /// one that completed, was canceled or failed, and is not being
     /// retried. Closing the sheet keeps the run; only a new export (or
     /// `clearLastRun`) drops it.
     var hasFinishedRun: Bool {
@@ -1409,7 +1409,7 @@ class ExportViewModel: ObservableObject {
     /// Render one note as text in the given format.
     ///
     /// This used to be a switch of its own, parallel to the CLI's. They drifted:
-    /// the app's honoured `concatenating` for ENEX only, so a Single File XML or
+    /// the app's honored `concatenating` for ENEX only, so a Single File XML or
     /// OPML export nested a whole document per note inside the wrapper, and the
     /// per-format HTML settings were spelled out again in each case.
     private func generateContent(

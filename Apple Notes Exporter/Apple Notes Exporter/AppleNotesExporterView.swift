@@ -688,7 +688,7 @@ struct AppleNotesExporterView: View {
                 normalizeOutputPathForContainer()
                 if !supportsConcat && exportViewModel.configurations.concatenateOutput {
                     // Fall back to Folder rather than leaving a selection the
-                    // new format cannot honour.
+                    // new format cannot honor.
                     exportViewModel.configurations.concatenateOutput = false
                     exportViewModel.saveConfigurations()
                 }

@@ -185,12 +185,12 @@ enum PaperVectorPDF {
         var originX: Double
         /// Canvas width every page draws, before scaling.
         var areaWidth: Double = 0
-        /// Whether a page narrower than the text column is centred rather than
+        /// Whether a page narrower than the text column is centered rather than
         /// left-aligned. Only a fixed slice shape leaves that gap.
         var centersHorizontally = false
         var pages: [Page]
 
-        /// Left inset that centres this page's content in the text column.
+        /// Left inset that centers this page's content in the text column.
         func insetX(for page: Page, contentWidth: Double) -> Double {
             guard centersHorizontally else { return 0 }
             return max(0, (contentWidth - areaWidth * page.scale) / 2)
@@ -225,7 +225,7 @@ enum PaperVectorPDF {
                 scale = min(scale, options.maximumScale)
                 centersHorizontally = true
             } else {
-                // Never wider than the page, whether or not we are maximising.
+                // Never wider than the page, whether or not we are maximizing.
                 scale = options.maximizeContent ? min(fitScale, options.maximumScale) : min(fitScale, 1)
                 sliceHeight = scale > 0 ? contentHeight / scale : contentHeight
             }

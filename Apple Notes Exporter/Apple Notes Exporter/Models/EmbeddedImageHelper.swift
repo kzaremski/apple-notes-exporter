@@ -44,7 +44,7 @@ enum EmbeddedImageExtractor {
 
     /// Scan `html` for `<img src="data:...">` tags, decode each one, replace
     /// the tag with a self-closing `<imgref id="rId<N>"/>` marker that the
-    /// DOCX/ODT parsers can recognise. Returns the rewritten HTML plus the
+    /// DOCX/ODT parsers can recognize. Returns the rewritten HTML plus the
     /// collected images.
     ///
     /// Non-data `<img>` tags (relative-path URLs) are left alone so the

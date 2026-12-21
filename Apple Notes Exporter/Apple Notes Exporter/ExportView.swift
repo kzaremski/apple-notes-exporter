@@ -105,7 +105,7 @@ struct ExportView: View {
                     HStack {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.orange)
-                        Text("Export cancelled")
+                        Text("Export canceled")
                             .font(.headline)
                     }
                 } else if case .error(let message) = exportViewModel.exportState {
@@ -183,7 +183,7 @@ struct ExportView: View {
                         Logger.noteExport.info("User triggered export cancellation")
                         exportViewModel.cancelExport()
                     } label: {
-                        Text(exportViewModel.shouldCancel ? "Cancelling..." : "Cancel Export")
+                        Text(exportViewModel.shouldCancel ? "Canceling..." : "Cancel Export")
                     }
                     .disabled(exportViewModel.shouldCancel)
                 } else {

@@ -322,7 +322,7 @@ struct LicensePermissionsView: View {
                         Divider()
                             .padding(.top, 10)
 
-                        Text("Acknowledgements").font(.title2).multilineTextAlignment(.leading).lineLimit(1)
+                        Text("Acknowledgments").font(.title2).multilineTextAlignment(.leading).lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.bottom, 5)
 

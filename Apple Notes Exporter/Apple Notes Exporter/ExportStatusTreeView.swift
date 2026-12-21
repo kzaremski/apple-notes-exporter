@@ -30,7 +30,7 @@ import AppKit
 /// Containers start collapsed.
 ///
 /// With `onlyProblems` (Show Only Problems in the context menu) the tree
-/// shows only notes that failed, were cancelled or have warnings, under the
+/// shows only notes that failed, were canceled or have warnings, under the
 /// containers that hold them, which open on their own.
 ///
 /// With `followsCurrentNote` the tree opens the folders down to the note being
@@ -40,7 +40,7 @@ import AppKit
 /// picks the follow up again.
 ///
 /// Right-clicking a row offers Show in Finder, and Retry for notes that failed
-/// or were cancelled once the run is over. `onRetry` receives the note ids to
+/// or were canceled once the run is over. `onRetry` receives the note ids to
 /// export again; without it, Retry is disabled.
 @MainActor
 struct ExportStatusTreeView: View {
@@ -197,7 +197,7 @@ private struct ShowOnlyProblemsToggle: View {
 
     var body: some View {
         Toggle("Show Only Problems", isOn: $isOn)
-            .help("Show only notes that failed, were cancelled or have warnings")
+            .help("Show only notes that failed, were canceled or have warnings")
     }
 }
 
@@ -512,7 +512,7 @@ extension ExportItemStatus {
         case .succeeded: return "Exported"
         case .warning: return "Exported with warnings"
         case .failed: return "Failed"
-        case .cancelled: return "Cancelled"
+        case .cancelled: return "Canceled"
         }
     }
 
@@ -525,7 +525,7 @@ extension ExportItemStatus {
         case .succeeded: return "All exported"
         case .warning: return "Some exported with warnings"
         case .failed: return "Some failed"
-        case .cancelled: return "Some cancelled"
+        case .cancelled: return "Some canceled"
         }
     }
 }

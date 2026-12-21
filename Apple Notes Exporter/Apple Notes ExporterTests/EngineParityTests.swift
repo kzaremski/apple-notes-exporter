@@ -26,7 +26,7 @@ import Combine
 /// compares what lands on disk.
 ///
 /// Every bug in this codebase's largest class had the same shape: two engines
-/// implementing one behaviour, drifting apart, and nothing noticing. Those were
+/// implementing one behavior, drifting apart, and nothing noticing. Those were
 /// found by reading the two implementations side by side, which does not scale
 /// and does not stay done. This does.
 ///
@@ -1358,7 +1358,7 @@ final class EngineParityTests: XCTestCase {
         let started = await waitUntil { viewModel.isRunningExport }
         XCTAssertTrue(started, "the export was never seen running")
         // What a cancel leaves while in-flight notes drain: the state says
-        // cancelled, but exportNotes has not returned.
+        // canceled, but exportNotes has not returned.
         viewModel.exportState = .cancelled
         XCTAssertTrue(viewModel.isBusy)
         XCTAssertFalse(viewModel.hasFinishedRun)
@@ -1379,7 +1379,7 @@ final class EngineParityTests: XCTestCase {
     func test_appExport_retryOfCancelledNotesExportsThem() async throws {
         let (viewModel, output, unlock) = try await runExportWithFailingFolder { _ in }
         let tree = viewModel.statusTree
-        // Turn the run into one cancelled before it reached n1.
+        // Turn the run into one canceled before it reached n1.
         tree.prepareRetry(["n1"])
         tree.finishCancelled()
         viewModel.exportState = .cancelled

@@ -104,7 +104,7 @@ final class PaperVectorTests: XCTestCase {
         // `clockwise` flag is read relative to the current transform. The page
         // context is y-flipped to put the canvas the right way up, which
         // inverts it, so each cap swept back through the body of the stroke
-        // rather than past its tip. The fill then cancelled along the overlap
+        // rather than past its tip. The fill then canceled along the overlap
         // and took a crescent out of both ends of every stroke -- about a
         // quarter of its ink.
         let width = 20.0
@@ -126,7 +126,7 @@ final class PaperVectorTests: XCTestCase {
         let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
         func inked(_ x: Int, _ y: Int) -> Bool { pixels[(y * size.width + x) * 4] < 128 }
 
-        // A round cap is a half-disk centred on the end point, so the end
+        // A round cap is a half-disk centered on the end point, so the end
         // point and the tip half a width beyond it are both inside the ink.
         XCTAssertTrue(inked(60, 60), "the first point of the stroke is not inked")
         XCTAssertTrue(inked(180, 60), "the last point of the stroke is not inked")

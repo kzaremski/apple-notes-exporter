@@ -1888,7 +1888,7 @@ final class ExportSupportTests: XCTestCase {
         }
     }
 
-    // MARK: - Format dispatch honours configuration
+    // MARK: - Format dispatch honors configuration
 
     func test_textContent_usesTheConfiguredRTFFontAndLaTeXTemplate() {
         // The shared dispatch hardcoded Helvetica 12 and the default template,
@@ -1930,13 +1930,13 @@ final class ExportSupportTests: XCTestCase {
         for format in ExportFormat.allCases {
             XCTAssertTrue(
                 exportProducedExtensions.contains(format.fileExtension),
-                "\(format.rawValue) is not recognised as an output extension"
+                "\(format.rawValue) is not recognized as an output extension"
             )
         }
         for archive in ExportArchiveFormat.allCases {
             XCTAssertTrue(
                 exportProducedExtensions.contains(archive.fileExtension),
-                "\(archive.rawValue) is not recognised as an output extension"
+                "\(archive.rawValue) is not recognized as an output extension"
             )
         }
         XCTAssertFalse(exportProducedExtensions.contains("notes"))

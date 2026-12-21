@@ -989,7 +989,7 @@ func plaintextFallbackHTMLDocument(plaintext: String) -> String {
 /// The HTML document a single exported note is wrapped in.
 ///
 /// This existed as two copies that had drifted in ways no one would spot by
-/// eye: the app centred the content with `margin: <n> auto` and the CLI did
+/// eye: the app centered the content with `margin: <n> auto` and the CLI did
 /// not, so CLI and MCP output was left-aligned. Formatting differences also
 /// leaked downstream, because TeX, RTF and ENEX pass whitespace through from
 /// the HTML they are converted from.

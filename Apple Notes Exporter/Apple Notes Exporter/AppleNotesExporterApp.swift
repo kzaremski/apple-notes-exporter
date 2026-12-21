@@ -315,7 +315,7 @@ struct Apple_Notes_ExporterApp: App {
                 }
                 // The license and third-party notices are otherwise only shown
                 // on first launch.
-                Button("Licenses & Acknowledgements") {
+                Button("Licenses & Acknowledgments") {
                     sharedState.triggerLicenses = true
                 }
 

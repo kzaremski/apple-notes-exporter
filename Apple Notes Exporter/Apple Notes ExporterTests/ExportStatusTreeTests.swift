@@ -161,7 +161,7 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertEqual(counts[.processed], 0)
         XCTAssertEqual(counts[.pending], 0)
         XCTAssertEqual(counts.total, 3)
-        // Failed and cancelled; a success is not a problem.
+        // Failed and canceled; a success is not a problem.
         XCTAssertEqual(counts.problems, 2)
     }
 
@@ -284,7 +284,7 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertTrue(ExportLogLine.isErrorOrWarning(enexLine))
         XCTAssertTrue(ExportLogLine.isErrorOrWarning("[12:00:00] \u{2717} Failed to export note - x"))
         XCTAssertFalse(ExportLogLine.isErrorOrWarning("[12:00:00] \u{2713} Exported note: x"))
-        XCTAssertFalse(ExportLogLine.isErrorOrWarning("[12:00:00] Cancelled export of note 'x'"))
+        XCTAssertFalse(ExportLogLine.isErrorOrWarning("[12:00:00] Canceled export of note 'x'"))
     }
 
     func test_warningLine_getsMarkerOnce() {
@@ -451,7 +451,7 @@ final class ExportStatusTreeTests: XCTestCase {
             tree.replaceLayout(with: [placement("n1", folder: "A", account: "iCloud", root: root)])
             tree.beginOutput(kind: kind, artifactFolderURL: root)
 
-            // A cancelled or failed run has no artifact: every row offers
+            // A canceled or failed run has no artifact: every row offers
             // the folder it would have gone in.
             tree.finishCancelled()
             XCTAssertNil(tree.revealURL(for: "n1"), "\(kind)")
@@ -539,7 +539,7 @@ final class ExportStatusTreeTests: XCTestCase {
         XCTAssertNil(tree.retryBlocker(for: "n1"))
         XCTAssertNil(tree.retryBlocker(for: folderA))
         XCTAssertNil(tree.retryBlocker(for: account))
-        XCTAssertEqual(tree.retryBlocker(for: "n2"), "Only failed or cancelled notes can be retried")
+        XCTAssertEqual(tree.retryBlocker(for: "n2"), "Only failed or canceled notes can be retried")
         XCTAssertNotNil(tree.retryBlocker(for: folderB))
 
         // Without a kept run to retry from.

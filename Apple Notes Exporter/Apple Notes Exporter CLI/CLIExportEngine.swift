@@ -887,7 +887,7 @@ actor CLIExportEngine {
         )
     }
 
-    // MARK: - Hierarchy Organisation
+    // MARK: - Hierarchy Organization
 
     func organizeNotesByHierarchy(_ notes: [NotesNote]) async throws -> [String: [String: [NotesNote]]] {
         var result: [String: [String: [NotesNote]]] = [:]
