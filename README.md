@@ -13,7 +13,7 @@ MacOS app written in Swift that bulk exports Apple Notes (including iCloud Notes
 
 Built by [Konstantin Zaremski](https://konstantin.zarem.ski)
 
-![Screenshot of version 2.1 of the Apple Notes Exporter](screenshots/v2.1.png)
+![Screenshot of version 2.2 of the Apple Notes Exporter](screenshots/v2.2.png)
 
 ## Purpose & Rationale
 
@@ -308,25 +308,23 @@ This limitation is due to the database-driven approach used in version 1.0, whic
 
 ## Additional Screenshots
 
-The screenshots below are from v2.0; Step 3 gained the Folder / ZIP Archive / TAR Archive / Single File selector in v2.1.
-
 **Note Selection**
-![Note Selection](screenshots/v2.0_note_selection.png)
+![Note Selection](screenshots/v2.2_note_selection.png)
 
 **Export Progress**
-![Export Progress](screenshots/v2.0_export_progress.png)
+![Export Progress](screenshots/v2.2_export_progress.png)
 
-**Export Complete**
-![Export Complete](screenshots/v2.0_export_done.png)
-
-**Detailed Export Log**
-![Export Log](screenshots/v2.0_export_log.png)
+**Export Complete, with the Log**
+![Export Log](screenshots/v2.2_export_log.png)
 
 **PDF Export Options**
-![PDF Options](screenshots/v2.0_pdf_options.png)
+![PDF Options](screenshots/v2.2_pdf_options.png)
+
+**DOCX and ODT Export Options**
+![DOCX Options](screenshots/v2.2_docx_options.png)
 
 **LaTeX Template Editor**
-![LaTeX Options](screenshots/v2.0_tex_options.png)
+![LaTeX Options](screenshots/v2.2_tex_options.png)
 
 ## Installation
 The latest download is available from the Github "Releases" tab.
