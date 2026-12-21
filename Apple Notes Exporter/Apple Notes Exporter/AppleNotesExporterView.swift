@@ -726,9 +726,12 @@ struct AppleNotesExporterView: View {
             .buttonStyle(BorderedProminentButtonStyle())
             .onReceive(syncTimer) { now = $0 }
             
-            Text("Apple Notes Exporter v\(APP_VERSION) © 2026 [Konstantin Zaremski](https://konstantin.zarem.ski) and contributors, under the [GNU GPL v3](https://raw.githubusercontent.com/kzaremski/apple-notes-exporter/main/LICENSE)")
+            Text("Apple Notes Exporter v\(APP_VERSION) © 2026 [Konstantin Zaremski](https://konstantin.zarem.ski) and contributors, licensed [GNU GPL v3](https://raw.githubusercontent.com/kzaremski/apple-notes-exporter/main/LICENSE)")
                 .font(.footnote)
                 .multilineTextAlignment(.center)
+                // The outer stack is leading-aligned; fill the width so
+                // the footer sits centered under the Export button.
+                .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 5.0)
                 .pointerOnHover()
         }
