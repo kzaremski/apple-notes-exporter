@@ -199,6 +199,371 @@ struct ZIPArchive {
     }
 }
 
+// MARK: - Streaming ZIP Writer for Folder Archives
+
+/// Writes a folder to a ZIP file on disk, one file at a time.
+///
+/// Used for ZIP exports, which can hold many gigabytes of attachments, so
+/// nothing is built in memory: each file is read and deflated in chunks, and
+/// its local header is patched with the CRC and sizes afterwards. Entries and
+/// archives past 4 GB, or past 65,535 entries, get ZIP64 records.
+///
+/// Every entry carries its modification time three ways, because extractors
+/// disagree about which one they read:
+/// - the MS-DOS date and time, in local time with daylight saving applied;
+/// - an Info-ZIP extended timestamp (0x5455) in UTC, which unzip reads;
+/// - an old Info-ZIP Unix field (0x5855) in UTC, which `ditto -x -k` reads.
+///   ditto ignores 0x5455 and reads the DOS time as standard time, so without
+///   0x5855 a date in daylight saving time comes back an hour late.
+struct StreamingZIPWriter {
+    /// Write ZIP64 records even where the classic fields would do. Lets tests
+    /// exercise the ZIP64 path without multi-gigabyte fixtures.
+    var forceZIP64 = false
+
+    private static let chunkSize = 1 << 20
+    /// Above this many bytes a file's local header gets ZIP64 sizes up front.
+    /// Deflate can grow incompressible data slightly, so stay well under 4 GB.
+    private static let zip64FileSizeThreshold: UInt64 = 0xF000_0000
+
+    /// Archive `sourceURL` (a directory) as one root folder, named after the
+    /// directory, at `destinationURL`, overwriting any file already there.
+    func archiveDirectory(at sourceURL: URL, to destinationURL: URL) throws {
+        guard FileManager.default.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw Self.error("Could not create \(destinationURL.path).")
+        }
+        let output = try FileHandle(forWritingTo: destinationURL)
+        defer { try? output.close() }
+
+        var state = State(output: output, forceZIP64: forceZIP64)
+        try addTree(at: sourceURL, archivePath: sourceURL.lastPathComponent, state: &state)
+        try state.finish()
+    }
+
+    // MARK: Tree walk
+
+    private func addTree(at url: URL, archivePath: String, state: inout State) throws {
+        let info = try Self.lstat(url)
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            try state.addDirectory(name: archivePath + "/", info: info)
+            let children = try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
+            for child in children {
+                try addTree(
+                    at: url.appendingPathComponent(child),
+                    archivePath: archivePath + "/" + child,
+                    state: &state
+                )
+            }
+        case S_IFLNK:
+            let target = try FileManager.default.destinationOfSymbolicLink(atPath: url.path)
+            try state.addStoredData(name: archivePath, data: Data(target.utf8), info: info)
+        case S_IFREG:
+            try state.addFile(name: archivePath, url: url, info: info)
+        default:
+            break  // Sockets, FIFOs and devices have no place in an export.
+        }
+    }
+
+    private static func lstat(_ url: URL) throws -> stat {
+        var info = stat()
+        guard Darwin.lstat(url.path, &info) == 0 else {
+            throw error("Could not read \(url.path): \(String(cString: strerror(errno))).")
+        }
+        return info
+    }
+
+    fileprivate static func error(_ message: String) -> NSError {
+        NSError(domain: "AppleNotesExporter", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    // MARK: Writer state
+
+    private struct State {
+        let output: FileHandle
+        let forceZIP64: Bool
+        var offset: UInt64 = 0
+        var centralDirectory = Data()
+        var entryCount: UInt64 = 0
+
+        init(output: FileHandle, forceZIP64: Bool) {
+            self.output = output
+            self.forceZIP64 = forceZIP64
+        }
+
+        mutating func addDirectory(name: String, info: stat) throws {
+            try writeEntry(name: name, info: info, method: 0, knownSize: 0) { _ in
+                (crc: 0, compressed: 0, uncompressed: 0)
+            }
+        }
+
+        mutating func addStoredData(name: String, data: Data, info: stat) throws {
+            try writeEntry(name: name, info: info, method: 0, knownSize: UInt64(data.count)) { output in
+                try output.write(contentsOf: data)
+                let crc = StreamingZIPWriter.crc32(data, initial: 0)
+                return (crc: crc, compressed: UInt64(data.count), uncompressed: UInt64(data.count))
+            }
+        }
+
+        mutating func addFile(name: String, url: URL, info: stat) throws {
+            let input = try FileHandle(forReadingFrom: url)
+            defer { try? input.close() }
+            try writeEntry(name: name, info: info, method: 8, knownSize: UInt64(info.st_size)) { output in
+                try StreamingZIPWriter.deflate(from: input, to: output)
+            }
+        }
+
+        /// Write one entry: local header, data from `body`, then patch the
+        /// header with the CRC and sizes `body` reports.
+        private mutating func writeEntry(
+            name: String,
+            info: stat,
+            method: UInt16,
+            knownSize: UInt64,
+            body: (FileHandle) throws -> (crc: UInt32, compressed: UInt64, uncompressed: UInt64)
+        ) throws {
+            let nameBytes = Data(name.utf8)
+            let headerOffset = offset
+            let localZIP64 = forceZIP64 || knownSize >= StreamingZIPWriter.zip64FileSizeThreshold
+            let modified = Int(info.st_mtimespec.tv_sec)
+            let accessed = Int(info.st_atimespec.tv_sec)
+            let (dosTime, dosDate) = StreamingZIPWriter.dosDateTime(modified)
+            let flags: UInt16 = 1 << 11  // Names are UTF-8.
+            let versionNeeded: UInt16 = localZIP64 ? 45 : (method == 8 ? 20 : 10)
+
+            var extra = Data()
+            if localZIP64 {
+                extra.appendUInt16(0x0001)
+                extra.appendUInt16(16)
+                extra.appendUInt64(0)  // Uncompressed size, patched below.
+                extra.appendUInt64(0)  // Compressed size, patched below.
+            }
+            extra.appendUInt16(0x5455)
+            extra.appendUInt16(5)
+            extra.append(0x01)  // Modification time present.
+            extra.appendUInt32(StreamingZIPWriter.unixTime32(modified))
+            extra.appendUInt16(0x5855)
+            extra.appendUInt16(8)
+            extra.appendUInt32(StreamingZIPWriter.unixTime32(accessed))
+            extra.appendUInt32(StreamingZIPWriter.unixTime32(modified))
+
+            var header = Data()
+            header.appendUInt32(0x04034b50)
+            header.appendUInt16(versionNeeded)
+            header.appendUInt16(flags)
+            header.appendUInt16(method)
+            header.appendUInt16(dosTime)
+            header.appendUInt16(dosDate)
+            header.appendUInt32(0)  // CRC-32, patched below.
+            header.appendUInt32(localZIP64 ? 0xFFFF_FFFF : 0)
+            header.appendUInt32(localZIP64 ? 0xFFFF_FFFF : 0)
+            header.appendUInt16(UInt16(nameBytes.count))
+            header.appendUInt16(UInt16(extra.count))
+            header.append(nameBytes)
+            header.append(extra)
+            try output.write(contentsOf: header)
+
+            let result = try body(output)
+            let entryZIP64 = localZIP64
+            if !entryZIP64 && (result.compressed >= 0xFFFF_FFFF || result.uncompressed >= 0xFFFF_FFFF) {
+                throw StreamingZIPWriter.error("\(name) grew past 4 GB while being compressed.")
+            }
+
+            // Patch the CRC and sizes into the local header.
+            var patch = Data()
+            patch.appendUInt32(result.crc)
+            if !entryZIP64 {
+                patch.appendUInt32(UInt32(result.compressed))
+                patch.appendUInt32(UInt32(result.uncompressed))
+            }
+            try output.seek(toOffset: headerOffset + 14)
+            try output.write(contentsOf: patch)
+            if entryZIP64 {
+                var sizes = Data()
+                sizes.appendUInt64(result.uncompressed)
+                sizes.appendUInt64(result.compressed)
+                try output.seek(toOffset: headerOffset + 30 + UInt64(nameBytes.count) + 4)
+                try output.write(contentsOf: sizes)
+            }
+            offset = headerOffset + UInt64(header.count) + result.compressed
+            try output.seek(toOffset: offset)
+
+            // Central directory record.
+            let offsetZIP64 = forceZIP64 || headerOffset >= 0xFFFF_FFFF
+            var centralExtra = Data()
+            if entryZIP64 || offsetZIP64 {
+                var fields = Data()
+                if entryZIP64 {
+                    fields.appendUInt64(result.uncompressed)
+                    fields.appendUInt64(result.compressed)
+                }
+                if offsetZIP64 { fields.appendUInt64(headerOffset) }
+                centralExtra.appendUInt16(0x0001)
+                centralExtra.appendUInt16(UInt16(fields.count))
+                centralExtra.append(fields)
+            }
+            centralExtra.appendUInt16(0x5455)
+            centralExtra.appendUInt16(5)
+            centralExtra.append(0x01)
+            centralExtra.appendUInt32(StreamingZIPWriter.unixTime32(modified))
+            centralExtra.appendUInt16(0x5855)
+            centralExtra.appendUInt16(8)
+            centralExtra.appendUInt32(StreamingZIPWriter.unixTime32(accessed))
+            centralExtra.appendUInt32(StreamingZIPWriter.unixTime32(modified))
+
+            let isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
+            let externalAttributes = UInt32(info.st_mode) << 16 | (isDirectory ? 0x10 : 0)
+            let centralVersionNeeded: UInt16 = (entryZIP64 || offsetZIP64) ? 45 : versionNeeded
+
+            var record = Data()
+            record.appendUInt32(0x02014b50)
+            record.appendUInt16(0x0300 | 45)  // Made by Unix, spec 4.5.
+            record.appendUInt16(centralVersionNeeded)
+            record.appendUInt16(flags)
+            record.appendUInt16(method)
+            record.appendUInt16(dosTime)
+            record.appendUInt16(dosDate)
+            record.appendUInt32(result.crc)
+            record.appendUInt32(entryZIP64 ? 0xFFFF_FFFF : UInt32(result.compressed))
+            record.appendUInt32(entryZIP64 ? 0xFFFF_FFFF : UInt32(result.uncompressed))
+            record.appendUInt16(UInt16(nameBytes.count))
+            record.appendUInt16(UInt16(centralExtra.count))
+            record.appendUInt16(0)  // Comment length.
+            record.appendUInt16(0)  // Disk number start.
+            record.appendUInt16(0)  // Internal attributes.
+            record.appendUInt32(externalAttributes)
+            record.appendUInt32(offsetZIP64 ? 0xFFFF_FFFF : UInt32(headerOffset))
+            record.append(nameBytes)
+            record.append(centralExtra)
+            centralDirectory.append(record)
+            entryCount += 1
+        }
+
+        /// Write the central directory and end records.
+        mutating func finish() throws {
+            let directoryOffset = offset
+            let directorySize = UInt64(centralDirectory.count)
+            try output.write(contentsOf: centralDirectory)
+            offset += directorySize
+
+            let needsZIP64 = forceZIP64
+                || entryCount >= 0xFFFF
+                || directorySize >= 0xFFFF_FFFF
+                || directoryOffset >= 0xFFFF_FFFF
+            var tail = Data()
+            if needsZIP64 {
+                let recordOffset = offset
+                tail.appendUInt32(0x06064b50)  // ZIP64 end of central directory record.
+                tail.appendUInt64(44)          // Size of the rest of this record.
+                tail.appendUInt16(0x0300 | 45)
+                tail.appendUInt16(45)
+                tail.appendUInt32(0)           // This disk.
+                tail.appendUInt32(0)           // Disk with the central directory.
+                tail.appendUInt64(entryCount)
+                tail.appendUInt64(entryCount)
+                tail.appendUInt64(directorySize)
+                tail.appendUInt64(directoryOffset)
+                tail.appendUInt32(0x07064b50)  // ZIP64 end of central directory locator.
+                tail.appendUInt32(0)
+                tail.appendUInt64(recordOffset)
+                tail.appendUInt32(1)           // Total disks.
+            }
+            tail.appendUInt32(0x06054b50)
+            tail.appendUInt16(0)
+            tail.appendUInt16(0)
+            let count16: UInt16 = needsZIP64 ? 0xFFFF : UInt16(entryCount)
+            tail.appendUInt16(count16)
+            tail.appendUInt16(count16)
+            tail.appendUInt32(needsZIP64 ? 0xFFFF_FFFF : UInt32(directorySize))
+            tail.appendUInt32(needsZIP64 ? 0xFFFF_FFFF : UInt32(directoryOffset))
+            tail.appendUInt16(0)  // Comment length.
+            try output.write(contentsOf: tail)
+            try output.synchronize()
+        }
+    }
+
+    // MARK: Encoding helpers
+
+    /// Deflate everything `input` holds into `output` in chunks.
+    fileprivate static func deflate(
+        from input: FileHandle, to output: FileHandle
+    ) throws -> (crc: UInt32, compressed: UInt64, uncompressed: UInt64) {
+        var stream = z_stream()
+        let initResult = deflateInit2_(
+            &stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initResult == Z_OK else { throw error("Could not start compression (zlib \(initResult)).") }
+        defer { deflateEnd(&stream) }
+
+        var crc: UInt32 = 0
+        var uncompressed: UInt64 = 0
+        var compressed: UInt64 = 0
+        var outBuffer = [UInt8](repeating: 0, count: chunkSize)
+
+        var finished = false
+        while !finished {
+            try autoreleasepool {
+                let chunk = try input.read(upToCount: chunkSize) ?? Data()
+                let flush = chunk.isEmpty ? Z_FINISH : Z_NO_FLUSH
+                crc = crc32(chunk, initial: crc)
+                uncompressed += UInt64(chunk.count)
+
+                try chunk.withUnsafeBytes { (inBytes: UnsafeRawBufferPointer) in
+                    stream.next_in = UnsafeMutablePointer(
+                        mutating: inBytes.bindMemory(to: Bytef.self).baseAddress
+                    )
+                    stream.avail_in = uInt(chunk.count)
+                    repeat {
+                        let status: Int32 = outBuffer.withUnsafeMutableBufferPointer { outBytes in
+                            stream.next_out = outBytes.baseAddress
+                            stream.avail_out = uInt(outBytes.count)
+                            return zlib.deflate(&stream, flush)
+                        }
+                        guard status == Z_OK || status == Z_STREAM_END || status == Z_BUF_ERROR else {
+                            throw error("Compression failed (zlib \(status)).")
+                        }
+                        let produced = outBuffer.count - Int(stream.avail_out)
+                        if produced > 0 {
+                            try output.write(contentsOf: Data(outBuffer[0..<produced]))
+                            compressed += UInt64(produced)
+                        }
+                        if status == Z_STREAM_END { finished = true }
+                    } while stream.avail_out == 0 || (flush == Z_FINISH && !finished)
+                }
+            }
+        }
+        return (crc, compressed, uncompressed)
+    }
+
+    fileprivate static func crc32(_ data: Data, initial: UInt32) -> UInt32 {
+        guard !data.isEmpty else { return initial }
+        return data.withUnsafeBytes { buffer in
+            UInt32(zlib.crc32(
+                uLong(initial), buffer.bindMemory(to: Bytef.self).baseAddress, uInt(buffer.count)
+            ))
+        }
+    }
+
+    /// MS-DOS date and time for a Unix time, in this process's local time
+    /// zone with daylight saving applied, as Info-ZIP writes it.
+    fileprivate static func dosDateTime(_ unixTime: Int) -> (time: UInt16, date: UInt16) {
+        var seconds = time_t(unixTime)
+        var parts = tm()
+        localtime_r(&seconds, &parts)
+        let year = Int(parts.tm_year) + 1900
+        guard year >= 1980 else { return (0, UInt16(1 << 5 | 1)) }  // 1980-01-01 00:00.
+        guard year <= 2107 else { return (0xBF7D, 0xFF9F) }        // 2107-12-31 23:59:58.
+        let date = UInt16((year - 1980) << 9 | (Int(parts.tm_mon) + 1) << 5 | Int(parts.tm_mday))
+        let time = UInt16(Int(parts.tm_hour) << 11 | Int(parts.tm_min) << 5 | Int(parts.tm_sec) / 2)
+        return (time, date)
+    }
+
+    /// A Unix time as the 32-bit value the Info-ZIP time fields hold.
+    fileprivate static func unixTime32(_ unixTime: Int) -> UInt32 {
+        UInt32(bitPattern: Int32(clamping: unixTime))
+    }
+}
+
 // MARK: - Data Helpers for ZIP Binary Writing
 
 private extension Data {
@@ -209,6 +574,10 @@ private extension Data {
     mutating func appendUInt32(_ value: UInt32) {
         var le = value.littleEndian
         append(Data(bytes: &le, count: 4))
+    }
+    mutating func appendUInt64(_ value: UInt64) {
+        var le = value.littleEndian
+        append(Data(bytes: &le, count: 8))
     }
 }
 

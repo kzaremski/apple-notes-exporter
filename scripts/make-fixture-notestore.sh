@@ -10,7 +10,7 @@
 # building, filename allocation, every renderer, single-file assembly, the
 # archive writers and the sync manifest. What it does not cover: attachments,
 # galleries and protobuf->HTML, none of which exist in the legacy schema.
-# Attachment behaviour is covered by the unit tests instead.
+# Attachment behavior is covered by the unit tests instead.
 #
 # Usage: make-fixture-notestore.sh <output.sqlite>
 set -euo pipefail

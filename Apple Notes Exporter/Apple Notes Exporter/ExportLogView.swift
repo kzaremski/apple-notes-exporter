@@ -21,79 +21,25 @@
 import SwiftUI
 import AppKit
 
-struct ExportLogView: View {
+// MARK: - Log Pane
+
+/// The export log as text, shown in the export sheet when "View log text" is
+/// on. The only part of the sheet's list area that observes the view model.
+@MainActor
+struct ExportLogPane: View {
     @EnvironmentObject var exportViewModel: ExportViewModel
-    var onClose: () -> Void
+    var errorsOnly = false
 
-    @State private var logFilter: LogFilter = .all
-
-    enum LogFilter: String, CaseIterable {
-        case all = "Show All"
-        case errorsOnly = "Show Errors Only"
-    }
-
+    /// Errors Only keeps failures and warnings, the same set the tree
+    /// view shows in that mode.
     var filteredLogEntries: [String] {
-        switch logFilter {
-        case .all:
-            return exportViewModel.exportLog
-        case .errorsOnly:
-            return exportViewModel.exportLog.filter { $0.contains("✗") }
-        }
+        guard errorsOnly else { return exportViewModel.exportLog }
+        return exportViewModel.exportLog.filter(ExportLogLine.isErrorOrWarning)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Export Log")
-                .font(.title)
-
-            // Use NSTextView for selectable text with color support
-            SelectableLogView(logEntries: filteredLogEntries)
-                .cornerRadius(6)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(SwiftUI.Color.gray.opacity(0.3), lineWidth: 1)
-                )
-
-            // Filter controls and close button below log
-            HStack {
-                // Radio buttons horizontally on the left
-                HStack(spacing: 15) {
-                    ForEach(LogFilter.allCases, id: \.self) { filter in
-                        Button(action: {
-                            logFilter = filter
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: logFilter == filter ? "circle.inset.filled" : "circle")
-                                    .font(.system(size: 12))
-                                Text(filter.rawValue)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Spacer()
-
-                Button {
-                    onClose()
-                } label: {
-                    Text("Close")
-                }
-                .keyboardShortcut(.cancelAction)
-            }
-        }
-        .padding(20)
-        .frame(minWidth: 500, minHeight: 400)
-        .onAppear {
-            // Handle Esc key to close window
-            NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                if event.keyCode == 53 { // Esc key
-                    onClose()
-                    return nil
-                }
-                return event
-            }
-        }
+        // Use NSTextView for selectable text with color support
+        SelectableLogView(logEntries: filteredLogEntries)
     }
 }
 

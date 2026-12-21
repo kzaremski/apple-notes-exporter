@@ -35,8 +35,8 @@ struct ExportCommand: AsyncParsableCommand {
         Supported formats (\(ExportFormat.allCases.count)):
           Documents:  html, pdf, pdf-vector, markdown, rtf, txt, tex, docx, odt, epub
           Data:       json, jsonl, xml, csv
-          Outlines:   opml, org, rst, adoc
-          Interchange: enex
+          Outlines:   opml, org
+          Interchange: enex, anytype
         PDF uses headless WebKit and may take a few seconds per note.
         PDF-VECTOR redraws Apple Pencil handwriting as vector art instead of
         the low-resolution image Notes keeps for it, splitting the canvas
@@ -44,10 +44,13 @@ struct ExportCommand: AsyncParsableCommand {
         --page-size and --landscape set the paper; --split sets how much
         canvas each page carries, e.g. --split ipad-11-portrait for one
         11-inch iPad screen per page.
+        DOCX and ODT use their own --docx-font and --docx-font-size (Calibri
+        11pt by default); headings scale with the body size.
 
         Incremental sync (--incremental) writes a sync manifest to the
         output directory so subsequent runs only re-export changed notes.
-        Use --reset-sync to force a full re-export.
+        Use --reset-sync to force a full re-export, for example after changing
+        fonts, since unchanged notes are otherwise skipped.
 
         --zip and --tar deliver the same export as one archive. Pass --output
         ending in .zip or .tar to name it, or a directory to get
@@ -73,7 +76,7 @@ struct ExportCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Filter by account name (partial match, case-insensitive).")
     var account: String?
 
-    @Option(name: .long, help: "Folder name (exact, case-insensitive) or folder id. Repeat or comma-separate to select several. Includes subfolders unless --no-subfolders.")
+    @Option(name: .long, help: "Folder name (exact, case-insensitive) or folder id. Repeat or comma-separate to select several. Includes subfolders unless --no-subfolders. A hidden folder id (list-folders --include-hidden) needs --include-deleted.")
     var folder: [String] = []
 
     @Flag(name: .long, help: "Treat --folder as a case-insensitive substring instead of an exact name.")
@@ -133,11 +136,33 @@ struct ExportCommand: AsyncParsableCommand {
     var fontSize: Double = 14.0
 
     // Page setup, for pdf and pdf-vector
-    @Option(name: .long, help: "Page size for pdf and pdf-vector: \(PDFConfiguration.advertisedPageSizes). Defaults to letter in the US, a4 elsewhere.")
+    @Option(name: .long, help: "Page size for pdf and pdf-vector: \(PDFConfiguration.advertisedPageSizes). Default: letter or a4, by region.")
     var pageSize: String?
 
     @Flag(name: .long, help: "Lay pdf-vector pages out on their side.")
     var landscape: Bool = false
+
+    // DOCX typography. Separate from --font-family/--font-size, whose 14pt
+    // default would otherwise move DOCX off its 11pt body.
+    @Option(name: .long, help: "Body font for docx and odt: \(DOCXConfiguration.FontFamily.advertisedTokens). Default: calibri.")
+    var docxFont: String?
+
+    @Option(name: .long, help: "Body font size in points for docx and odt, 8 to 72; headings scale with it. Default: 11.")
+    var docxFontSize: Double?
+
+    // DOCX/ODT page setup. Separate from --page-size/--landscape, which keep
+    // meaning pdf and pdf-vector only.
+    @Option(name: .long, help: "Page size for docx and odt: \(PDFConfiguration.advertisedPageSizes). Default: letter or a4, by region.")
+    var docxPageSize: String?
+
+    @Flag(name: .long, help: "Lay docx and odt pages out on their side.")
+    var docxLandscape: Bool = false
+
+    @Option(name: .long, help: "Page margin on all sides for docx and odt, in points or with a unit (1in, 2.5cm, 20mm), 0.25in to 2in. Default: 1in.")
+    var docxMargin: String?
+
+    @Option(name: .long, help: "Line spacing for docx and odt: \(DOCXConfiguration.LineSpacing.advertisedTokens). Default: default (Word's 1.08; odt leaves it to the opening app).")
+    var docxLineSpacing: String?
 
     @Option(name: .long, help: "How pdf-vector splits a canvas across pages: \(PDFVectorConfiguration.SplitToken.advertisedTokens). fit-page (the default) fills each sheet; the ipad ones put one iPad screen of canvas on each page.")
     var split: String?
@@ -155,9 +180,9 @@ struct ExportCommand: AsyncParsableCommand {
             throw ExitCode(2)
         }
 
-        if concatenate && !exportFormat.supportsConcatenation {
+        if concatenate, let reason = exportFormat.concatenationUnavailableReason {
             CLIOutput.writeError(.incompatibleOptions(
-                "--concatenate is not available for \(exportFormat.rawValue): it is a packaged format with its own internal structure, so there is nothing to join."
+                "--concatenate is not available for \(exportFormat.cliToken): \(reason)"
             ))
             throw ExitCode(2)
         }
@@ -264,25 +289,19 @@ struct ExportCommand: AsyncParsableCommand {
             )
         }
 
-        // Page setup. Rejected rather than ignored: a misspelled --split would
-        // otherwise silently produce a differently paginated export.
-        if let pageSize {
-            guard let size = PDFConfiguration.pageSize(argument: pageSize) else {
-                CLIOutput.writeError(.incompatibleOptions(
-                    "Unknown page size '\(pageSize)'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."))
-                throw ExitCode(2)
-            }
-            configs.pdf.pageSize = size
-            configs.pdfVector.pageSize = size
-        }
-        configs.pdfVector.orientation = landscape ? .landscape : .portrait
-        if let split {
-            guard let token = PDFVectorConfiguration.SplitToken(argument: split) else {
-                CLIOutput.writeError(.incompatibleOptions(
-                    "Unknown split '\(split)'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."))
-                throw ExitCode(2)
-            }
-            configs.pdfVector.apply(token)
+        // Page setup, validated by the same function the MCP server uses.
+        if let message = configs.applyPageSetup(ExportPageSetupArguments(
+            pageSize: pageSize,
+            landscape: landscape,
+            split: split,
+            docxFont: docxFont,
+            docxFontSize: docxFontSize,
+            docxPageSize: docxPageSize,
+            docxLandscape: docxLandscape ? true : nil,
+            docxMargin: docxMargin,
+            docxLineSpacing: docxLineSpacing)) {
+            CLIOutput.writeError(.incompatibleOptions(message))
+            throw ExitCode(2)
         }
 
         let engine = CLIExportEngine(databasePath: dbOptions.resolvedDB, configurations: configs)
@@ -299,12 +318,18 @@ struct ExportCommand: AsyncParsableCommand {
             throw ExitCode(CLIError.databaseUnavailable.exitCode)
         }
 
+        // Hidden folders (list-folders --include-hidden) may be named by id.
+        // Only fetched when there is a folder filter to check.
+        let hiddenFolders = folder.isEmpty
+            ? []
+            : ((try? await engine.fetchFolderVisibility())?.hiddenFolders ?? [])
         // A mistyped --folder must not fall through to "no filter" and export
         // the whole library. Fail before doing any work.
         let unmatched = unmatchedFolderFilters(
             filters: folder,
             folders: folders,
-            matchContains: folderContains
+            matchContains: folderContains,
+            hiddenFolders: hiddenFolders
         )
         if !unmatched.isEmpty {
             CLIOutput.writeError(.unknownFolder(
@@ -312,6 +337,13 @@ struct ExportCommand: AsyncParsableCommand {
                 available: folders.map(\.name).sorted()
             ))
             throw ExitCode(CLIError.unknownFolder(requested: unmatched, available: []).exitCode)
+        }
+        let wantsTrash = parseListArgument(folder).contains { isRecentlyDeletedFolderName($0) }
+        let hiddenRequested = hiddenFolderFilters(
+            filters: folder, folders: folders, hiddenFolders: hiddenFolders, matchContains: folderContains)
+        if !hiddenRequested.isEmpty && !includeDeleted && !wantsTrash {
+            CLIOutput.writeError(.hiddenFolder(requested: hiddenRequested))
+            throw ExitCode(CLIError.hiddenFolder(requested: hiddenRequested).exitCode)
         }
 
         var filtered = applyNoteSelection(
@@ -321,7 +353,8 @@ struct ExportCommand: AsyncParsableCommand {
             matchContains: folderContains,
             includeSubfolders: !noSubfolders,
             includeDeleted: includeDeleted,
-            noteIds: notes.map { [$0] } ?? []
+            noteIds: notes.map { [$0] } ?? [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountFilter = account?.lowercased() {
@@ -363,18 +396,28 @@ struct ExportCommand: AsyncParsableCommand {
             CLIOutput.writeStderr("Exporting \(filtered.count) \(plural) as .\(exportFormat.fileExtension) -> \(outputURL.path)")
         }
 
+        // On a terminal, one live line with the time left; otherwise the
+        // "[n/total]" lines scripts already read.
+        let progress = CLIProgressReporter(mode: CLIProgressReporter.currentMode())
+        if progress.mode == .live { CLIOutput.liveProgressReporter = progress }
+
         do {
-            let result = try await engine.exportNotes(
-                filtered,
-                toDirectory: outputURL,
-                format: exportFormat,
-                includeAttachments: !noAttachments,
-                verbose: verbose,
-                allKnownNoteIds: Set(allNotes.map(\.id)),
-                progressHandler: { current, total in
-                    CLIOutput.writeProgress(current, total)
+            let result: CLIExportEngine.ExportResult
+            do {
+                defer {
+                    progress.finish()
+                    CLIOutput.liveProgressReporter = nil
                 }
-            )
+                result = try await engine.exportNotes(
+                    filtered,
+                    toDirectory: outputURL,
+                    format: exportFormat,
+                    includeAttachments: !noAttachments,
+                    verbose: verbose,
+                    allKnownNoteIds: Set(allNotes.map(\.id)),
+                    progress: { progress.report($0) }
+                )
+            }
             var reported = result
             if let archiveURL {
                 if verbose { CLIOutput.writeStderr("Creating \(archiveURL.lastPathComponent)...") }
@@ -392,9 +435,11 @@ struct ExportCommand: AsyncParsableCommand {
                     skipped: result.skipped,
                     failed: result.failed,
                     failedAttachments: result.failedAttachments,
+                    pruned: result.pruned,
                     outputDirectory: archiveURL.path,
                     format: result.format,
-                    durationSeconds: result.durationSeconds
+                    durationSeconds: result.durationSeconds,
+                    formatChange: result.formatChange
                 )
             }
             CLIOutput.writeJSON(reported)

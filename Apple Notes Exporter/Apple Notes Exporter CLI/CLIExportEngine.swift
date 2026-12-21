@@ -37,9 +37,34 @@ actor CLIExportEngine {
         let skipped: Int
         let failed: Int
         let failedAttachments: Int
+        /// Previously exported notes whose files incremental sync removed
+        /// because the notes are no longer in Notes (or are now classed as
+        /// Recently Deleted). Defaults to 0 for results that never pruned.
+        var pruned: Int = 0
         let outputDirectory: String
         let format: String
         let durationSeconds: Double
+        /// Set when an incremental sync found the folder last synced in
+        /// another format and removed old files before exporting; omitted
+        /// from the JSON otherwise. MCP returns this struct as its tool
+        /// result and Shortcuts summarizes it, so neither depends on stderr.
+        var formatChange: SyncFormatChangeReport? = nil
+    }
+
+    /// One progress update, with what a time estimate needs on top of the
+    /// note count.
+    struct ProgressEvent: Sendable {
+        /// Notes finished (or, when concatenating, started), and the total.
+        let current: Int
+        let total: Int
+        /// Cost of the note that just finished, as ExportTimeEstimator.cost
+        /// weighs it; nil when the update does not follow a finished note.
+        let finishedCost: Double?
+        /// Summed cost of every note this run exports.
+        let totalWork: Double
+        /// Seconds since the first note started, not since the run began, so
+        /// library reads and sync bookkeeping do not inflate the estimate.
+        let elapsed: TimeInterval
     }
 
     // MARK: - Properties
@@ -81,6 +106,26 @@ actor CLIExportEngine {
         allKnownNoteIds: Set<String>? = nil,
         progressHandler: @Sendable @escaping (Int, Int) -> Void
     ) async throws -> ExportResult {
+        try await exportNotes(
+            notes, toDirectory: outputURL, format: format,
+            includeAttachments: includeAttachments, verbose: verbose,
+            allKnownNoteIds: allKnownNoteIds,
+            progress: { progressHandler($0.current, $0.total) }
+        )
+    }
+
+    /// Export the given notes, reporting progress with the detail a time
+    /// estimate needs. The count in each event is what the two-argument
+    /// progress handler receives.
+    func exportNotes(
+        _ notes: [NotesNote],
+        toDirectory outputURL: URL,
+        format: ExportFormat,
+        includeAttachments: Bool,
+        verbose: Bool,
+        allKnownNoteIds: Set<String>? = nil,
+        progress progressHandler: @Sendable @escaping (ProgressEvent) -> Void
+    ) async throws -> ExportResult {
         let startTime = Date()
 
         // Incremental sync
@@ -90,13 +135,39 @@ actor CLIExportEngine {
 
         let notesToExport: [NotesNote]
         var activeManifest = existingManifest
+        var formatChangeReport: SyncFormatChangeReport?
         if isSync, var manifest = existingManifest {
+            // Read what can still fail before anything is deleted below, so a
+            // failed read leaves the folder as it was.
+            let accounts = try await repository.fetchAccounts()
+            let folders = try await repository.fetchFolders()
+
+            // A folder last synced in another format: remove the old files the
+            // manifest lists for the selected notes so they are written again.
+            // Not gated on --verbose: this deletes files the user exported.
+            let formatChange = applySyncFormatChange(
+                manifest: &manifest, selected: notes, format: format, outputRoot: outputURL
+            )
+            if let message = formatChange.logMessage(newFormat: format) {
+                CLIOutput.writeStderr(message + ".")
+            }
+            for failure in formatChange.failed {
+                CLIOutput.writeStderr(
+                    "Warning: could not remove \(failure.paths.joined(separator: ", ")); "
+                        + "that note keeps its old format until the next sync."
+                )
+            }
+            formatChangeReport = formatChange.report(newFormat: format)
+            if !formatChange.reexportedNoteIds.isEmpty {
+                // Record the deletions now, so the manifest on disk matches the
+                // folder even if the export below fails partway.
+                try manifest.save(to: outputURL)
+            }
+
             // Repair entries that point somewhere the note no longer belongs.
             // Older versions parked unresolvable notes in "Unknown Folder" and
             // then overwrote them there forever; the same applies to a note the
             // user has since moved between folders in Apple Notes.
-            let accounts = try await repository.fetchAccounts()
-            let folders = try await repository.fetchFolders()
             var accountLookup: [String: String] = [:]
             for account in accounts { accountLookup[account.id] = account.name }
             var folderLookup: [String: NotesFolder] = [:]
@@ -114,7 +185,8 @@ actor CLIExportEngine {
             }
             activeManifest = manifest
 
-            notesToExport = manifest.notesNeedingExport(from: notes)
+            let skipped = formatChange.skippedNoteIds
+            notesToExport = manifest.notesNeedingExport(from: notes).filter { !skipped.contains($0.id) }
             syncTracker = SyncManifestTracker(manifest: manifest)
             if notesToExport.isEmpty {
                 // Nothing to re-export, but we still need to prune notes that
@@ -122,12 +194,10 @@ actor CLIExportEngine {
                 // Prune against every note in the library, not just this
                 // run's selection: a narrower --folder must not make previously
                 // exported notes look deleted and take their files with it.
-                let presentIds = allKnownNoteIds.map { $0.union(notes.map(\.id)) } ?? Set(notes.map(\.id))
-                let removed = await syncTracker!.pruneDeleted(presentNoteIds: presentIds)
-                for pruned in removed {
-                    deleteExportedNoteFiles(outputRoot: outputURL, entry: pruned.entry)
-                    if verbose { CLIOutput.writeStderr("Deleted (no longer in Notes): \(pruned.entry.exportedPath)") }
-                }
+                let removed = await pruneDeletedNotes(
+                    tracker: syncTracker!, selected: notes, allKnownNoteIds: allKnownNoteIds,
+                    outputURL: outputURL, verbose: verbose
+                )
                 if verbose {
                     let msg = removed.isEmpty
                         ? "All notes are up to date, nothing to export."
@@ -142,14 +212,14 @@ actor CLIExportEngine {
                 }
                 return ExportResult(
                     success: true, exported: 0, skipped: notes.count, failed: 0, failedAttachments: 0,
-                    outputDirectory: outputURL.path, format: format.fileExtension,
-                    durationSeconds: Date().timeIntervalSince(startTime)
+                    pruned: removed.count, outputDirectory: outputURL.path, format: format.fileExtension,
+                    durationSeconds: Date().timeIntervalSince(startTime), formatChange: formatChangeReport
                 )
             }
             if verbose { CLIOutput.writeStderr("Incremental sync: \(notesToExport.count) new/changed of \(notes.count) total") }
         } else {
             notesToExport = notes
-            syncTracker = isSync ? SyncManifestTracker(manifest: .empty()) : nil
+            syncTracker = isSync ? SyncManifestTracker(manifest: .empty(format: format)) : nil
         }
 
         // Build account/folder hierarchy for output directory structure
@@ -182,7 +252,8 @@ actor CLIExportEngine {
             format: format,
             addDatePrefix: configurations.addDateToFilename,
             dateFormat: configurations.filenameDateFormat.rawValue,
-            existingManifest: existingManifest
+            existingManifest: activeManifest,
+            avoidFilesOnDisk: isSync
         )
         defer { self.internalLinkMap = [:] }
 
@@ -211,20 +282,26 @@ actor CLIExportEngine {
         // Set folder timestamps. Concatenating creates no tree (see above), and
         // stamping a directory that was never created throws, which would fail
         // the run after the file had already been written successfully.
+        // A volume that refuses dates (some network shares) must not fail a
+        // run whose files were all written.
         if !configurations.concatenateOutput {
-            try await setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+            do {
+                try setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+            } catch {
+                CLIOutput.writeStderr("Warning: could not set folder dates: \(error.localizedDescription)")
+            }
         }
 
         // Prune deleted notes from the manifest, remove their files, then save.
+        var prunedCount = 0
         if let syncTracker = syncTracker {
             // See above: "present" means present in Apple Notes, not present
             // in this run's filtered selection.
-            let presentIds = allKnownNoteIds.map { $0.union(notes.map(\.id)) } ?? Set(notes.map(\.id))
-            let removed = await syncTracker.pruneDeleted(presentNoteIds: presentIds)
-            for pruned in removed {
-                deleteExportedNoteFiles(outputRoot: outputURL, entry: pruned.entry)
-                if verbose { CLIOutput.writeStderr("Deleted (no longer in Notes): \(pruned.entry.exportedPath)") }
-            }
+            let removed = await pruneDeletedNotes(
+                tracker: syncTracker, selected: notes, allKnownNoteIds: allKnownNoteIds,
+                outputURL: outputURL, verbose: verbose
+            )
+            prunedCount = removed.count
             await syncTracker.finishRun(pruned: removed)
             let finalManifest = await syncTracker.getManifest()
             try finalManifest.save(to: outputURL)
@@ -243,10 +320,61 @@ actor CLIExportEngine {
             skipped: notes.count - notesToExport.count,
             failed: stats.failedNotes,
             failedAttachments: stats.failedAttachments,
+            pruned: prunedCount,
             outputDirectory: outputURL.path,
             format: format.fileExtension,
-            durationSeconds: duration
+            durationSeconds: duration,
+            formatChange: formatChangeReport
         )
+    }
+
+    // MARK: - Pruning
+
+    /// Drop notes that have left Apple Notes from the manifest and delete their
+    /// files, returning the ones actually removed.
+    ///
+    /// "Present" means present in Apple Notes, not in this run's selection: a
+    /// narrower --folder must not make previously exported notes look deleted
+    /// and take their files with it. An empty library read skips pruning, as
+    /// it does in the app, because it is far likelier to be a failed read than
+    /// a library with every note deleted.
+    private func pruneDeletedNotes(
+        tracker: SyncManifestTracker,
+        selected notes: [NotesNote],
+        allKnownNoteIds: Set<String>?,
+        outputURL: URL,
+        verbose: Bool
+    ) async -> [SyncManifest.PrunedNote] {
+        let selectedIds = notes.map(\.id)
+        let presentIds: Set<String>?
+        if let allKnownNoteIds {
+            presentIds = prunePresentNoteIds(libraryNoteIds: allKnownNoteIds, selectedNoteIds: selectedIds)
+        } else {
+            presentIds = Set(selectedIds)
+        }
+        guard let presentIds, !presentIds.isEmpty else {
+            CLIOutput.writeStderr("Warning: the library read came back empty; deleted notes will not be pruned this run.")
+            return []
+        }
+
+        let outcome = await pruneDeletedExports(tracker: tracker, presentNoteIds: presentIds, outputRoot: outputURL)
+        if verbose {
+            for pruned in outcome.removed {
+                CLIOutput.writeStderr("Deleted (no longer in Notes): \(pruned.entry.exportedPath)")
+            }
+        }
+        // Not gated on --verbose: this deletes files the user exported, so a
+        // quiet run (MCP, Shortcuts) must still say it happened.
+        if !outcome.removed.isEmpty {
+            CLIOutput.writeStderr("Pruned \(outcome.removed.count) exported note(s) no longer in Notes.")
+        }
+        // Not gated on --verbose: files the user expects gone are still there.
+        for failure in outcome.failed {
+            CLIOutput.writeStderr(
+                "Warning: could not remove \(failure.paths.joined(separator: ", ")); will retry on the next sync."
+            )
+        }
+        return outcome.removed
     }
 
     // MARK: - Concurrent Export
@@ -262,9 +390,18 @@ actor CLIExportEngine {
         outputRootURL: URL?,
         verbose: Bool,
         tracker: ExportProgressTracker,
-        progressHandler: @Sendable @escaping (Int, Int) -> Void
+        progressHandler: @Sendable @escaping (ProgressEvent) -> Void
     ) async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        // Same costs and clock as the app's export loop.
+        let notesStart = Date()
+        var costs: [String: Double] = [:]
+        for entry in notesWithPaths {
+            costs[entry.note.id] = ExportTimeEstimator.cost(of: entry.note, includeAttachments: includeAttachments)
+        }
+        let totalWork = costs.values.reduce(0, +)
+
+        // Each task returns its note's id so the event can carry its cost.
+        try await withThrowingTaskGroup(of: String.self) { group in
             var iterator = notesWithPaths.makeIterator()
             var activeTaskCount = 0
 
@@ -284,13 +421,18 @@ actor CLIExportEngine {
                         accountName: noteWithPath.accountName,
                         verbose: verbose
                     )
+                    return noteWithPath.note.id
                 }
                 activeTaskCount += 1
             }
 
-            for try await _ in group {
+            for try await finishedId in group {
                 let stats = await tracker.getStats()
-                progressHandler(stats.completed + stats.failedNotes, totalNotes)
+                progressHandler(ProgressEvent(
+                    current: stats.completed + stats.failedNotes, total: totalNotes,
+                    finishedCost: costs[finishedId] ?? 1, totalWork: totalWork,
+                    elapsed: Date().timeIntervalSince(notesStart)
+                ))
 
                 if let noteWithPath = iterator.next() {
                     let overridePath = syncManifest?.existingPath(for: noteWithPath.note.id)
@@ -308,6 +450,7 @@ actor CLIExportEngine {
                             accountName: noteWithPath.accountName,
                             verbose: verbose
                         )
+                        return noteWithPath.note.id
                     }
                 }
             }
@@ -321,14 +464,24 @@ actor CLIExportEngine {
         outputURL: URL,
         verbose: Bool,
         tracker: ExportProgressTracker,
-        progressHandler: @Sendable @escaping (Int, Int) -> Void
+        progressHandler: @Sendable @escaping (ProgressEvent) -> Void
     ) async throws {
         var contentParts: [String] = []
         let total = notesWithPaths.count
+        let notesStart = Date()
+        let costs = notesWithPaths.map {
+            ExportTimeEstimator.cost(of: $0.note, includeAttachments: includeAttachments)
+        }
+        let totalWork = costs.reduce(0, +)
 
         for (index, noteWithPath) in notesWithPaths.enumerated() {
             let note = noteWithPath.note
-            progressHandler(index, total)
+            // Sent as each note starts, so it credits the one before it.
+            progressHandler(ProgressEvent(
+                current: index, total: total,
+                finishedCost: index > 0 ? costs[index - 1] : nil, totalWork: totalWork,
+                elapsed: Date().timeIntervalSince(notesStart)
+            ))
             do {
                 var attachmentPaths: [String: String] = [:]
                 if includeAttachments && note.hasAttachments {
@@ -519,7 +672,12 @@ actor CLIExportEngine {
                 CLIOutput.writeStderr("Warning: \(warning)")
             }
         }
-        try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        // The note was written, so refused dates are a warning, not a failure.
+        do {
+            try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        } catch {
+            CLIOutput.writeStderr("Warning: could not set file dates for '\(note.title)': \(error.localizedDescription)")
+        }
 
         if let syncTracker = syncTracker, let rootURL = outputRootURL {
             let relativePath = fileURL.path.replacingOccurrences(of: rootURL.path + "/", with: "")
@@ -586,8 +744,8 @@ actor CLIExportEngine {
         )
         let enrichedNote = noteWithHTML(note, html: html)
         switch format {
-        case .docx: return enrichedNote.toDOCX()
-        case .odt:  return enrichedNote.toODT()
+        case .docx: return enrichedNote.toDOCX(configuration: configurations.docx)
+        case .odt:  return enrichedNote.toODT(configuration: configurations.docx)
         case .epub: return enrichedNote.toEPUB()
         default:    throw CLIError.unsupportedFormat(format)
         }
@@ -729,7 +887,7 @@ actor CLIExportEngine {
         )
     }
 
-    // MARK: - Hierarchy Organisation
+    // MARK: - Hierarchy Organization
 
     func organizeNotesByHierarchy(_ notes: [NotesNote]) async throws -> [String: [String: [NotesNote]]] {
         var result: [String: [String: [NotesNote]]] = [:]
@@ -744,7 +902,7 @@ actor CLIExportEngine {
         for folder in folders { folderLookup[folder.id] = folder }
 
         for note in notes {
-            let accountName = accountLookup[note.accountId] ?? "Unknown Account"
+            let accountName = accountLookup[note.accountId] ?? unknownAccountName
             let accountKey = sanitizeExportFilename(accountName)
             let folderPath = buildExportFolderPath(folderId: note.folderId, folderLookup: folderLookup, accountId: note.accountId, isDeleted: note.isDeleted)
 
@@ -762,6 +920,10 @@ actor CLIExportEngine {
 
     func fetchFolders() async throws -> [NotesFolder] {
         try await repository.fetchFolders()
+    }
+
+    func fetchFolderVisibility() async throws -> FolderVisibilityReport {
+        try await repository.fetchFolderVisibility()
     }
 
     func fetchNotes(includeDeleted: Bool = false) async throws -> [NotesNote] {

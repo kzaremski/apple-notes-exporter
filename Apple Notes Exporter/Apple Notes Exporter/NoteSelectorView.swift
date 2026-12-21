@@ -18,7 +18,129 @@
 //  along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Finder Look
+
+/// Finder's own full-color icons, for the note selector and the export
+/// status tree.
+enum FinderIcon {
+    static let folder: NSImage = NSWorkspace.shared.icon(for: .folder)
+    /// The blank document Finder shows for a file of no particular kind.
+    static let document: NSImage = NSWorkspace.shared.icon(for: .data)
+
+    private static let network: NSImage =
+        NSImage(named: NSImage.networkName) ?? NSWorkspace.shared.icon(for: .folder)
+
+    /// The computer for On My Mac, the iCloud Drive icon for iCloud, and
+    /// the network globe for everything else, including an unknown type.
+    static func account(_ type: NotesAccount.AccountType?) -> NSImage {
+        switch type {
+        case .local:
+            return NSImage(named: NSImage.computerName) ?? network
+        case .iCloud:
+            return iCloud
+        case .exchange, .imap, .google, nil:
+            return network
+        }
+    }
+
+    private static let iCloud: NSImage = {
+        let drive = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
+        guard FileManager.default.fileExists(atPath: drive.path) else { return network }
+        return NSWorkspace.shared.icon(forFile: drive.path)
+    }()
+}
+
+/// A Finder icon at Finder's list-view size.
+struct FinderIconImage: View {
+    let image: NSImage
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: 16, height: 16)
+    }
+}
+
+extension View {
+    /// Finder list-view look: alternating row stripes and Finder's row
+    /// height. The stripes need macOS 12; macOS 11 keeps the plain list in
+    /// a border.
+    @ViewBuilder
+    func finderListStyle() -> some View {
+        if #available(macOS 12.0, *) {
+            self
+                .listStyle(.bordered(alternatesRowBackgrounds: true))
+                .environment(\.defaultMinListRowHeight, 20)
+        } else {
+            self
+                .environment(\.defaultMinListRowHeight, 20)
+                .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
+        }
+    }
+}
+
+// MARK: - Native Checkbox
+
+/// Width of the trailing column in the note selector and export tree rows:
+/// the native checkbox's own 16 pt (measured), with no padding around it, so
+/// a name can run right up to the checkbox or status icon.
+let trailingColumnWidth: CGFloat = 16
+
+
+/// AppKit's own checkbox, including the dash for a partly selected account or
+/// folder. SwiftUI's checkbox Toggle cannot show that mixed state before
+/// macOS 13, which is why these rows used to draw square SF Symbols instead.
+///
+/// The selection model owns the state. A click only reports it; the button is
+/// put straight back to the model's state, so AppKit's own off/on/mixed cycle
+/// never shows a state the model did not set.
+struct NativeCheckbox: NSViewRepresentable {
+    let state: NSControl.StateValue
+    var accessibilityLabel: String = ""
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(checkboxWithTitle: "", target: context.coordinator,
+                              action: #selector(Coordinator.clicked(_:)))
+        button.allowsMixedState = true
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.state = state
+        context.coordinator.action = action
+        button.state = state
+        button.setAccessibilityLabel(accessibilityLabel)
+    }
+
+    final class Coordinator: NSObject {
+        var state: NSControl.StateValue = .off
+        var action: () -> Void = {}
+
+        @objc func clicked(_ sender: NSButton) {
+            sender.state = state
+            action()
+        }
+    }
+}
+
+/// Checkbox state for a set of notes: on when all are selected, off when none
+/// are, mixed otherwise. An empty set is off.
+private func checkboxState(_ notes: [NotesNote], isSelected: (String) -> Bool) -> NSControl.StateValue {
+    guard !notes.isEmpty else { return .off }
+    let selected = notes.filter { isSelected($0.id) }.count
+    if selected == notes.count { return .on }
+    return selected == 0 ? .off : .mixed
+}
 
 // MARK: - Loading Indicator
 
@@ -43,27 +165,6 @@ struct AccountRow: View {
     let accountNode: NotesHierarchy.AccountNode
     @Binding var isExpanded: Bool
 
-    private func getImage() -> String {
-        // Check if all notes in this account are selected
-        let allNotes = collectAllNotes(from: accountNode.folders)
-
-        // Empty accounts should show as unchecked
-        if allNotes.isEmpty {
-            return "square"
-        }
-
-        let allSelected = allNotes.allSatisfy { viewModel.isNoteSelected($0.id) }
-        let noneSelected = allNotes.allSatisfy { !viewModel.isNoteSelected($0.id) }
-
-        if allSelected {
-            return "checkmark.square"
-        } else if noneSelected {
-            return "square"
-        } else {
-            return "minus.square"
-        }
-    }
-
     private func collectAllNotes(from folders: [NotesHierarchy.FolderNode]) -> [NotesNote] {
         var notes: [NotesNote] = []
         for folder in folders {
@@ -87,30 +188,27 @@ struct AccountRow: View {
     }
 
     var body: some View {
-        HStack {
-            Image(systemName: accountNode.account.icon)
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            FinderIconImage(image: FinderIcon.account(accountNode.account.accountType))
             Text(accountNode.account.name)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
 
             // Only show checkbox if account has notes
             let allNotes = collectAllNotes(from: accountNode.folders)
             if !allNotes.isEmpty {
-                Button {
-                    toggleAccount()
-                } label: {
-                    Image(systemName: getImage())
-                        .padding([.leading], 5)
-                        .frame(width: 23)
-                }
-                .buttonStyle(BorderlessButtonStyle())
+                NativeCheckbox(
+                    state: checkboxState(allNotes, isSelected: viewModel.isNoteSelected),
+                    accessibilityLabel: "Select \(accountNode.account.name)",
+                    action: toggleAccount
+                )
+                .frame(width: trailingColumnWidth)
             } else {
                 // Keep spacing consistent with other rows
                 Spacer()
-                    .frame(width: 23)
+                    .frame(width: trailingColumnWidth)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -138,27 +236,6 @@ struct FolderRow: View {
     let folderNode: NotesHierarchy.FolderNode
     @Binding var isExpanded: Bool
 
-    private func getImage() -> String {
-        // Check selection state of all notes in this folder (including subfolders)
-        let allNotes = collectAllNotes(from: folderNode)
-
-        // Empty folders should show as unchecked
-        if allNotes.isEmpty {
-            return "square"
-        }
-
-        let allSelected = allNotes.allSatisfy { viewModel.isNoteSelected($0.id) }
-        let noneSelected = allNotes.allSatisfy { !viewModel.isNoteSelected($0.id) }
-
-        if allSelected {
-            return "checkmark.square"
-        } else if noneSelected {
-            return "square"
-        } else {
-            return "minus.square"
-        }
-    }
-
     private func collectAllNotes(from folder: NotesHierarchy.FolderNode) -> [NotesNote] {
         var notes = folder.notes
         for subfolder in folder.subfolders {
@@ -179,32 +256,30 @@ struct FolderRow: View {
     }
 
     var body: some View {
-        HStack {
-            Image(systemName: folderNode.folder.icon)
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            FinderIconImage(image: FinderIcon.folder)
             Text(folderNode.folder.name)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
 
             // Only show checkbox if folder has notes
             let allNotes = collectAllNotes(from: folderNode)
             if !allNotes.isEmpty {
-                Button {
-                    toggleFolder()
-                } label: {
-                    Image(systemName: getImage())
-                        .padding([.leading], 5)
-                        .frame(width: 23)
-                }
-                .buttonStyle(BorderlessButtonStyle())
+                NativeCheckbox(
+                    state: checkboxState(allNotes, isSelected: viewModel.isNoteSelected),
+                    accessibilityLabel: "Select \(folderNode.folder.name)",
+                    action: toggleFolder
+                )
+                .frame(width: trailingColumnWidth)
             } else {
                 // Show "empty" message where checkbox would be
                 Text("This folder is empty.")
                     .italic()
                     .foregroundColor(.secondary)
                     .font(.caption)
+                    .fixedSize()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -231,28 +306,21 @@ struct NoteRow: View {
     @EnvironmentObject var viewModel: NotesViewModel
     let note: NotesNote
 
-    private func getImage() -> String {
-        viewModel.isNoteSelected(note.id) ? "checkmark.square" : "square"
-    }
-
     var body: some View {
-        HStack {
-            Image(systemName: note.icon)
-                .padding([.leading], 5)
-                .frame(width: 20)
+        HStack(spacing: 6) {
+            FinderIconImage(image: FinderIcon.document)
             Text(note.title)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
 
-            Button {
-                viewModel.toggleNote(note.id)
-            } label: {
-                Image(systemName: getImage())
-                    .padding([.leading], 5)
-                    .frame(width: 23)
-            }
-            .buttonStyle(BorderlessButtonStyle())
+            NativeCheckbox(
+                state: viewModel.isNoteSelected(note.id) ? .on : .off,
+                accessibilityLabel: "Select \(note.title)",
+                action: { viewModel.toggleNote(note.id) }
+            )
+            .frame(width: trailingColumnWidth)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contextMenu {
@@ -289,6 +357,10 @@ struct NoteSelectorView: View {
     @EnvironmentObject var viewModel: NotesViewModel
     @Binding var showNoteSelectorView: Bool
 
+    private var showsList: Bool {
+        !viewModel.loadingState.isLoading && viewModel.accountsCount > 0
+    }
+
     var body: some View {
         VStack {
             Text("Select the accounts, folders, and notes that you would like to include in the export.")
@@ -310,19 +382,40 @@ struct NoteSelectorView: View {
                             AccountDisclosureGroup(accountNode: accountNode)
                         }
                     }
+                    .finderListStyle()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            .border(SwiftUI.Color.gray, width: 1)
+            // The list draws its own border; the loading and empty states
+            // need one to show the same frame.
+            .border(showsList ? SwiftUI.Color.clear : SwiftUI.Color(NSColor.separatorColor), width: 1)
             .padding([.top, .bottom], 5)
 
             HStack {
-                HStack {
-                    Image(systemName: "info.circle")
-                    Text("Notes that are locked with a password cannot be exported.")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "info.circle")
+                Text("Notes that are locked with a password cannot be exported.")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack {
+                // Recently Deleted notes are hidden from the tree (and the
+                // export) unless asked for, matching --include-deleted in the
+                // CLI. The tree is rebuilt in place rather than reloaded, so
+                // it stays open where it was.
+                Toggle("Include Recently Deleted", isOn: Binding(
+                    get: { viewModel.includeRecentlyDeleted },
+                    set: { newValue in
+                        Task {
+                            await viewModel.setIncludeRecentlyDeleted(newValue)
+                            sharedState.update()
+                        }
+                    }
+                ))
+                .disabled(sharedState.exporting || viewModel.loadingState.isLoading)
+                .help("Show notes from Recently Deleted under a Recently Deleted folder in each account, and export them there.")
+
+                Spacer()
 
                 Button {
                     sharedState.update() // Update counts before closing
@@ -332,13 +425,17 @@ struct NoteSelectorView: View {
                     Text("Done")
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .frame(maxWidth: .infinity)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear {
             // Update counts when the selector opens
             sharedState.update()
+        }
+        .onDisappear {
+            // The selector is the only place the selection changes.
+            viewModel.saveSelection()
         }
     }
 }

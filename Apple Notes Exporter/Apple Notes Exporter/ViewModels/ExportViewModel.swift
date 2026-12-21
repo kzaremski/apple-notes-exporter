@@ -72,6 +72,11 @@ enum ExportState: Equatable {
     }
 }
 
+/// The library refresh before an export read no notes at all while the
+/// selection was not empty. Handled like a failed read: the loaded selection is
+/// exported as is and nothing is pruned.
+private struct EmptyLibraryReadError: Error {}
+
 // MARK: - Export ViewModel
 
 @MainActor
@@ -82,6 +87,11 @@ class ExportViewModel: ObservableObject {
     @Published var shouldCancel: Bool = false
     @Published var exportLog: [String] = []
     @Published var configurations: ExportConfigurations
+
+    /// Per-note status for the Export Log window's tree view. Kept out of
+    /// this object's own published state so a view that shows the tree does
+    /// not redraw on every log line.
+    let statusTree: ExportStatusTree
 
     // MARK: - Statistics Tracking
 
@@ -118,6 +128,69 @@ class ExportViewModel: ObservableObject {
 
     private let logLock = NSLock()  // Thread-safe logging
 
+    /// Set by prepareStatusTree, so exportNotes keeps that tree rather than
+    /// clearing it.
+    private var statusTreePrepared = false
+
+    /// What the last folder run needs to export some of its notes again: the
+    /// settings, the output root and each note's place, as the run had them.
+    private struct RetryContext {
+        let format: ExportFormat
+        let includeAttachments: Bool
+        let configurations: ExportConfigurations
+        let outputURL: URL
+        let isSync: Bool
+        let placements: [NoteExportPlacement]
+        let hierarchy: [String: [String: [NotesNote]]]
+        let internalLinkMap: [String: String]
+        /// A sync run's manifest as the run left it in memory: healed,
+        /// holding every note the run wrote, and kept even when the run was
+        /// canceled or failed before saving it. The copy on disk can be the
+        /// one from before the run.
+        let syncTracker: SyncManifestTracker?
+    }
+
+    /// The settings a retry exports with: the finished run's, kept apart
+    /// from the user's `configurations` so the retry never changes (or
+    /// saves) what the user has chosen. Nil outside a retry.
+    private var retryConfigurations: ExportConfigurations?
+
+    /// The settings the export path reads.
+    private var activeConfigurations: ExportConfigurations {
+        retryConfigurations ?? configurations
+    }
+
+    /// True from the moment `exportNotes` starts until it returns. A
+    /// canceled run sets its state to `.cancelled` before its in-flight
+    /// notes have drained and before its tail has run, so the state alone
+    /// cannot say the run is over.
+    @Published private(set) var isRunningExport = false
+
+    /// Kept from the last run that wrote a folder tree. Nil for archive and
+    /// Single File runs, and for runs that failed before laying out notes.
+    private var retryContext: RetryContext?
+
+    /// The sync manifest's bytes on disk (empty when there is none) as the
+    /// last run or retry left them. A retry saves the run's manifest over the
+    /// one on disk, so it refuses when the file has changed since, for
+    /// example after a CLI or MCP sync into the same folder.
+    private var syncManifestOnDiskAfterRun: Data?
+
+    private static func syncManifestBytes(in directory: URL) -> Data {
+        (try? Data(contentsOf: directory.appendingPathComponent(SyncManifest.filename))) ?? Data()
+    }
+
+    private func rememberSyncManifestOnDisk() {
+        guard let context = retryContext, context.isSync else {
+            syncManifestOnDiskAfterRun = nil
+            return
+        }
+        syncManifestOnDiskAfterRun = Self.syncManifestBytes(in: context.outputURL)
+    }
+
+    /// True while `retryNotes` is running.
+    @Published private(set) var isRetrying = false
+
     // MARK: - Dependencies
 
     private let repository: NotesRepository
@@ -127,6 +200,7 @@ class ExportViewModel: ObservableObject {
     init(repository: NotesRepository = DatabaseNotesRepository()) {
         self.repository = repository
         self.configurations = ExportConfigurations.load()
+        self.statusTree = ExportStatusTree()
     }
 
     // MARK: - Configuration Management
@@ -151,21 +225,50 @@ class ExportViewModel: ObservableObject {
         _ notes: [NotesNote],
         toDirectory destinationURL: URL,
         format: ExportFormat,
-        includeAttachments: Bool = true
+        includeAttachments: Bool = true,
+        newNoteScope: NewNoteSelectionScope? = nil,
+        includeDeleted: Bool = false
     ) async {
-        // Reset state and clear log for new export
-        shouldCancel = false
-        exportLog = []
-        failedNotesCount = 0
-        failedAttachmentsCount = 0
-        lastExportArtifactURL = nil
+        var notes = notes
+        // A retry owns the status tree and the shared run state until it
+        // finishes. The sheet shows Cancel rather than starting an export
+        // then, so this is only a backstop.
+        guard !isRetrying else {
+            Logger.noteExport.warning("Export requested while a retry is running; ignored")
+            return
+        }
+        // The same for a run that is still draining after a cancel.
+        guard !isRunningExport else {
+            Logger.noteExport.warning("Export requested while another export is finishing; ignored")
+            return
+        }
+        isRunningExport = true
+        defer {
+            isRunningExport = false
+            rememberSyncManifestOnDisk()
+        }
+        // A new export replaces the last run the sheet could reopen.
+        clearRunState()
+        // Keep a tree laid out by prepareStatusTree just before the sheet
+        // opened; the layout is replaced once the library is re-read.
+        if !statusTreePrepared {
+            statusTree.reset()
+        }
+        statusTreePrepared = false
+        // Show an empty bar while the library is re-read and the selection is
+        // resolved, which can take a few seconds before the first note starts.
+        exportState = .exporting(ExportProgress(
+            current: 0,
+            total: notes.count,
+            message: "Preparing export..."
+        ))
         let startTime = Date()
 
         // A zip export writes the tree into a staging folder next to where the
         // archive will land, so the archive has a single tidy root and the
         // user's chosen folder is never littered with loose note files. The
         // staging folder is removed once the archive exists.
-        let archiveFormat = configurations.incrementalSync ? nil : configurations.archiveFormat
+        let archiveFormat = activeConfigurations.incrementalSync ? nil : activeConfigurations.archiveFormat
         let makeZip = archiveFormat != nil
 
         // In zip mode the destination may be the archive the user named in the
@@ -178,7 +281,7 @@ class ExportViewModel: ObservableObject {
         // itself buries the whole tree inside a folder called "Exported Notes.md"
         // and the final write then collides with that folder.
         let singleFileURL: URL? =
-            (!makeZip && configurations.concatenateOutput && format.supportsConcatenation)
+            (!makeZip && activeConfigurations.concatenateOutput && format.supportsConcatenation)
             ? concatenatedExportURL(destination: destinationURL, format: format)
             : nil
 
@@ -195,13 +298,32 @@ class ExportViewModel: ObservableObject {
             archiveURL = destinationURL
             outputURL = destinationURL
         }
+        // Per-note paths are recorded only for a folder tree. An archive's
+        // notes sit in a staging folder that is removed once it is archived,
+        // and Single File writes no file per note, so the artifact stands in.
+        // The folder the artifact lands in is what Show in Finder falls back
+        // to when the run ends without one.
+        if makeZip {
+            statusTree.beginOutput(kind: .archive, artifactFolderURL: archiveURL.deletingLastPathComponent())
+        } else if singleFileURL != nil {
+            statusTree.beginOutput(kind: .singleFile, artifactFolderURL: outputURL)
+        } else {
+            statusTree.beginOutput(kind: .folder)
+        }
 
         do {
             if makeZip {
                 try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
             }
             // Incremental sync: load existing manifest and filter to new/changed notes
-            let isSync = configurations.incrementalSync
+            let isSync = activeConfigurations.incrementalSync
+
+            // The selection was made against the snapshot the GUI loaded, which
+            // may be long out of date. Re-read NoteStore once and resolve the
+            // selection against it, so edits, deletions and (for a wholesale
+            // selection) new notes since launch are all seen. The same read
+            // supplies the library that pruning is judged against.
+            repository.invalidateCache()
             // Pruning must be judged against the whole library, not this run's
             // selection, or exporting a subset would delete the files of every
             // note the user did not happen to select this time.
@@ -210,16 +332,81 @@ class ExportViewModel: ObservableObject {
             // would say "the library contains nothing", and every previously
             // exported note would be pruned from disk as deleted.
             var libraryNoteIds: Set<String>?
-            if isSync {
-                do {
-                    libraryNoteIds = Set(try await repository.fetchNotes(includeDeleted: false).map(\.id))
-                } catch {
-                    libraryNoteIds = nil
-                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
-                    Logger.noteExport.warning(
-                        "Library read failed during incremental sync; skipping prune: \(error.localizedDescription, privacy: .public)"
-                    )
+            // Folders read alongside the library, reused by sync path healing
+            // below so both see the same snapshot.
+            var refreshedFolders: [NotesFolder]?
+            do {
+                // Deleted rows are fetched too, so a note the user deliberately
+                // selected from Recently Deleted still resolves. They are left
+                // out of the library that pruning compares against.
+                var library = try await repository.fetchNotes(includeDeleted: true)
+                // The live NoteStore can come back empty on the first read
+                // (TCC / WAL), as NotesViewModel.loadNotes also works around.
+                // Retry before trusting an empty read against a non-empty
+                // selection.
+                if library.isEmpty && !notes.isEmpty {
+                    for attempt in 1...3 {
+                        repository.invalidateCache()
+                        try await Task.sleep(nanoseconds: 400_000_000)
+                        Logger.noteExport.info("Retrying NoteStore read before export (attempt \(attempt + 1))")
+                        library = try await repository.fetchNotes(includeDeleted: true)
+                        if !library.isEmpty { break }
+                    }
                 }
+                if library.isEmpty && !notes.isEmpty {
+                    // Still empty: far likelier a failed read than a library
+                    // whose every selected note was deleted. Export the loaded
+                    // selection and leave libraryNoteIds nil so nothing is pruned.
+                    throw EmptyLibraryReadError()
+                }
+                if newNoteScope != nil {
+                    do {
+                        refreshedFolders = try await repository.fetchFolders()
+                    } catch {
+                        // Without the parent chain, a new note is matched only
+                        // against its own folder, not a selected ancestor.
+                        log("⚠︎ Could not read folders; notes created in subfolders since the library was loaded may be left out.")
+                        Logger.noteExport.warning(
+                            "Folder read failed during selection refresh: \(error.localizedDescription, privacy: .public)"
+                        )
+                    }
+                }
+                // With Recently Deleted included (the note selector toggle), a
+                // note trashed since it was selected is still exported, and a
+                // new note already in Recently Deleted can join a wholesale
+                // selection, as with --include-deleted in the CLI.
+                let refreshed = refreshSelection(
+                    notes, from: library, newNoteScope: newNoteScope, folders: refreshedFolders ?? [],
+                    includeDeleted: includeDeleted
+                )
+                let refreshedIds = Set(refreshed.map(\.id))
+                let originalIds = Set(notes.map(\.id))
+                let dropped = originalIds.subtracting(refreshedIds).count
+                let added = refreshedIds.subtracting(originalIds).count
+                if dropped > 0 {
+                    log("Skipping \(dropped) selected note(s) deleted from Apple Notes since the library was loaded")
+                }
+                if added > 0 {
+                    log("Including \(added) note(s) created since the library was loaded")
+                }
+                notes = refreshed
+                if isSync {
+                    // Same pool the CLI, MCP and Shortcuts prune against: with
+                    // Recently Deleted included, its notes are still part of
+                    // the library and their files are kept.
+                    libraryNoteIds = Set(library.filter { includeDeleted || !$0.isDeleted }.map(\.id))
+                }
+            } catch {
+                libraryNoteIds = nil
+                if error is EmptyLibraryReadError {
+                    log("⚠︎ The library read came back empty; exporting the notes as loaded"
+                        + (isSync ? " and skipping pruning this run." : "."))
+                } else if isSync {
+                    log("⚠︎ Could not read the full library; deleted notes will not be pruned this run.")
+                }
+                Logger.noteExport.warning(
+                    "Library refresh failed; exporting the loaded selection and skipping prune: \(error.localizedDescription, privacy: .public)"
+                )
             }
             let existingManifest = isSync ? SyncManifest.load(from: outputURL) : nil
             let syncTracker: SyncManifestTracker?
@@ -227,12 +414,39 @@ class ExportViewModel: ObservableObject {
             let notesToExport: [NotesNote]
             var activeManifest = existingManifest
             if isSync, var manifest = existingManifest {
+                // Read what can still fail before anything is deleted below,
+                // so a failed read leaves the folder as it was.
+                let accounts = try await repository.fetchAccounts()
+                let folders: [NotesFolder]
+                if let refreshedFolders {
+                    folders = refreshedFolders
+                } else {
+                    folders = try await repository.fetchFolders()
+                }
+
+                // A folder last synced in another format: remove the old files
+                // the manifest lists for the selected notes so they are
+                // written again in this format.
+                let formatChange = applySyncFormatChange(
+                    manifest: &manifest, selected: notes, format: format, outputRoot: outputURL
+                )
+                if let message = formatChange.logMessage(newFormat: format) {
+                    log(message)
+                }
+                for failure in formatChange.failed {
+                    log("⚠︎ Could not remove \(failure.paths.joined(separator: ", ")); that note keeps its old format until the next sync")
+                    Logger.noteExport.warning("Format change cleanup failed for \(failure.paths.count) file(s)")
+                }
+                if !formatChange.reexportedNoteIds.isEmpty {
+                    // Record the deletions now, so the manifest on disk matches
+                    // the folder even if the export below fails partway.
+                    try manifest.save(to: outputURL)
+                }
+
                 // Repair entries that point somewhere the note no longer
                 // belongs. Older versions parked unresolvable notes in
                 // "Unknown Folder" and then overwrote them there forever; the
                 // same applies to a note moved between folders in Apple Notes.
-                let accounts = try await repository.fetchAccounts()
-                let folders = try await repository.fetchFolders()
                 var accountLookup: [String: String] = [:]
                 for account in accounts { accountLookup[account.id] = account.name }
                 var folderLookup: [String: NotesFolder] = [:]
@@ -250,7 +464,8 @@ class ExportViewModel: ObservableObject {
                 }
                 activeManifest = manifest
 
-                notesToExport = manifest.notesNeedingExport(from: notes)
+                let skipped = formatChange.skippedNoteIds
+                notesToExport = manifest.notesNeedingExport(from: notes).filter { !skipped.contains($0.id) }
                 // Start from existing manifest so we preserve entries for unchanged notes
                 syncTracker = SyncManifestTracker(manifest: manifest)
                 if notesToExport.isEmpty {
@@ -263,7 +478,12 @@ class ExportViewModel: ObservableObject {
                     await syncTracker!.finishRun(pruned: removed)
                     let updatedManifest = await syncTracker!.getManifest()
                     try updatedManifest.save(to: outputURL)
-                    log("✓ All notes are up to date, nothing to export")
+                    lastExportArtifactURL = outputURL
+                    statusTree.setArtifact(outputURL)
+                    log(removed.isEmpty
+                        ? "✓ All notes are up to date, nothing to export"
+                        : "✓ All present notes are up to date; pruned \(removed.count) deleted note(s)")
+                    statusTree.finishUpToDate(unchangedCount: notes.count)
                     exportState = .completed(ExportStatistics(
                         successfulNotes: 0,
                         failedNotes: 0,
@@ -275,7 +495,7 @@ class ExportViewModel: ObservableObject {
                 log("Incremental sync: \(notesToExport.count) new/changed notes of \(notes.count) total")
             } else {
                 notesToExport = notes
-                syncTracker = isSync ? SyncManifestTracker(manifest: .empty()) : nil
+                syncTracker = isSync ? SyncManifestTracker(manifest: .empty(format: format)) : nil
             }
 
             // Start exporting
@@ -305,6 +525,10 @@ class ExportViewModel: ObservableObject {
 
             // Flatten notes with their folder paths for concurrent export
             let notesWithPaths = flattenExportHierarchy(hierarchy, outputRoot: outputURL)
+            statusTree.replaceLayout(with: notesWithPaths)
+            if isSync {
+                statusTree.setHeaderSummary(ExportStatusTree.unchangedSummary(notes.count - notesToExport.count))
+            }
 
             // Pre-allocate filenames so applenotes:note/UUID internal links can be
             // rewritten to actual relative file paths during rendering.
@@ -314,15 +538,34 @@ class ExportViewModel: ObservableObject {
                 notesWithPaths: simplifiedPairs,
                 outputRoot: outputURL,
                 format: format,
-                addDatePrefix: configurations.addDateToFilename,
-                dateFormat: configurations.filenameDateFormat.rawValue,
-                existingManifest: existingManifest
+                addDatePrefix: activeConfigurations.addDateToFilename,
+                dateFormat: activeConfigurations.filenameDateFormat.rawValue,
+                existingManifest: activeManifest,
+                avoidFilesOnDisk: isSync
             )
             defer { self.internalLinkMap = [:] }
 
+            // A folder run can export its failed notes again later, into the
+            // same paths. An archive's staging folder is gone once the run
+            // ends and a Single File cannot be patched note by note.
+            if !makeZip && singleFileURL == nil {
+                retryContext = RetryContext(
+                    format: format,
+                    includeAttachments: includeAttachments,
+                    configurations: activeConfigurations,
+                    outputURL: outputURL,
+                    isSync: isSync,
+                    placements: notesWithPaths,
+                    hierarchy: hierarchy,
+                    internalLinkMap: internalLinkMap,
+                    syncTracker: syncTracker
+                )
+                statusTree.setRetryAvailable(true)
+            }
+
             // Check if we should concatenate all notes into a single file
             let canConcatenate = format.supportsConcatenation
-            if configurations.concatenateOutput && canConcatenate {
+            if activeConfigurations.concatenateOutput && canConcatenate {
                 try await exportNotesConcatenated(
                     notesWithPaths,
                     format: format,
@@ -347,16 +590,26 @@ class ExportViewModel: ObservableObject {
                 )
             }
 
-            // Check if export was cancelled before marking as completed
+            // Check if export was canceled before marking as completed
             guard !shouldCancel else {
-                // State already set to .cancelled in exportNotesConcurrently
+                // State already set to .cancelled in exportNotesConcurrently.
+                // Settled only now, after the task group has drained, so the
+                // in-flight notes have already reported.
+                statusTree.finishCancelled()
                 return
             }
 
             // Set folder timestamps based on their notes. Single File writes no
             // folder tree, and stamping paths that were never created throws.
+            // A volume that refuses dates (some network shares) must not fail
+            // an export whose files were all written.
             if singleFileURL == nil {
-                try await setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                do {
+                    try setExportFolderTimestamps(hierarchy: hierarchy, outputURL: outputURL)
+                } catch {
+                    log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
+                    Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription)")
+                }
             }
 
             // Prune deleted notes from manifest, remove their files, then save.
@@ -376,7 +629,7 @@ class ExportViewModel: ObservableObject {
             // Not when concatenating: there is no exported tree to index, and
             // outputURL is then the folder the user saved the file into, so
             // this would write an index.html into every directory under it.
-            if format == .html && !configurations.concatenateOutput && configurations.html.writeFolderIndexes {
+            if format == .html && !activeConfigurations.concatenateOutput && activeConfigurations.html.writeFolderIndexes {
                 try writeHTMLFolderIndexes(underRoot: outputURL)
             }
 
@@ -388,6 +641,7 @@ class ExportViewModel: ObservableObject {
             }
 
             lastExportArtifactURL = (makeZip || singleFileURL != nil) ? archiveURL : outputURL
+            statusTree.setArtifact(lastExportArtifactURL)
 
             // Export completed successfully
             let successfulNotes = notesToExport.count - failedNotesCount
@@ -397,6 +651,7 @@ class ExportViewModel: ObservableObject {
                 failedAttachments: failedAttachmentsCount,
                 completionDate: Date()
             ))
+            statusTree.finishCompleted()
             Logger.noteExport.info("Export completed: \(successfulNotes) successful, \(self.failedNotesCount) failed notes, \(self.failedAttachmentsCount) failed attachments")
 
         } catch {
@@ -404,6 +659,7 @@ class ExportViewModel: ObservableObject {
                 try? FileManager.default.removeItem(at: outputURL)
             }
             exportState = .error(error.localizedDescription)
+            statusTree.finishFailed(error.localizedDescription)
             Logger.noteExport.error("Export failed: \(error.localizedDescription)")
         }
     }
@@ -420,8 +676,19 @@ class ExportViewModel: ObservableObject {
         outputRootURL: URL? = nil
     ) async throws {
         let tracker = ExportProgressTracker()
+        // Time the notes themselves. startTime is when Export was clicked,
+        // which also counts the library re-read and inflates early estimates.
+        let notesStart = Date()
+        // Each note's cost, known up front, so the estimate can weigh what is
+        // left rather than count it.
+        var costs: [String: Double] = [:]
+        for entry in notesWithPaths {
+            costs[entry.note.id] = ExportTimeEstimator.cost(of: entry.note, includeAttachments: includeAttachments)
+        }
+        var estimator = ExportTimeEstimator(totalWork: costs.values.reduce(0, +))
 
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        // Each task returns its note's id so the estimator can credit its cost.
+        try await withThrowingTaskGroup(of: String.self) { group in
             var iterator = notesWithPaths.makeIterator()
             var activeTaskCount = 0
 
@@ -441,17 +708,18 @@ class ExportViewModel: ObservableObject {
                         folderName: noteWithPath.folderName,
                         accountName: noteWithPath.accountName
                     )
+                    return noteWithPath.note.id
                 }
                 activeTaskCount += 1
             }
 
             // Process completed tasks and launch new ones
-            for try await _ in group {
+            for try await finishedId in group {
                 // Check for cancellation
                 if shouldCancel {
                     group.cancelAll()
                     exportState = .cancelled
-                    Logger.noteExport.info("Export cancelled by user")
+                    Logger.noteExport.info("Export canceled by user")
                     return
                 }
 
@@ -463,16 +731,13 @@ class ExportViewModel: ObservableObject {
                 failedNotesCount = stats.failedNotes
                 failedAttachmentsCount = stats.failedAttachments
 
-                // Calculate time remaining
-                let elapsedTime = Date().timeIntervalSince(startTime)
-                let timePerNote = elapsedTime / Double(completed)
-                let remainingNotes = totalNotes - completed
-                let estimatedRemaining = timePerNote * Double(remainingNotes)
-
-                // Update progress message
-                let message = completed >= 10
-                    ? "Exporting notes \(completed) of \(totalNotes) (\(formatTimeRemaining(estimatedRemaining)) remaining)"
-                    : "Exporting notes \(completed) of \(totalNotes)"
+                let elapsed = Date().timeIntervalSince(notesStart)
+                estimator.noteFinished(cost: costs[finishedId] ?? 1, elapsed: elapsed)
+                let message = Self.progressMessage(
+                    completed: completed,
+                    total: totalNotes,
+                    remaining: estimator.remaining(elapsed: elapsed)
+                )
 
                 exportState = .exporting(ExportProgress(
                     current: completed,
@@ -496,6 +761,7 @@ class ExportViewModel: ObservableObject {
                             folderName: noteWithPath.folderName,
                             accountName: noteWithPath.accountName
                         )
+                        return noteWithPath.note.id
                     }
                 }
             }
@@ -517,7 +783,7 @@ class ExportViewModel: ObservableObject {
         for (index, noteWithPath) in notesWithPaths.enumerated() {
             guard !shouldCancel else {
                 exportState = .cancelled
-                Logger.noteExport.info("Export cancelled by user")
+                Logger.noteExport.info("Export canceled by user")
                 return
             }
 
@@ -529,6 +795,7 @@ class ExportViewModel: ObservableObject {
                 message: "Processing note \(index + 1) of \(totalNotes)..."
             ))
 
+            statusTree.setStatus(note.id, .exporting)
             do {
                 // Export attachments if needed (into the output root directory)
                 var attachmentPaths: [String: String] = [:]
@@ -541,12 +808,15 @@ class ExportViewModel: ObservableObject {
                         noteTitle: note.title,
                         creationDate: note.creationDate,
                         modificationDate: note.modificationDate,
-                        sharedAttachmentsFolder: configurations.sharedAttachmentsFolder,
+                        sharedAttachmentsFolder: activeConfigurations.sharedAttachmentsFolder,
                         repository: repository
                     )
                     attachmentPaths = attachments.paths
                     failedAttachmentsCount += attachments.failures
-                    for event in attachments.events { log(event.message) }
+                    statusTree.recordAttachmentFailures(attachments.failures, for: note.id)
+                    for event in attachments.events {
+                        log(event.message, item: note.id, isWarning: event.severity == .warning)
+                    }
                 }
 
                 // Generate content for this note
@@ -560,11 +830,14 @@ class ExportViewModel: ObservableObject {
                     concatenating: true
                 )
                 contentParts.append(content)
-                log("✓ Processed note: \(note.title)")
+                log("✓ Processed note: \(note.title)", item: note.id)
+                // Nothing is on disk until the combined file is written.
+                statusTree.setStatus(note.id, .processed)
             } catch {
                 failedNotesCount += 1
-                log("✗ Failed to process note '\(note.title)': \(error.localizedDescription)")
-                Logger.noteExport.error("Failed to process note for concatenation: \(note.title) - \(error.localizedDescription)")
+                log("✗ Failed to process note '\(note.title)': \(error.localizedDescription)", item: note.id)
+                statusTree.setStatus(note.id, .failed)
+                Logger.noteExport.error("Failed to process note \(note.id) for concatenation: \(error.localizedDescription)")
             }
         }
 
@@ -585,7 +858,7 @@ class ExportViewModel: ObservableObject {
 
         if format == .pdf {
             // For PDF, the concatenated content is HTML — render it
-            let pdfConfig = configurations.pdf
+            let pdfConfig = activeConfigurations.pdf
             let pageSize = pdfConfig.pageSize.dimensions
             let margins = pdfConfig.htmlConfiguration.toPDFEdgeInsets()
             let pdfConfiguration = HtmlToPdf.PDFConfiguration(
@@ -609,6 +882,7 @@ class ExportViewModel: ObservableObject {
         }
 
         log("✓ Exported concatenated file: \(fileURL.lastPathComponent)")
+        statusTree.resolveProcessed(as: .succeeded)
     }
 
     /// Export a single note concurrently (non-throwing wrapper for TaskGroup)
@@ -624,8 +898,9 @@ class ExportViewModel: ObservableObject {
         folderName: String? = nil,
         accountName: String? = nil
     ) async {
+        statusTree.setStatus(note.id, .exporting)
         do {
-            try await exportNoteSafely(
+            let output = try await exportNoteSafely(
                 note,
                 toDirectory: directory,
                 format: format,
@@ -638,7 +913,19 @@ class ExportViewModel: ObservableObject {
                 accountName: accountName
             )
             _ = await tracker.noteCompleted()
+            statusTree.recordOutput(output, for: note.id)
+            statusTree.setStatus(note.id, .succeeded)
         } catch {
+            // A note interrupted by a cancel is not a failed note: it is not
+            // counted as failed and gets no red log line, so the tree, the
+            // log and the statistics agree. The tree never downgrades a final
+            // status, so this also cannot undo a cancel that was settled first.
+            let terminal = ExportStatusTree.terminalStatus(for: error, cancelRequested: shouldCancel)
+            statusTree.setStatus(note.id, terminal)
+            if terminal == .cancelled {
+                log("Canceled export of note '\(note.title)'", item: note.id)
+                return
+            }
             await tracker.noteFailed()
 
             // Build detailed error message for user logs
@@ -659,12 +946,14 @@ class ExportViewModel: ObservableObject {
             }
 
             let detailedMessage = "✗ Failed to export note - " + errorDetails.joined(separator: ", ")
-            log(detailedMessage)
+            log(detailedMessage, item: note.id)
             Logger.noteExport.error("Failed to export note: \(errorDetails.joined(separator: ", "))")
         }
     }
 
-    /// Export a single note to disk (thread-safe version for concurrent export)
+    /// Export a single note to disk (thread-safe version for concurrent export).
+    /// Returns where the note and its attachments were written.
+    @discardableResult
     private func exportNoteSafely(
         _ note: NotesNote,
         toDirectory directory: URL,
@@ -676,7 +965,7 @@ class ExportViewModel: ObservableObject {
         outputRootURL: URL? = nil,
         folderName: String? = nil,
         accountName: String? = nil
-    ) async throws {
+    ) async throws -> ExportNoteOutput {
         // Check for cancellation before starting export
         try Task.checkCancellation()
 
@@ -699,9 +988,9 @@ class ExportViewModel: ObservableObject {
         } else {
             // Fallback: generate unique filename by hitting the filesystem
             let baseFilename: String
-            if configurations.addDateToFilename {
+            if activeConfigurations.addDateToFilename {
                 let formatter = DateFormatter()
-                formatter.dateFormat = configurations.filenameDateFormat.rawValue
+                formatter.dateFormat = activeConfigurations.filenameDateFormat.rawValue
                 let datePrefix = formatter.string(from: note.creationDate)
                 baseFilename = "\(datePrefix) \(note.sanitizedFileName)"
             } else {
@@ -730,14 +1019,17 @@ class ExportViewModel: ObservableObject {
                 noteTitle: note.title,
                 creationDate: note.creationDate,
                 modificationDate: note.modificationDate,
-                sharedAttachmentsFolder: configurations.sharedAttachmentsFolder,
+                sharedAttachmentsFolder: activeConfigurations.sharedAttachmentsFolder,
                 repository: repository,
                 tracker: tracker
             )
             attachmentPaths = attachments.paths
+            statusTree.recordAttachmentFailures(attachments.failures, for: note.id)
             // Drained here, back on the main actor, so these lines still
             // precede the note's own "✓ Exported" line as they always did.
-            for event in attachments.events { log(event.message) }
+            for event in attachments.events {
+                log(event.message, item: note.id, isWarning: event.severity == .warning)
+            }
         }
 
         // Vector handwriting: redraw the note's paper canvas as real paths.
@@ -746,7 +1038,7 @@ class ExportViewModel: ObservableObject {
         var vectorPages: Int?
         if format == .pdfVector {
             try Task.checkCancellation()
-            vectorPages = try writePaperVectorPDF(for: note, to: fileURL, configuration: configurations.pdfVector)
+            vectorPages = try writePaperVectorPDF(for: note, to: fileURL, configuration: activeConfigurations.pdfVector)
         }
 
         // Handle PDF export separately (binary format, requires WebKit).
@@ -754,16 +1046,16 @@ class ExportViewModel: ObservableObject {
         // otherwise a note it had already written would fall through to the
         // DOCX/ODT/EPUB branch and be overwritten.
         if let vectorPages {
-            log("✓ Exported Vector PDF: \(note.title) (\(vectorPages) page\(vectorPages == 1 ? "" : "s"), vector)")
+            log("✓ Exported Vector PDF: \(note.title) (\(vectorPages) page\(vectorPages == 1 ? "" : "s"), vector)", item: note.id)
         } else if format == .pdf || format == .pdfVector {
             if format == .pdfVector {
-                log("• No handwriting in \(note.title); exporting as a regular PDF")
+                log("• No handwriting in \(note.title); exporting as a regular PDF", item: note.id)
             }
             // Check for cancellation before expensive PDF generation
             try Task.checkCancellation()
 
             // Use PDF configuration
-            let pdfConfig = configurations.pdf
+            let pdfConfig = activeConfigurations.pdf
 
             // Apply page size and margin configuration
             let pageSize = pdfConfig.pageSize.dimensions
@@ -806,28 +1098,34 @@ class ExportViewModel: ObservableObject {
                 group.cancelAll()
             }
 
-            log("✓ Exported PDF: \(note.title)")
+            log("✓ Exported PDF: \(note.title)", item: note.id)
         } else if format.isBinaryFormat {
             // Binary ZIP-based formats (DOCX, ODT, EPUB)
             try Task.checkCancellation()
             let data = try await generateBinaryContent(for: note, format: format, attachmentPaths: attachmentPaths, exportDirectory: directory)
             try data.write(to: fileURL)
-            log("✓ Exported \(format.rawValue): \(note.title)")
+            log("✓ Exported \(format.rawValue): \(note.title)", item: note.id)
         } else {
             // Generate content based on format
             let content = try await generateContent(for: note, format: format, attachmentPaths: attachmentPaths, exportDirectory: directory, folderName: folderName, accountName: accountName)
 
             // Write to file
             try content.write(to: fileURL, atomically: true, encoding: .utf8)
-            log("✓ Exported note: \(note.title)")
+            log("✓ Exported note: \(note.title)", item: note.id)
             if format == .enex,
                let warning = ENEXLimits.oversizeWarning(title: note.title, byteCount: content.utf8.count) {
-                log("⚠︎ \(warning)")
+                log(warning, item: note.id, isWarning: true)
             }
         }
 
-        // Set file timestamps to match note's creation and modification dates
-        try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        // Set file timestamps to match note's creation and modification dates.
+        // The note itself was written, so a volume that refuses dates (some
+        // network shares) is worth a warning, not a failed note.
+        do {
+            try setExportFileTimestamps(fileURL, creationDate: note.creationDate, modificationDate: note.modificationDate)
+        } catch {
+            log("⚠︎ Could not set file dates for \(note.title): \(error.localizedDescription)")
+        }
 
         // Record in sync manifest if tracking
         if let syncTracker = syncTracker, let rootURL = outputRootURL {
@@ -845,6 +1143,158 @@ class ExportViewModel: ObservableObject {
                 attachmentPaths: attachmentRelPaths
             )
         }
+
+        // The same folder exportNoteAttachments wrote into.
+        let attachmentFolderURL: URL? = attachmentPaths.isEmpty ? nil : attachmentExportLocation(
+            sharedDump: activeConfigurations.sharedAttachmentsFolder,
+            outputRoot: outputRootURL ?? directory,
+            noteDirectory: directory,
+            noteBaseName: uniqueBaseName,
+            filename: "placeholder"
+        ).directory
+        return ExportNoteOutput(fileURL: fileURL, attachmentFolderURL: attachmentFolderURL)
+    }
+
+    // MARK: - Retry
+
+    /// Export some of the finished run's failed or canceled notes again,
+    /// with the run's format, settings and output root, into the paths the
+    /// run gave them. Their tree rows, the progress line and the log update
+    /// as in a run, and a sync's manifest records the notes that now exist.
+    ///
+    /// Does nothing while an export or another retry is running, for an
+    /// archive or Single File run, or when none of `noteIds` failed or was
+    /// canceled.
+    func retryNotes(_ noteIds: [String]) async {
+        guard let context = retryContext, !isBusy else { return }
+        if context.isSync, Self.syncManifestBytes(in: context.outputURL) != syncManifestOnDiskAfterRun {
+            // Saving the run's manifest now would drop what the later sync
+            // recorded, and the run's paths may no longer be right.
+            retryContext = nil
+            statusTree.setRetryAvailable(false)
+            log("⚠︎ The output folder was synced again after this export, so its failed notes cannot be retried. Run the export again.")
+            Logger.noteExport.info("Retry refused: the sync manifest changed since the run")
+            return
+        }
+        let requested = Set(noteIds)
+        let candidates = context.placements.filter { placement in
+            guard requested.contains(placement.note.id) else { return false }
+            let status = statusTree.status(of: placement.note.id)
+            return status == .failed || status == .cancelled
+        }
+        let resetIds = Set(statusTree.prepareRetry(candidates.map(\.note.id)))
+        let placements = candidates.filter { resetIds.contains($0.note.id) }
+        guard !placements.isEmpty else { return }
+
+        isRetrying = true
+        // The run's settings, not whatever the settings say now. The user's
+        // `configurations` are left alone, so nothing the view saves on a
+        // settings change can pick up the run's.
+        retryConfigurations = context.configurations
+        // The run's link targets, so links to and from these notes resolve
+        // to the same files they did in the run.
+        internalLinkMap = context.internalLinkMap
+        defer {
+            internalLinkMap = [:]
+            retryConfigurations = nil
+            isRetrying = false
+            rememberSyncManifestOnDisk()
+        }
+
+        shouldCancel = false
+        failedNotesCount = 0
+        failedAttachmentsCount = 0
+        let count = placements.count
+        let noun = count == 1 ? "note" : "notes"
+        exportState = .exporting(ExportProgress(current: 0, total: count, message: "Retrying \(count) \(noun)..."))
+        log("Retrying \(count) \(noun)")
+        Logger.noteExport.info("Retrying \(count) notes")
+
+        let outputURL = context.outputURL
+        let format = context.format
+        do {
+            // The folders may have been removed since, or never made if the
+            // run failed early.
+            for placement in placements {
+                try FileManager.default.createDirectory(at: placement.folderURL, withIntermediateDirectories: true)
+            }
+
+            // The manifest the run worked from, not the one on disk: a
+            // canceled or failed sync never saved its own, so the disk copy
+            // can still list a moved note at the path the run gave up (and
+            // whose name the run may have handed to another note), and lacks
+            // the notes the run wrote. A retried note that was synced before
+            // is written over its old file.
+            let syncTracker = context.syncTracker
+            let manifest: SyncManifest? = await syncTracker?.getManifest()
+
+            try await exportNotesConcurrently(
+                placements,
+                format: format,
+                includeAttachments: context.includeAttachments,
+                totalNotes: count,
+                startTime: Date(),
+                syncTracker: syncTracker,
+                syncManifest: manifest,
+                outputRootURL: outputURL
+            )
+
+            // Saved even when canceled: it only gains notes whose files were
+            // written, and leaving them out would have the next sync write
+            // them a second time beside the first. That includes the run's
+            // own notes when the run never got to save it.
+            if let syncTracker {
+                await syncTracker.finishRun(pruned: [])
+                try await syncTracker.getManifest().save(to: outputURL)
+                log("✓ Sync manifest saved")
+            }
+
+            guard !shouldCancel else {
+                statusTree.finishCancelled()
+                exportState = .cancelled
+                Logger.noteExport.info("Retry canceled by user")
+                return
+            }
+
+            // Writing the notes moved their folders' dates.
+            do {
+                try setExportFolderTimestamps(hierarchy: context.hierarchy, outputURL: outputURL)
+            } catch {
+                log("⚠︎ Could not set folder dates: \(error.localizedDescription)")
+                Logger.noteExport.warning("Folder timestamps failed: \(error.localizedDescription)")
+            }
+            if format == .html && activeConfigurations.html.writeFolderIndexes {
+                try writeHTMLFolderIndexes(underRoot: outputURL)
+            }
+
+            lastExportArtifactURL = outputURL
+            statusTree.setArtifact(outputURL)
+            finishRetry()
+        } catch {
+            exportState = .error(error.localizedDescription)
+            statusTree.finishFailed(error.localizedDescription)
+            Logger.noteExport.error("Retry failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Settle the run after a retry from the whole tree, not just the notes
+    /// retried: notes a canceled run never reached and that were not retried
+    /// still leave it canceled.
+    private func finishRetry() {
+        let overall = statusTree.overallCounts
+        if overall[.cancelled] > 0 {
+            statusTree.finishCancelled()
+            exportState = .cancelled
+        } else {
+            exportState = .completed(ExportStatistics(
+                successfulNotes: overall[.succeeded] + overall[.warning],
+                failedNotes: overall[.failed],
+                failedAttachments: statusTree.totalFailedAttachments,
+                completionDate: Date()
+            ))
+            statusTree.finishCompleted()
+        }
+        Logger.noteExport.info("Retry finished: \(overall[.failed]) failed, \(overall[.cancelled]) canceled notes in the run")
     }
 
     /// Cancel the current export operation
@@ -852,10 +1302,50 @@ class ExportViewModel: ObservableObject {
         shouldCancel = true
     }
 
-    /// Reset export state
-    func reset() {
+    /// True while an export or a retry is running, including a canceled
+    /// export that is still draining its in-flight notes.
+    var isBusy: Bool {
+        exportState.isExporting || isRetrying || isRunningExport
+    }
+
+    /// Whether there is a finished run the export sheet can show again:
+    /// one that completed, was canceled or failed, and is not being
+    /// retried. Closing the sheet keeps the run; only a new export (or
+    /// `clearLastRun`) drops it.
+    var hasFinishedRun: Bool {
+        guard !isRetrying, !isRunningExport else { return false }
+        switch exportState {
+        case .completed, .cancelled, .error:
+            return true
+        case .idle, .exporting:
+            return false
+        }
+    }
+
+    /// Forget the last run: its state, log, status tree, artifact and what a
+    /// retry would need. Refused while an export or a retry is running, since
+    /// that run still writes into all of these.
+    func clearLastRun() {
+        guard !isBusy else {
+            Logger.noteExport.warning("Clearing the last run was requested while one is running; ignored")
+            return
+        }
+        clearRunState()
+        statusTree.reset()
+        statusTreePrepared = false
         exportState = .idle
+    }
+
+    /// Everything a run leaves behind except its status tree and state, which
+    /// the callers handle themselves (exportNotes keeps a prepared tree).
+    private func clearRunState() {
+        retryContext = nil
+        statusTree.setRetryAvailable(false)
         shouldCancel = false
+        exportLog = []
+        failedNotesCount = 0
+        failedAttachmentsCount = 0
+        lastExportArtifactURL = nil
     }
 
     /// Prune manifest entries for notes that have left Apple Notes, and delete
@@ -874,14 +1364,24 @@ class ExportViewModel: ObservableObject {
         guard let presentIds = prunePresentNoteIds(
             libraryNoteIds: libraryNoteIds,
             selectedNoteIds: selected.map(\.id)
-        ) else { return [] }
+        ) else {
+            if libraryNoteIds?.isEmpty == true {
+                log("⚠︎ The library read came back empty; deleted notes will not be pruned this run.")
+            }
+            return []
+        }
 
-        let removed = await tracker.pruneDeleted(presentNoteIds: presentIds)
-        for pruned in removed {
-            deleteExportedNoteFiles(outputRoot: outputRoot, entry: pruned.entry)
+        let outcome = await pruneDeletedExports(
+            tracker: tracker, presentNoteIds: presentIds, outputRoot: outputRoot
+        )
+        for pruned in outcome.removed {
             log("✓ Pruned deleted note: \(pruned.entry.exportedPath)")
         }
-        return removed
+        for failure in outcome.failed {
+            log("⚠︎ Could not remove \(failure.paths.joined(separator: ", ")); will retry on the next sync")
+            Logger.noteExport.warning("Prune failed for \(failure.paths.count) file(s)")
+        }
+        return outcome.removed
     }
 
     /// Add a log entry (thread-safe)
@@ -892,13 +1392,24 @@ class ExportViewModel: ObservableObject {
         exportLog.append("[\(timestamp)] \(message)")
     }
 
+    /// Log a line that belongs to one note, and keep it with that note in the
+    /// status tree so its detail popover can show it.
+    ///
+    /// A warning line gets the warning marker if it has none, so the Errors
+    /// Only filter keeps it (attachment timestamp warnings arrive unmarked).
+    private func log(_ message: String, item noteId: String, isWarning: Bool = false) {
+        let line = isWarning ? ExportLogLine.warning(message) : message
+        log(line)
+        statusTree.addMessage(line, for: noteId, isWarning: isWarning)
+    }
+
     // MARK: - Content Generation
 
     /// Generate content for a note in the specified format
     /// Render one note as text in the given format.
     ///
     /// This used to be a switch of its own, parallel to the CLI's. They drifted:
-    /// the app's honoured `concatenating` for ENEX only, so a Single File XML or
+    /// the app's honored `concatenating` for ENEX only, so a Single File XML or
     /// OPML export nested a whole document per note inside the wrapper, and the
     /// per-format HTML settings were spelled out again in each case.
     private func generateContent(
@@ -937,9 +1448,9 @@ class ExportViewModel: ObservableObject {
             accountName: accountName,
             concatenating: concatenating,
             attachmentResources: resources,
-            rtfFontFamily: configurations.rtf.fontFamily.rtfFontName,
-            rtfFontSize: configurations.rtf.fontSizePoints,
-            latexTemplate: configurations.latex.template
+            rtfFontFamily: activeConfigurations.rtf.fontFamily.rtfFontName,
+            rtfFontSize: activeConfigurations.rtf.fontSizePoints,
+            latexTemplate: activeConfigurations.latex.template
         )
     }
 
@@ -948,7 +1459,7 @@ class ExportViewModel: ObservableObject {
         // Force inline base64 image embedding so the DOCX/ODT converters
         // can extract image bytes from the HTML and package them inside
         // the ZIP regardless of the user's HTML preferences.
-        var binaryHTMLConfig = configurations.html
+        var binaryHTMLConfig = activeConfigurations.html
         binaryHTMLConfig.embedImagesInline = true
         binaryHTMLConfig.linkEmbeddedImages = false
 
@@ -962,9 +1473,9 @@ class ExportViewModel: ObservableObject {
 
         switch format {
         case .docx:
-            return noteWithHTML.toDOCX()
+            return noteWithHTML.toDOCX(configuration: activeConfigurations.docx)
         case .odt:
-            return noteWithHTML.toODT()
+            return noteWithHTML.toODT(configuration: activeConfigurations.docx)
         case .epub:
             return noteWithHTML.toEPUB()
         default:
@@ -1009,8 +1520,8 @@ class ExportViewModel: ObservableObject {
         // Shared with the CLI so the two cannot disagree about, say, whether
         // Markdown carries its images inline.
         let htmlConfig = config
-            ?? targetFormat.map { htmlConfiguration(for: $0, base: configurations.html) }
-            ?? configurations.html
+            ?? targetFormat.map { htmlConfiguration(for: $0, base: activeConfigurations.html) }
+            ?? activeConfigurations.html
 
         // Generate HTML on-demand during export if not already present
         let htmlBody: String
@@ -1086,10 +1597,18 @@ class ExportViewModel: ObservableObject {
 
     /// Organize notes by account and folder hierarchy
     private func organizeNotesByHierarchy(_ notes: [NotesNote]) async throws -> [String: [String: [NotesNote]]] {
-        var hierarchy: [String: [String: [NotesNote]]] = [:]
-
         let accounts = try await repository.fetchAccounts()
         let folders = try await repository.fetchFolders()
+        return Self.groupNotesForExport(notes, accounts: accounts, folders: folders)
+    }
+
+    /// Notes by account name, then export folder path.
+    static func groupNotesForExport(
+        _ notes: [NotesNote],
+        accounts: [NotesAccount],
+        folders: [NotesFolder]
+    ) -> [String: [String: [NotesNote]]] {
+        var hierarchy: [String: [String: [NotesNote]]] = [:]
 
         var accountLookup: [String: String] = [:]
         for account in accounts { accountLookup[account.id] = account.name }
@@ -1098,7 +1617,7 @@ class ExportViewModel: ObservableObject {
         for folder in folders { folderLookup[folder.id] = folder }
 
         for note in notes {
-            let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? "Unknown Account")
+            let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? unknownAccountName)
             let folderPath = buildExportFolderPath(folderId: note.folderId, folderLookup: folderLookup, accountId: note.accountId, isDeleted: note.isDeleted)
             hierarchy[accountKey, default: [:]][folderPath, default: []].append(note)
         }
@@ -1106,18 +1625,32 @@ class ExportViewModel: ObservableObject {
         return hierarchy
     }
 
-    /// Format time remaining for display
-    private func formatTimeRemaining(_ seconds: TimeInterval) -> String {
-        if seconds < 60 {
-            return "\(Int(seconds))s"
-        } else if seconds < 3600 {
-            let minutes = Int(seconds / 60)
-            return "\(minutes)m"
-        } else {
-            let hours = Int(seconds / 3600)
-            let minutes = Int((seconds.truncatingRemainder(dividingBy: 3600)) / 60)
-            return "\(hours)h \(minutes)m"
-        }
+    /// Lay out the export tree and show the empty progress bar before the
+    /// export sheet opens, from the library as the note selector loaded it.
+    /// No database read, so the sheet opens with its tree already there.
+    /// Does nothing while an export or a retry is running.
+    func prepareStatusTree(
+        for notes: [NotesNote],
+        accounts: [NotesAccount],
+        folders: [NotesFolder],
+        outputRoot: URL
+    ) {
+        guard !isBusy else { return }
+        // The sheet is about to show this export, not the last one.
+        clearLastRun()
+        let hierarchy = Self.groupNotesForExport(notes, accounts: accounts, folders: folders)
+        statusTree.build(from: flattenExportHierarchy(hierarchy, outputRoot: outputRoot))
+        statusTreePrepared = true
+        exportState = .exporting(ExportProgress(current: 0, total: notes.count, message: "Preparing export..."))
+    }
+
+    /// The line under the progress bar. Until the estimator has enough to
+    /// go on, the line says an estimate is coming rather than leaving it out.
+    static func progressMessage(completed: Int, total: Int, remaining: TimeInterval?) -> String {
+        let base = "Exporting notes \(completed) of \(total)"
+        guard completed < total else { return base }
+        guard let remaining else { return "\(base) (estimating time remaining…)" }
+        return "\(base) (\(ExportTimeEstimator.describe(remaining)) remaining)"
     }
 
 }

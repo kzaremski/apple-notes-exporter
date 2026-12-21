@@ -13,46 +13,42 @@ MacOS app written in Swift that bulk exports Apple Notes (including iCloud Notes
 
 Built by [Konstantin Zaremski](https://konstantin.zarem.ski)
 
-![Screenshot of version 2.1 of the Apple Notes Exporter](screenshots/v2.1.png)
+![Screenshot of version 2.2 of the Apple Notes Exporter](screenshots/v2.2.png)
 
 ## Purpose & Rationale
 
 Many choose to do all of their note taking and planning through Apple Notes because of the simplicity and convenience that it offers. Unfortunately, there is no good workflow or mechanism built into Apple Notes that allows you to export all your notes or a group of your notes at once.  This app provides a fast, efficient way to export your entire notes library while maintaining the folder hierarchy and preserving formatting.
 
-## What's New in v2.1
+## What's New in v2.2
 
-* **Folder selection in the CLI.** `--folder` now takes an exact name **or** a folder id, can be repeated or comma-separated, and includes subfolders by default. `--folder-contains` restores the old substring behaviour and `--no-subfolders` limits a selection to direct children.
-* **Recently Deleted export** via `--include-deleted`, or `--folder "Recently Deleted"`.
-* **Sync history.** Each incremental run appends a file-level diff (added, updated, deleted) to the manifest, and `notes-export sync-status` prints the recent history.
-* **Deleted notes are pruned** from the output directory on incremental runs instead of being left behind.
-* **Shared attachment dumps** with `--shared-attachments`, writing every file under `Attachments/` instead of a folder beside each note.
-* **Optional HTML folder indexes** (`--html-indexes`) so an HTML export is browsable in a web browser.
-* **Internal note links resolve.** `applenotes:note/UUID` links were looked up by the wrong key and never rewrote in HTML or Markdown exports.
-* **Unfiled notes** land in the account's default folder instead of a synthetic "Unknown Folder", and the folder is matched by Apple's own marker so localized libraries work.
-* **Full Disk Access** registration uses an absolute path, and the app now explains how to add itself to the list if it does not appear.
-* **Database access is serialized**, fixing intermittent "no accounts found" failures in the GUI.
-* **EPUBs open in Apple Books** (correct EPUB 3 OCF layout), plus DOCX/ODT fixes.
-* **ZIP, TAR or Single File output.** Step 3 now picks how the export is delivered: a folder tree, one `.zip`, one `.tar`, or a single joined file. Each lets you name the file, and the CLI takes `--zip`, `--tar` and `--concatenate` with an `--output` that may name the archive or file directly. Note creation and modification dates are preserved inside archives.
-* **Single File works for 14 formats, not 2.** The GUI previously offered it for Markdown and plain text only, though it could always produce the rest. It is now available for every format except the packaged ones (PDF, DOCX, ODT, EPUB), and the CLI refuses those instead of writing a DOCX into a text file.
-* **ENEX imports into Evernote.** Images were left inline as base64, putting one note's content 22x over Evernote's 5 MB limit. They are now `<resource>` elements referenced by `<en-media>`, and the output validates against Evernote's own `enml2.dtd` and `evernote-export3.dtd`. Notes that still exceed the per-note size limit are called out in the export log.
-* **Shortcuts exposes the whole exporter.** The Export action carried its own cut-down copy of the export logic and offered 7 parameters; it now runs the same engine as the CLI with 23, plus new **List Notes** and **Sync Status** actions.
-* **MCP setup in the app.** Help > Connect to an AI Assistant shows the server path and a copyable Claude Desktop config. The server gains `get_note` for reading one note's real content in any text format, and `export_notes` now matches the CLI option for option.
-* **A working Help menu.** It previously raised "Help isn't available for Apple Notes Exporter"; it now links to the documentation, Full Disk Access setup, and the issue tracker.
-* **Mistyped folder filters fail loudly.** `--folder` with a name that matches nothing used to fall through to "no filter" and export the entire library; it now errors and lists the folders that do exist.
-* **Incremental sync no longer deletes filtered-out notes.** Pruning is judged against the whole library rather than the current run's selection, so exporting one folder into an existing sync directory does not remove the others.
+* **Automatic updates.** The app can check for new versions (Sparkle), at most once a day and only with your permission. Nothing about your notes is sent. Turn it off under Apple Notes Exporter > Automatically Check for Updates. Updating from 2.1 is a manual download, once.
+* **Recently Deleted and hidden folders are left out by default.** Folders Apple Notes itself hides no longer appear or export unless Include Recently Deleted is on, and the first incremental sync after updating removes files previously exported from them (#56).
+* **No more empty "2001-01-01" notes.** Contentless placeholder rows in the Notes database are skipped (#45).
+* **Export progress tree.** Every note's status while exporting, following the current note. Right-click a note to show it in Finder, open it, retry it if it failed, or copy its details; Show Only Problems filters the tree; File > Show Last Export reopens a finished export (#46).
+* **Text colors** carry into HTML, PDF, DOCX, ODT and RTF (#47).
+* **DOCX and ODT options:** body font and size, page size, orientation, margins and line spacing, in the app, CLI and MCP (#48).
+* **Anytype** export format (#43) and **Vector PDF** for handwritten notes, which redraws Apple Pencil drawings as vector art and keeps only the handwriting.
+* **Incremental sync from the app picks up deleted and renamed notes.** It re-reads the Notes library before every export instead of reporting "all notes are up to date" from a stale copy (#49).
+* **Incremental sync notices a format change** and re-exports in the new format, removing only files it wrote itself and never overwriting files it did not create.
+* **Better time estimate**, weighted by attachments and following the recent rate, in the app and on the command line.
+* **The app remembers** the format, its options, the destination (when it is still reachable) and the note selection between launches.
+* **Shortcuts can use the app's format options**, with overrides for fonts and PDF page setup.
+* **Default paper follows your region**: Letter in North America and a few other regions, A4 elsewhere.
+* **Fixes:** notes whose titles differ only by case overwrote each other (#52); links in DOCX and ODT were plain text; ZIP exports shifted file dates an hour in daylight saving time; each run left a temporary copy of the Notes database behind; faster export of notes with attachments.
+* **Removed:** the reStructuredText and AsciiDoc formats. The MCP server now rejects a folder filter it does not recognize instead of exporting the whole library.
 
 ## Export Formats
 
 ### Rich / document formats
 * **HTML** - Native format returned by the Apple Notes database. Images included inline via base64 embed syntax. Optional `index.html` in each folder (off by default) so the tree is browsable in a web browser. **Configurable:** font family, font size, margins, folder indexes.
 * **PDF** - Generated from HTML, preserves all formatting and images. **Configurable:** font family, font size, margins, page size (Letter, A4, A5, Legal, Tabloid).
-* **Vector PDF** - Handwriting to vector. This format reads the strokes themselves out of the note's paper bundle and redraws them as vector paths, so the writing stays sharp. **Configurable:** page size, orientation, margin, split mode (fill the page, or 1 iPad screen per page for 11/13-inch iPad in either orientation), maximum zoom.
+* **Vector PDF** - Handwriting to vector. This format reads the strokes themselves out of the note's paper bundle and redraws them as vector paths, so the writing stays sharp. Only the handwriting is kept: typed text, inline images and other attachments are left out, and a note without handwriting is exported as a regular PDF. **Configurable:** page size, orientation, margin, split mode (fill the page, or 1 iPad screen per page for 11/13-inch iPad in either orientation), maximum zoom. CLI: `--page-size`, `--landscape` and `--split` (`fit-page`, `ipad-11-portrait`, `ipad-11-landscape`, `ipad-13-portrait`, `ipad-13-landscape`); MCP: `page_size`, `landscape` and `split`. The page size also applies to the regular PDF format. Margin and maximum zoom are set in the app only.
 * **TEX** - LaTeX format for typesetting. Notes can be compiled individually or combined. **Configurable:** custom template with placeholders for title, dates, author, and content.
 * **MD** - Markdown format. Useful for moving to other Markdown-based apps like Obsidian. Images included inline via base64 embed syntax.
 * **RTF** - Rich text format. Opens in WordPad (Windows) or TextEdit (macOS). **Configurable:** font family and font size.
 * **TXT** - Plain text, no formatting or images.
-* **DOCX** - Microsoft Word format for Office and Google Docs.
-* **ODT** - OpenDocument text for LibreOffice and other open-source editors.
+* **DOCX** - Microsoft Word format for Office and Google Docs. Bold, italic, headings, lists and text colors are kept. **Configurable:** body font (Calibri, Aptos, Arial, Helvetica, Times New Roman, Georgia, Cambria, Courier New) and size (8 to 72 pt, default Calibri 11 pt); headings scale with the body size. CLI: `--docx-font` and `--docx-font-size`; MCP: `docx_font` and `docx_font_size`. Page setup: page size (Letter, A4, A5, Legal, Tabloid; default Letter or A4 by region), orientation, one margin for all sides (0.25 to 2 in, default 1 in) and line spacing (default 1.08, single, 1.15, 1.5, double). CLI: `--docx-page-size`, `--docx-landscape`, `--docx-margin` (points, or with a unit such as `1in` or `2cm`) and `--docx-line-spacing`; MCP: `docx_page_size`, `docx_landscape`, `docx_margin` and `docx_line_spacing`. Word substitutes a font that is not installed.
+* **ODT** - OpenDocument text for LibreOffice and other open-source editors. Uses the same font and page setup as DOCX.
 * **EPUB** - E-book format for Kindle, Apple Books, and other e-readers. Archives follow the EPUB 3 OCF layout (uncompressed `mimetype` first) so Apple Books can open them.
 
 ### Structured / data formats
@@ -64,11 +60,18 @@ Many choose to do all of their note taking and planning through Apple Notes beca
 ### Outline / documentation formats
 * **OPML** - Outline format for RSS readers and outliners.
 * **ORG** - Emacs Org-mode format for notes and task management.
-* **RST** - reStructuredText for Sphinx and Python documentation.
-* **ADOC** - AsciiDoc format for technical documentation.
 
 ### Interchange formats
 * **ENEX** - Evernote export format for import into Evernote, Joplin, and similar apps. Attachments travel inside the file as `<resource>` elements referenced by `<en-media>` - images, and also PDFs, audio and any other file the note links to - so nothing depends on a sibling file surviving the import, and note content stays within Evernote's 5 MB `EDAM_NOTE_CONTENT_LEN_MAX`. Output validates against `enml2.dtd` and `evernote-export3.dtd`.
+* **Anytype** - Markdown shaped for [Anytype](https://anytype.io)'s Markdown importer, one `.md` file per note (CLI: `--format anytype`). Export to a folder, ZIP or TAR, then point Anytype's Markdown import at the exported folder. Each note opens with YAML front matter that the importer turns into properties, followed by a `# Title` heading that becomes the object's name:
+  * `created` and `modified` - the note's dates, as ISO 8601 UTC timestamps.
+  * `tags` - one tag per folder level, so `Work/Projects` gives the tags `Work` and `Projects`.
+  * `folder` - the full folder path, joined with ` › `.
+  * `account` - the account the note belongs to.
+
+  Folder and account values are the sanitized names used for the export folders (`\ / : * ? " < > |` become `_`), the same as in JSON, XML and CSV. Images are linked as files rather than embedded, because Anytype drops base64 images on import. A leading emoji in a title becomes the object's icon. Single File is not available: Anytype creates one object per file. MCP `get_note` with `format: anytype` carries only the dates, since it has no folder context.
+
+  Incremental sync records the format, so syncing Anytype into a folder that holds a Markdown sync (or the reverse) re-exports every selected note even though both write `.md`.
 
 Attachments are always saved in a folder corresponding to the name/title of the note that they are associated with.
 
@@ -125,9 +128,11 @@ needs, applied once rather than per note: JSON becomes one array, CSV gets a
 single header row, and ENEX becomes one `<en-export>` containing every `<note>`
 with its attachments embedded, so the result is one importable file.
 
-Available for the 14 text formats. The four packaged formats (PDF, DOCX, ODT,
-EPUB) are containers with their own internal structure, so there is nothing to
-join; the option is disabled for them in the app and refused by the CLI.
+Available for 12 text formats. The packaged formats (PDF, Vector PDF, DOCX,
+ODT, EPUB) are containers with their own internal structure, so there is
+nothing to join. Anytype is text, but its importer creates one object per file,
+so a joined file would arrive as a single object. The option is disabled for
+these in the app and refused by the CLI, the MCP server and Shortcuts.
 
 ### Which options apply where
 
@@ -200,11 +205,26 @@ notes-export export --output ~/Desktop/notes --format markdown --account iCloud
 
 Built with Swift ArgumentParser. JSON output on stdout for piping into other tools, progress and errors on stderr. `--zip` and `--tar` deliver the export as one archive and `--concatenate` as one file; in all three cases `--output` may name the file itself or a directory to receive the default name. Note dates are preserved inside archives. `--folder` takes an exact name or id (repeat or comma-separate for several) and includes subfolders; `--folder-contains` restores substring match; `--no-subfolders` turns descendants off. Combine `--folder` and `--notes` as a union. `--include-deleted` (or `--folder "Recently Deleted"`) exports trash. `--shared-attachments` dumps every file under `Attachments/` instead of a folder beside each note.
 
+#### Hidden folders and Recently Deleted
+
+The exporter only shows folders that Apple Notes shows. Deleted folders, folders inside a deleted folder, folders of a deleted account and the Recently Deleted folder itself are left out of the GUI note selector, `list-folders`, the MCP `list_folders` tool and Shortcuts. Notes inside those folders count as Recently Deleted: they are exported only when deleted notes are requested (`--include-deleted` or `--folder "Recently Deleted"` in the CLI, `include_deleted` in MCP, or **Include Recently Deleted** in the Shortcuts actions and the GUI note selector), and they go to `<Account>/Recently Deleted` (`Unknown Account/Recently Deleted` for a note whose account was deleted).
+
+Earlier versions could include Recently Deleted notes in exports by default. The first incremental sync after upgrading prunes those files, the same way it prunes any other note that is no longer part of the export.
+
+```sh
+notes-export list-folders --include-hidden   # also list hidden folders, with the reason each is hidden
+notes-export list-folders --diagnose         # counts only, no folder names: safe to paste into a bug report
+```
+
+A hidden folder's id from `--include-hidden` works as a `--folder` filter together with `--include-deleted` (`include_deleted` in MCP, **Include Recently Deleted** in Shortcuts), and selects that folder's Recently Deleted notes. Without it the command stops and says the folder is hidden.
+
+If the exporter shows a folder that Apple Notes does not (or the other way round), please attach the output of `notes-export list-folders --diagnose` to the issue.
+
 ### Apple Shortcuts (App Intents)
 
 Five actions are available in the Shortcuts app under "Apple Notes Exporter":
 
-* **Export Notes** - Every export option the CLI has, 23 of them: format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes, filename date prefix, and font family and size.
+* **Export Notes** - The CLI's export options: format, folder and account filters, title and date filters, specific note ids, ZIP/TAR/single-file output, incremental sync, attachments, HTML indexes and the filename date prefix. **Use App's Format Options** (on by default) applies the format options saved in the app, so a shortcut exports like the app does; font family and size, DOCX/ODT font and size, PDF page size and the Vector PDF split can be overridden. Orientation, the DOCX/ODT page setup and line spacing come only from the app's options.
 * **List Notes** - Notes matching the same filters, for feeding into the rest of a shortcut.
 * **List Accounts** - Returns a list of available note accounts.
 * **List Folders** - Returns a list of folders, optionally filtered by account.
@@ -223,7 +243,7 @@ An MCP server so AI assistants like Claude Desktop can read and export your note
 | Tool | Purpose |
 |------|---------|
 | `list_accounts` | Available note accounts. |
-| `list_folders` | Folders, optionally filtered by account. |
+| `list_folders` | Folders, optionally filtered by account. `include_hidden` adds the folders Apple Notes does not show, with the reason each is hidden. |
 | `list_notes` | Notes with folder, account, title and date filtering. `include_content` embeds plaintext. |
 | `get_note` | One note's full content by id, rendered as Markdown, HTML, or any other text format, plus its attachment list. |
 | `export_notes` | Run a partial or full export with every option the CLI supports, including `zip`, `tar`, `concatenate` and `incremental`. |
@@ -255,6 +275,10 @@ notes-export export --output ~/backups/notes --format markdown --incremental --r
 notes-export sync-status --output ~/backups/notes
 ```
 
+The manifest records the format it was written in. Syncing into the same folder in another format re-exports every selected note and deletes their old-format files, but only files the manifest lists (with their attachment folders once empty); anything else in the folder is left alone, including the `index.html` folder pages an HTML sync writes. Notes outside the selection keep their old files until a sync covers them. A sync never writes over a file the manifest did not create: a note whose name is already taken on disk gets a numbered name instead. The CLI's JSON result and the MCP tool result report a switch under `formatChange`, and the Shortcuts summary mentions it. Manifests from older versions carry no format and are taken to be in the format being synced, so switching formats on the first sync after upgrading is not detected: run that first sync in the old format.
+
+Apart from the format, incremental sync skips notes by modification date only, so changing the export options (for example DOCX font or size) does not re-export unchanged notes. Use `--reset-sync` after such a change.
+
 The GUI also exposes incremental sync as a toggle in the export options, and hides it when the destination cannot support it. Incremental sync needs per-note files in a folder, so it is not available with the ZIP, TAR or Single File destinations (see [Output Destinations](#output-destinations)).
 
 ## Compatibility & System Requirements
@@ -284,25 +308,23 @@ This limitation is due to the database-driven approach used in version 1.0, whic
 
 ## Additional Screenshots
 
-The screenshots below are from v2.0; Step 3 gained the Folder / ZIP Archive / TAR Archive / Single File selector in v2.1.
-
 **Note Selection**
-![Note Selection](screenshots/v2.0_note_selection.png)
+![Note Selection](screenshots/v2.2_note_selection.png)
 
 **Export Progress**
-![Export Progress](screenshots/v2.0_export_progress.png)
+![Export Progress](screenshots/v2.2_export_progress.png)
 
-**Export Complete**
-![Export Complete](screenshots/v2.0_export_done.png)
-
-**Detailed Export Log**
-![Export Log](screenshots/v2.0_export_log.png)
+**Export Complete, with the Log**
+![Export Log](screenshots/v2.2_export_log.png)
 
 **PDF Export Options**
-![PDF Options](screenshots/v2.0_pdf_options.png)
+![PDF Options](screenshots/v2.2_pdf_options.png)
+
+**DOCX and ODT Export Options**
+![DOCX Options](screenshots/v2.2_docx_options.png)
 
 **LaTeX Template Editor**
-![LaTeX Options](screenshots/v2.0_tex_options.png)
+![LaTeX Options](screenshots/v2.2_tex_options.png)
 
 ## Installation
 The latest download is available from the Github "Releases" tab.
@@ -313,18 +335,21 @@ Make sure that you have "App Store and Identified Developers" set as your app in
 
 **As of Version 0.4 Build 5, we are distributing a notarized executable.** *For older versions, go to the "Privacy & Security" pane of System Settings and click "Open Anyway" under the "Security" section towards the bottom of the pane. See Apple's article https://support.apple.com/en-us/HT202491 if you need more help or a better explanation on how to make an exception for the app to run.*
 
-## Acknowledgements
+## Acknowledgments
 
 This project benefited from the groundwork and research done by [threeplanetssoftware](https://github.com/threeplanetssoftware) on Apple Notes protobuf formats and database parsing in their [apple_cloud_notes_parser](https://github.com/threeplanetssoftware/apple_cloud_notes_parser) project. Their work was instrumental in understanding the Apple Notes database structure, enabling the transition from AppleScript-based export to the more efficient database-driven approach used in version 1.0.
 
-Apple Notes Exporter builds on a number of open source Swift packages, including SwiftProtobuf, swift-html-to-pdf, FullDiskAccess, swift-argument-parser, and the Model Context Protocol Swift SDK. Their licences are bundled with the app and shown under **Acknowledgements** in the licence screen.
+Apple Notes Exporter builds on a number of open source Swift packages, including SwiftProtobuf, swift-html-to-pdf, FullDiskAccess, swift-argument-parser, and the Model Context Protocol Swift SDK. Their licenses are bundled with the app and shown under **Acknowledgments** in the license screen.
 
 Thanks to everyone who has contributed to this project:
 
+* [Muhannad (@MuhannadYT)](https://github.com/MuhannadYT) - Added Vector PDF export, redrawing handwritten notes as vector art split across pages
+* [Vasily Zakharov (@vzd3v)](https://github.com/vzd3v) - Stopped exports from copying the Notes database once per note with attachments
+* [Camille Damore (@camilledamore)](https://github.com/camilledamore) - Fixed notes with titles differing only by case overwriting each other on export
 * [Vaughan Risher (@vrisher)](https://github.com/vrisher) - Preserved image attachments in Markdown exports
 * [David Ginsburg (@davideg)](https://github.com/davideg) - Fixed Markdown export to decode HTML entities
 * [Sascha Schneppmüller (@Schneppi)](https://github.com/Schneppi) - Redesigned app icon for v2.0
-* [Christian Hovenbitzer (@AnotherCoolDude)](https://github.com/AnotherCoolDude) - CLI and MCP server targets for v2.0
+* [Christian Hovenbitzer (@AnotherCoolDude)](https://github.com/AnotherCoolDude) - CLI and MCP server targets for v2.0, and a fix for handwritten note titles
 * [Sergey Nikolsky (@nikolsky2)](https://github.com/nikolsky2) - Fixed a crash when AppleScript returned empty notes
 
 See [CONTRIBUTORS.txt](CONTRIBUTORS.txt) for the full list.
@@ -338,11 +363,31 @@ See [CONTRIBUTORS.txt](CONTRIBUTORS.txt) for the full list.
       </a>
     </td>
     <td align="center">
+      <a href="https://github.com/MuhannadYT">
+        <img src="https://github.com/MuhannadYT.png?size=80" width="80" height="80" alt="@MuhannadYT" /><br />
+        <sub><b>@MuhannadYT</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/vzd3v">
+        <img src="https://github.com/vzd3v.png?size=80" width="80" height="80" alt="@vzd3v" /><br />
+        <sub><b>@vzd3v</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/camilledamore">
+        <img src="https://github.com/camilledamore.png?size=80" width="80" height="80" alt="@camilledamore" /><br />
+        <sub><b>@camilledamore</b></sub>
+      </a>
+    </td>
+    <td align="center">
       <a href="https://github.com/vrisher">
         <img src="https://github.com/vrisher.png?size=80" width="80" height="80" alt="@vrisher" /><br />
         <sub><b>@vrisher</b></sub>
       </a>
     </td>
+  </tr>
+  <tr>
     <td align="center">
       <a href="https://github.com/davideg">
         <img src="https://github.com/davideg.png?size=80" width="80" height="80" alt="@davideg" /><br />
@@ -375,7 +420,7 @@ See [CONTRIBUTORS.txt](CONTRIBUTORS.txt) for the full list.
 Apple Notes Exporter is free software under the
 [GNU General Public License v3.0 or later](LICENSE).
 
-Copyright © 2026 Konstantin Zaremski
+Copyright © 2026 Konstantin Zaremski and contributors
 
 You are free to use it, study how it works, modify it, and share it. If you
 distribute the app or anything built from its source, modified or not, that
@@ -383,8 +428,8 @@ copy has to come with the same freedoms: released under the GPL, with the
 corresponding source available to whoever receives it. It is provided without
 warranty of any kind.
 
-The full terms are in [LICENSE](LICENSE). The app bundles the licences of its
-open source dependencies, listed under **Acknowledgements** in the licence
+The full terms are in [LICENSE](LICENSE). The app bundles the licenses of its
+open source dependencies, listed under **Acknowledgments** in the license
 screen.
 
 ## Star History

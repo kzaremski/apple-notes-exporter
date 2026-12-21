@@ -25,6 +25,10 @@ DerivedData/
 # Release artifacts (DMG/zip output, exported .app, ExportOptions.plist)
 release/
 
+# Local secrets (Sparkle private key); see .env.example
+.env
+.env.tmp
+
 # Xcode — legacy / backup files
 *.pbxproj.bak*
 *.pbxproj.backup

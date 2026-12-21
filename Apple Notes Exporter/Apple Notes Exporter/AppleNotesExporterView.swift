@@ -46,6 +46,10 @@ struct AppleNotesExporterView: View {
     }
 
     func triggerExportNotes() {
+        // The Export menu item stays enabled under the sheet. A second export
+        // while one (or a retry) is running would clear the running one's tree.
+        guard !exportViewModel.isBusy else { return }
+
         // ** Validate
         // No notes selected
         if self.sharedState.selectedNotesCount == 0 {
@@ -71,6 +75,15 @@ struct AppleNotesExporterView: View {
         // Reset
         sharedState.update()
 
+        // Lay out the tree first, so the sheet opens with it in place.
+        exportViewModel.prepareStatusTree(
+            for: notesViewModel.selectedNotes,
+            accounts: notesViewModel.loadedAccounts,
+            folders: notesViewModel.loadedFolders,
+            // Only names matter for the tree; the paths are not used.
+            outputRoot: outputURL ?? URL(fileURLWithPath: outputPath)
+        )
+
         // Show the export progress window
         setProgressWindow(true)
 
@@ -80,11 +93,25 @@ struct AppleNotesExporterView: View {
                 notesViewModel.selectedNotes,
                 toDirectory: outputURL!,
                 format: format,
-                includeAttachments: exportViewModel.configurations.includeAttachments
+                includeAttachments: exportViewModel.configurations.includeAttachments,
+                newNoteScope: notesViewModel.newNoteSelectionScope,
+                includeDeleted: notesViewModel.includeRecentlyDeleted
             )
         }
     }
     
+    /// Reopen the export sheet on the finished run Done closed. Only one
+    /// sheet can be up at a time, so this waits for the others to close.
+    func showLastExport() {
+        guard exportViewModel.hasFinishedRun else { return }
+        guard !showNoteSelectorView, !showFormatOptionsView, !showMCPSetupView,
+              !showLicensePermissionsView else {
+            NSSound.beep()
+            return
+        }
+        setProgressWindow(true)
+    }
+
     /**
      Select the output folder.
      */
@@ -149,6 +176,37 @@ struct AppleNotesExporterView: View {
     /// on the next launch even if Folder is now selected, and the export then
     /// tries to create a directory where that .zip file already sits. A folder
     /// path under ZIP is fine, since the archive is named inside it.
+    /// Show the saved destination only while it can be reached. One that
+    /// cannot is set aside rather than forgotten, and comes back on a later
+    /// launch when it can.
+    func restoreReachableOutputPath() {
+        if outputPath.isEmpty, !unavailableOutputPath.isEmpty,
+           Self.isReachableDestination(unavailableOutputPath) {
+            outputPath = unavailableOutputPath
+            unavailableOutputPath = ""
+        }
+        guard !outputPath.isEmpty, !Self.isReachableDestination(outputPath) else { return }
+        unavailableOutputPath = outputPath
+        outputPath = ""
+        outputURL = nil
+    }
+
+    /// A destination folder must exist and be writable. A destination file
+    /// (an archive or a Single File name, which need not exist yet) needs its
+    /// containing folder to.
+    static func isReachableDestination(_ path: String) -> Bool {
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return fileManager.isWritableFile(atPath: path)
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        guard fileManager.fileExists(atPath: parent, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return false
+        }
+        return fileManager.isWritableFile(atPath: parent)
+    }
+
     func normalizeOutputPathForContainer() {
         guard !outputPath.isEmpty else { return }
         let ext = (outputPath as NSString).pathExtension.lowercased()
@@ -187,7 +245,7 @@ struct AppleNotesExporterView: View {
         guard exportViewModel.configurations.concatenateOutput,
               let format = ExportFormat(rawValue: outputFormat) else { return nil }
         let ext = format.fileExtension
-        // Not every export extension maps to a registered type (adoc, enex and
+        // Not every export extension maps to a registered type (enex, org and
         // friends); leaving it unset just means the panel does not filter.
         return ("\(concatenatedFileBaseName).\(ext)", UTType(filenameExtension: ext))
     }
@@ -205,6 +263,7 @@ struct AppleNotesExporterView: View {
                 if response == .OK, let exportURL = savePanel.url {
                     self.outputURL = exportURL
                     self.outputPath = exportURL.path
+                    self.unavailableOutputPath = ""
                 }
             }
             return
@@ -222,6 +281,7 @@ struct AppleNotesExporterView: View {
             if response == .OK, let exportURL = openPanel.url {
                 self.outputURL = exportURL
                 self.outputPath = exportURL.path as String
+                self.unavailableOutputPath = ""
             }
         }
     }
@@ -241,6 +301,10 @@ struct AppleNotesExporterView: View {
     // Preferences (persisted across launches)
     @AppStorage("outputFormat") private var outputFormat = "HTML"
     @AppStorage("outputPath") private var outputPath: String = ""
+    /// A saved destination that could not be reached at launch (a drive that
+    /// is not mounted, a folder since deleted). Kept so it comes back on a
+    /// later launch once it can be reached again.
+    @AppStorage("unavailableOutputPath") private var unavailableOutputPath: String = ""
     @State private var outputURL: URL? = nil
     // Show/hide different views.
     // Show license/permissions view on first launch OR when Full Disk Access has been
@@ -321,7 +385,7 @@ struct AppleNotesExporterView: View {
                 .padding(.top, 5)
                 .padding(.bottom, titleBottomPadding)
 
-            // Format selector grid: 3 rows of 6
+            // Format selector grid: rows of 6, as many as the formats need
             let columns = 6
             let formats = ExportFormat.allCases
             let rows = Int(ceil(Double(formats.count) / Double(columns)))
@@ -404,6 +468,15 @@ struct AppleNotesExporterView: View {
                 }
             }
 
+            // Vector PDF writes only the handwriting canvases (see
+            // writePaperVectorPDF), so say up front what it leaves out.
+            VStack {
+                if outputFormat == ExportFormat.pdfVector.rawValue {
+                    WarningBanner(text: "Vector PDF keeps only the handwriting. Typed text, inline images and other attachments are left out. Notes without handwriting export as a regular PDF.")
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: outputFormat)
+
             Text("Step 3: Choose Output Options")
                 .font(.title)
                 .multilineTextAlignment(.leading)
@@ -462,7 +535,9 @@ struct AppleNotesExporterView: View {
                     icon: "doc.text",
                     isSelected: isSingle,
                     isEnabled: canConcatenate,
-                    disabledHelp: "\(outputFormat) is a packaged format, so its notes cannot be joined into one file."
+                    disabledHelp: ExportFormat(rawValue: outputFormat).flatMap { format in
+                        format.concatenationUnavailableReason.map { "Single File is not available for \(format.displayName): \($0)" }
+                    }
                 ) {
                     clearOutputPathIfContainerChanged(to: .singleFile)
                     exportViewModel.configurations.concatenateOutput = true
@@ -613,7 +688,7 @@ struct AppleNotesExporterView: View {
                 normalizeOutputPathForContainer()
                 if !supportsConcat && exportViewModel.configurations.concatenateOutput {
                     // Fall back to Folder rather than leaving a selection the
-                    // new format cannot honour.
+                    // new format cannot honor.
                     exportViewModel.configurations.concatenateOutput = false
                     exportViewModel.saveConfigurations()
                 }
@@ -622,26 +697,7 @@ struct AppleNotesExporterView: View {
             // Sync overwrite warning
             VStack {
                 if showSyncWarning {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.yellow)
-                        Text("Sync will overwrite previously exported files. Apple Notes is the source of truth.")
-                            .font(.caption)
-                            .foregroundColor(.primary)
-                    }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(SwiftUI.Color.orange.opacity(0.12))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(SwiftUI.Color.orange.opacity(0.35), lineWidth: 1)
-                    )
-                    // Fade only. A .move transition slides this banner, and
-                    // everything below it, every time the option is toggled.
-                    .transition(.opacity)
+                    WarningBanner(text: "Sync will overwrite previously exported files. Apple Notes is the source of truth.")
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: showSyncWarning)
@@ -670,9 +726,12 @@ struct AppleNotesExporterView: View {
             .buttonStyle(BorderedProminentButtonStyle())
             .onReceive(syncTimer) { now = $0 }
             
-            Text("Apple Notes Exporter v\(APP_VERSION) - Copyright © 2026 [Konstantin Zaremski](https://konstantin.zarem.ski) - Licensed under the [GNU GPL v3](https://raw.githubusercontent.com/kzaremski/apple-notes-exporter/main/LICENSE)")
+            Text("Apple Notes Exporter v\(APP_VERSION) © 2026 [Konstantin Zaremski](https://konstantin.zarem.ski) and contributors, licensed [GNU GPL v3](https://raw.githubusercontent.com/kzaremski/apple-notes-exporter/main/LICENSE).")
                 .font(.footnote)
                 .multilineTextAlignment(.center)
+                // The outer stack is leading-aligned; fill the width so
+                // the footer sits centered under the Export button.
+                .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 5.0)
                 .pointerOnHover()
         }
@@ -683,8 +742,14 @@ struct AppleNotesExporterView: View {
         .onAppear {
             // Initialize sync warning state from persisted config
             showSyncWarning = exportViewModel.configurations.incrementalSync
+            // A saved format that has since been removed (RST and AsciiDoc
+            // were) would leave no tile selected and Export doing nothing.
+            if ExportFormat(rawValue: outputFormat) == nil {
+                outputFormat = ExportFormat.html.rawValue
+            }
             // Restore output URL from persisted path, discarding one the
-            // current container cannot use.
+            // current container cannot use or that cannot be reached.
+            restoreReachableOutputPath()
             normalizeOutputPathForContainer()
             if !outputPath.isEmpty {
                 outputURL = URL(fileURLWithPath: outputPath)
@@ -712,12 +777,19 @@ struct AppleNotesExporterView: View {
                 triggerExportNotes()
             }
         }
+        .onReceive(sharedState.$triggerShowLastExport) { triggered in
+            if triggered {
+                sharedState.triggerShowLastExport = false
+                showLastExport()
+            }
+        }
         .sheet(isPresented: $sharedState.showProgressWindow) {
+            // ExportView sets its own width, which grows when Details opens.
             ExportView(
                 sharedState: sharedState
             )
-            .frame(width: 400)
-            .fixedSize(horizontal: false, vertical: true)
+            // The sheet's tree observes the status tree directly.
+            .environmentObject(exportViewModel.statusTree)
             .allowsHitTesting(true)
             .onAppear {
                 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -751,7 +823,7 @@ struct AppleNotesExporterView: View {
             NoteSelectorView(
                 sharedState: sharedState,
                 showNoteSelectorView: $showNoteSelectorView
-            ).frame(width: 600, height: 400)
+            ).frame(width: SheetSize.width, height: SheetSize.height)
         }
         .sheet(isPresented: $showMCPSetupView) {
             MCPSetupView(showMCPSetupView: $showMCPSetupView)
@@ -760,6 +832,12 @@ struct AppleNotesExporterView: View {
             if trigger {
                 showMCPSetupView = true
                 sharedState.triggerMCPSetup = false
+            }
+        }
+        .onChange(of: sharedState.triggerLicenses) { trigger in
+            if trigger {
+                showLicensePermissionsView = true
+                sharedState.triggerLicenses = false
             }
         }
         .sheet(isPresented: $showFormatOptionsView) {
@@ -834,6 +912,37 @@ private extension View {
         } else {
             transformEffect(.identity)
         }
+    }
+}
+
+// MARK: - Warning banner
+
+/// Yellow-triangle notice used under the format selector and the output
+/// options. Fades in and out; a .move transition would slide everything
+/// below it each time it toggles.
+private struct WarningBanner: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(.yellow)
+            Text(text)
+                .font(.caption)
+                .foregroundColor(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(SwiftUI.Color.orange.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(SwiftUI.Color.orange.opacity(0.35), lineWidth: 1)
+        )
+        .transition(.opacity)
     }
 }
 

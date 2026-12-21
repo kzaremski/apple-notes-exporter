@@ -185,12 +185,12 @@ enum PaperVectorPDF {
         var originX: Double
         /// Canvas width every page draws, before scaling.
         var areaWidth: Double = 0
-        /// Whether a page narrower than the text column is centred rather than
+        /// Whether a page narrower than the text column is centered rather than
         /// left-aligned. Only a fixed slice shape leaves that gap.
         var centersHorizontally = false
         var pages: [Page]
 
-        /// Left inset that centres this page's content in the text column.
+        /// Left inset that centers this page's content in the text column.
         func insetX(for page: Page, contentWidth: Double) -> Double {
             guard centersHorizontally else { return 0 }
             return max(0, (contentWidth - areaWidth * page.scale) / 2)
@@ -225,7 +225,7 @@ enum PaperVectorPDF {
                 scale = min(scale, options.maximumScale)
                 centersHorizontally = true
             } else {
-                // Never wider than the page, whether or not we are maximising.
+                // Never wider than the page, whether or not we are maximizing.
                 scale = options.maximizeContent ? min(fitScale, options.maximumScale) : min(fitScale, 1)
                 sliceHeight = scale > 0 ? contentHeight / scale : contentHeight
             }
@@ -305,10 +305,11 @@ enum PaperVectorPDF {
         static func band(_ elements: [Element], from top: Double, to bottom: Double,
                          sliceHeight: Double, scale: Double) -> [Page] {
             guard sliceHeight > 0 else { return [Page(top: top, scale: scale)] }
-            let count = max(1, Int(((bottom - top) / sliceHeight).rounded(.up)))
+            let count = PaperVectorPDF.clampedInt(((bottom - top) / sliceHeight).rounded(.up),
+                                                  in: 1 ... PaperVectorPDF.maximumBandCount)
             var pages = (0 ..< count).map { Page(top: top + Double($0) * sliceHeight, scale: scale) }
             for element in elements {
-                let index = min(count - 1, max(0, Int((element.box.minY - top) / sliceHeight)))
+                let index = PaperVectorPDF.clampedInt((element.box.minY - top) / sliceHeight, in: 0 ... count - 1)
                 switch element.kind {
                 case .stroke: pages[index].strokeIndices.append(element.index)
                 case .image:  pages[index].imageIndices.append(element.index)
@@ -319,6 +320,21 @@ enum PaperVectorPDF {
     }
 
     // MARK: Stroke geometry
+
+    /// Upper bound on fixed bands for one canvas. The reader already rejects
+    /// coordinates that could get near it; this keeps a document built any
+    /// other way from asking for an unbounded page array.
+    static let maximumBandCount = 10_000
+
+    /// `Int(value)` clamped to `range`, with NaN going to the lower bound.
+    /// `Int(_:)` traps on a non-finite or out-of-range double, and these come
+    /// from canvas geometry that a crafted bundle controls.
+    static func clampedInt(_ value: Double, in range: ClosedRange<Int>) -> Int {
+        guard !value.isNaN else { return range.lowerBound }
+        if value <= Double(range.lowerBound) { return range.lowerBound }
+        if value >= Double(range.upperBound) { return range.upperBound }
+        return Int(value)
+    }
 
     private static func boundingBox(_ points: [PaperStrokePoint]) -> CGRect? {
         guard let first = points.first else { return nil }
@@ -431,7 +447,7 @@ enum PaperVectorPDF {
             let p2 = points[i + 1]
             let p3 = points[min(i + 2, points.count - 1)]
             let length = ((p2.x - p1.x) * (p2.x - p1.x) + (p2.y - p1.y) * (p2.y - p1.y)).squareRoot()
-            let steps = max(2, min(24, Int(length / 0.7) + 2))
+            let steps = clampedInt(length / 0.7 + 2, in: 2 ... 24)
             for k in 0 ..< steps {
                 out.append(interpolate(p0, p1, p2, p3, Double(k) / Double(steps)))
             }

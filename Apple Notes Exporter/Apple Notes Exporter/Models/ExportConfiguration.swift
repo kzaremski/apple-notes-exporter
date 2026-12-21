@@ -192,6 +192,30 @@ struct PDFConfiguration: ExportConfigurable {
         case legal = "Legal"
         case tabloid = "Tabloid"
 
+        /// Regions whose usual paper is US Letter, from CLDR's paperSize data
+        /// (common/supplemental/supplementalData.xml). Everywhere else is A4.
+        static let letterRegions: Set<String> = [
+            "BZ", "CA", "CL", "CO", "CR", "GT", "MX", "NI", "PA", "PH", "PR", "SV", "US", "VE",
+        ]
+
+        /// The usual paper for a region code; A4 when the region is unknown.
+        static func regionalDefault(region: String?) -> PageSize {
+            guard let region else { return .a4 }
+            return letterRegions.contains(region.uppercased()) ? .letter : .a4
+        }
+
+        /// The usual paper for the user's region, the default for every page
+        /// size setting (PDF, Vector PDF, DOCX and ODT).
+        static var regionalDefault: PageSize {
+            let region: String?
+            if #available(macOS 13, *) {
+                region = Locale.current.region?.identifier
+            } else {
+                region = Locale.current.regionCode
+            }
+            return regionalDefault(region: region)
+        }
+
         var dimensions: (width: CGFloat, height: CGFloat) {
             switch self {
             case .letter:
@@ -216,23 +240,19 @@ struct PDFConfiguration: ExportConfigurable {
         PageSize.allCases.first { $0.rawValue.lowercased() == argument.lowercased() }
     }
 
+    /// The page size names the CLI help and MCP schemas advertise.
+    static var pageSizeTokens: [String] {
+        PageSize.allCases.map { $0.rawValue.lowercased() }
+    }
+
     static var advertisedPageSizes: String {
-        PageSize.allCases.map { $0.rawValue.lowercased() }.joined(separator: ", ")
+        pageSizeTokens.joined(separator: ", ")
     }
 
     static var defaultConfiguration: PDFConfiguration {
-        // Locale-aware default: Letter for US, A4 for rest of world
-        let isUS: Bool
-        if #available(macOS 13, *) {
-            isUS = Locale.current.region?.identifier == "US"
-        } else {
-            isUS = Locale.current.regionCode == "US"
-        }
-        let defaultPageSize: PageSize = isUS ? .letter : .a4
-
-        return PDFConfiguration(
+        PDFConfiguration(
             htmlConfiguration: .defaultConfiguration,
-            pageSize: defaultPageSize
+            pageSize: .regionalDefault
         )
     }
 }
@@ -518,6 +538,307 @@ struct RTFConfiguration: ExportConfigurable {
     }
 }
 
+// MARK: - DOCX Configuration
+
+/// Body typography and page setup for DOCX and ODT output. Typography is
+/// written into word/styles.xml (styles.xml for ODT), so it applies to every
+/// paragraph that does not set its own font.
+struct DOCXConfiguration: ExportConfigurable, Equatable {
+    var fontFamily: FontFamily
+    var fontSizePoints: Double
+    /// Paper size. Letter is what DOCX has always written.
+    var pageSize: PDFConfiguration.PageSize
+    var orientation: PDFVectorConfiguration.Orientation
+    /// One margin on all four sides, in points.
+    var marginPoints: Double
+    var lineSpacing: LineSpacing
+
+    /// One range shared by the model clamp, the GUI stepper, the CLI and MCP
+    /// validation: a quarter inch to two inches. Two inches on both sides
+    /// still leaves text room on A5 in landscape.
+    static let marginRange: ClosedRange<Double> = 18...144
+    static let defaultMarginPoints: Double = 72
+    /// Letter or A4 by region, as for PDF.
+    static var defaultPageSize: PDFConfiguration.PageSize { .regionalDefault }
+
+    init(fontFamily: FontFamily,
+         fontSizePoints: Double,
+         pageSize: PDFConfiguration.PageSize = DOCXConfiguration.defaultPageSize,
+         orientation: PDFVectorConfiguration.Orientation = .portrait,
+         marginPoints: Double = DOCXConfiguration.defaultMarginPoints,
+         lineSpacing: LineSpacing = .default) {
+        self.fontFamily = fontFamily
+        self.fontSizePoints = fontSizePoints
+        self.pageSize = pageSize
+        self.orientation = orientation
+        self.marginPoints = marginPoints
+        self.lineSpacing = lineSpacing
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case fontFamily, fontSizePoints, pageSize, orientation, marginPoints, lineSpacing
+    }
+
+    /// Every key is optional so settings saved before any of them existed
+    /// still decode, picking up the default for whatever is missing.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = DOCXConfiguration.defaultConfiguration
+        fontFamily = try c.decodeIfPresent(FontFamily.self, forKey: .fontFamily) ?? fallback.fontFamily
+        fontSizePoints = try c.decodeIfPresent(Double.self, forKey: .fontSizePoints) ?? fallback.fontSizePoints
+        pageSize = try c.decodeIfPresent(PDFConfiguration.PageSize.self, forKey: .pageSize) ?? fallback.pageSize
+        orientation = try c.decodeIfPresent(PDFVectorConfiguration.Orientation.self, forKey: .orientation) ?? fallback.orientation
+        marginPoints = try c.decodeIfPresent(Double.self, forKey: .marginPoints) ?? fallback.marginPoints
+        lineSpacing = try c.decodeIfPresent(LineSpacing.self, forKey: .lineSpacing) ?? fallback.lineSpacing
+    }
+
+    /// Line spacing for body paragraphs. `.default` is what the writers have
+    /// always produced: Word's 1.08 (w:line="259") in DOCX and the opening
+    /// app's own default in ODT, which carries no line height.
+    enum LineSpacing: String, Codable, CaseIterable {
+        case `default`
+        case single
+        case oneFifteen = "1.15"
+        case oneAndAHalf = "1.5"
+        case double
+
+        var displayName: String {
+            switch self {
+            case .default:     return "Default (1.08)"
+            case .single:      return "Single"
+            case .oneFifteen:  return "1.15"
+            case .oneAndAHalf: return "1.5"
+            case .double:      return "Double"
+            }
+        }
+
+        /// Token accepted by --docx-line-spacing and docx_line_spacing.
+        var cliToken: String { rawValue }
+
+        /// w:line in 240ths of a line, with w:lineRule="auto".
+        var wordLine: Int {
+            switch self {
+            case .default:     return 259
+            case .single:      return 240
+            case .oneFifteen:  return 276
+            case .oneAndAHalf: return 360
+            case .double:      return 480
+            }
+        }
+
+        /// fo:line-height for the ODT default paragraph style, or nil to
+        /// leave it out as before.
+        var odfLineHeight: String? {
+            switch self {
+            case .default:     return nil
+            case .single:      return "100%"
+            case .oneFifteen:  return "115%"
+            case .oneAndAHalf: return "150%"
+            case .double:      return "200%"
+            }
+        }
+
+        /// Case-insensitive lookup by token, plus the numeric spellings
+        /// "1", "1.0", "1.08" and "2".
+        init?(token: String) {
+            let wanted = token.trimmingCharacters(in: .whitespaces).lowercased()
+            switch wanted {
+            case "1", "1.0":  self = .single; return
+            case "1.08":      self = .default; return
+            case "2", "2.0":  self = .double; return
+            default: break
+            }
+            guard let match = Self.allCases.first(where: { $0.cliToken == wanted }) else { return nil }
+            self = match
+        }
+
+        static var advertisedTokens: String {
+            allCases.map(\.cliToken).joined(separator: ", ")
+        }
+    }
+
+    /// A margin argument in points ("72", "72pt") or with a unit ("1in",
+    /// "2.5cm", "20mm"). Returns points, or nil when it does not parse.
+    static func marginPoints(argument: String) -> Double? {
+        let text = argument.trimmingCharacters(in: .whitespaces).lowercased()
+        let units: [(suffix: String, points: Double)] = [
+            ("pt", 1), ("in", 72), ("cm", 72 / 2.54), ("mm", 72 / 25.4)
+        ]
+        for unit in units where text.hasSuffix(unit.suffix) {
+            let number = text.dropLast(unit.suffix.count).trimmingCharacters(in: .whitespaces)
+            guard let value = Double(number), value.isFinite else { return nil }
+            return value * unit.points
+        }
+        guard let value = Double(text), value.isFinite else { return nil }
+        return value
+    }
+
+    /// A margin given as a JSON number (MCP) in the form the CLI's
+    /// --docx-margin takes, so error messages quote it the same way: 200
+    /// becomes "200", not "200.0".
+    static func marginArgument(points: Double) -> String {
+        if points.isFinite, points.rounded() == points, abs(points) < 1e15 {
+            return String(Int(points))
+        }
+        return String(points)
+    }
+
+    /// Apply the CLI or MCP page setup arguments. Both front ends call this
+    /// so they accept and reject exactly the same values. Returns an error
+    /// message, leaving the configuration untouched, when any is invalid.
+    mutating func apply(pageSize: String?, landscape: Bool?, margin: String?, lineSpacing: String?) -> String? {
+        var updated = self
+        if let pageSize {
+            guard let size = PDFConfiguration.pageSize(argument: pageSize) else {
+                return "Unknown DOCX/ODT page size '\(pageSize)'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."
+            }
+            updated.pageSize = size
+        }
+        if let landscape {
+            updated.orientation = landscape ? .landscape : .portrait
+        }
+        if let margin {
+            guard let points = Self.marginPoints(argument: margin), Self.marginRange.contains(points) else {
+                return "DOCX/ODT margin must be between \(Int(Self.marginRange.lowerBound)) and \(Int(Self.marginRange.upperBound)) points (0.25in to 2in); got '\(margin)'."
+            }
+            updated.marginPoints = points
+        }
+        if let lineSpacing {
+            guard let spacing = LineSpacing(token: lineSpacing) else {
+                return "Unknown DOCX/ODT line spacing '\(lineSpacing)'. Valid values: \(LineSpacing.advertisedTokens)."
+            }
+            updated.lineSpacing = spacing
+        }
+        self = updated
+        return nil
+    }
+
+    /// The margin actually written, kept inside `marginRange`. A non-finite
+    /// value falls back to the default.
+    var clampedMarginPoints: Double {
+        guard marginPoints.isFinite else { return Self.defaultMarginPoints }
+        return min(max(marginPoints, Self.marginRange.lowerBound), Self.marginRange.upperBound)
+    }
+
+    /// Font size range, shared the same way as `marginRange`. It matches the
+    /// RTF stepper and covers the usual 9-12pt.
+    static let sizeRange: ClosedRange<Double> = 8...72
+
+    /// A closed list rather than free text: every name is a font Word and
+    /// LibreOffice know, and nothing user-typed reaches the XML unescaped.
+    enum FontFamily: String, Codable, CaseIterable {
+        case calibri
+        case aptos
+        case arial
+        case helvetica
+        case timesNewRoman
+        case georgia
+        case cambria
+        case courierNew
+
+        /// The name written into w:rFonts.
+        var wordFontName: String {
+            switch self {
+            case .calibri:       return "Calibri"
+            case .aptos:         return "Aptos"
+            case .arial:         return "Arial"
+            case .helvetica:     return "Helvetica"
+            case .timesNewRoman: return "Times New Roman"
+            case .georgia:       return "Georgia"
+            case .cambria:       return "Cambria"
+            case .courierNew:    return "Courier New"
+            }
+        }
+
+        var displayName: String { wordFontName }
+
+        /// Token accepted by --docx-font and the MCP docx_font argument.
+        var cliToken: String {
+            switch self {
+            case .calibri:       return "calibri"
+            case .aptos:         return "aptos"
+            case .arial:         return "arial"
+            case .helvetica:     return "helvetica"
+            case .timesNewRoman: return "times-new-roman"
+            case .georgia:       return "georgia"
+            case .cambria:       return "cambria"
+            case .courierNew:    return "courier-new"
+            }
+        }
+
+        /// Case-insensitive lookup by CLI token or by display name.
+        init?(token: String) {
+            let wanted = token.trimmingCharacters(in: .whitespaces).lowercased()
+            guard let match = Self.allCases.first(where: {
+                $0.cliToken == wanted || $0.wordFontName.lowercased() == wanted
+            }) else { return nil }
+            self = match
+        }
+
+        /// Comma-separated tokens for help text and error messages.
+        static var advertisedTokens: String {
+            allCases.map(\.cliToken).joined(separator: ", ")
+        }
+    }
+
+    /// Apply the CLI or MCP font and size arguments. Both front ends call this
+    /// so they accept and reject exactly the same values. Returns an error
+    /// message, leaving the configuration untouched, when either is invalid.
+    mutating func apply(font: String?, size: Double?) -> String? {
+        var updated = self
+        if let font {
+            guard let family = FontFamily(token: font) else {
+                return "Unknown DOCX/ODT font '\(font)'. Valid fonts: \(FontFamily.advertisedTokens)."
+            }
+            updated.fontFamily = family
+        }
+        if let size {
+            guard size.isFinite, Self.sizeRange.contains(size) else {
+                return "DOCX/ODT font size must be between \(Int(Self.sizeRange.lowerBound)) and \(Int(Self.sizeRange.upperBound)) points; got \(size)."
+            }
+            updated.fontSizePoints = size
+        }
+        self = updated
+        return nil
+    }
+
+    /// The size actually written, kept inside `sizeRange`. A non-finite value
+    /// falls back to the default rather than producing an invalid w:sz.
+    var clampedSize: Double {
+        guard fontSizePoints.isFinite else { return Self.defaultConfiguration.fontSizePoints }
+        return min(max(fontSizePoints, Self.sizeRange.lowerBound), Self.sizeRange.upperBound)
+    }
+
+    static var defaultConfiguration: DOCXConfiguration {
+        DOCXConfiguration(fontFamily: .calibri, fontSizePoints: 11)
+    }
+}
+
+extension PDFConfiguration.PageSize {
+    /// Exact paper size in twips (1/20 pt) for w:pgSz, portrait. Not derived
+    /// from `dimensions`, which rounds the metric sizes to whole points.
+    var docxTwips: (width: Int, height: Int) {
+        switch self {
+        case .letter:  return (12240, 15840)
+        case .a4:      return (11906, 16838)
+        case .a5:      return (8391, 11906)
+        case .legal:   return (12240, 20160)
+        case .tabloid: return (15840, 24480)
+        }
+    }
+
+    /// Exact paper size as ODF lengths for fo:page-width/height, portrait.
+    var odfLengths: (width: String, height: String) {
+        switch self {
+        case .letter:  return ("8.5in", "11in")
+        case .a4:      return ("21cm", "29.7cm")
+        case .a5:      return ("14.8cm", "21cm")
+        case .legal:   return ("8.5in", "14in")
+        case .tabloid: return ("11in", "17in")
+        }
+    }
+}
+
 // MARK: - Export Configuration Container
 
 // MARK: - Filename Date Format
@@ -579,6 +900,7 @@ struct ExportConfigurations: Codable {
     var pdfVector: PDFVectorConfiguration
     var latex: LaTeXConfiguration
     var rtf: RTFConfiguration
+    var docx: DOCXConfiguration
 
     // General export options
     var addDateToFilename: Bool = false
@@ -628,36 +950,97 @@ struct ExportConfigurations: Codable {
     /// The archive being produced, or nil when writing a folder tree.
     var archiveFormat: ExportArchiveFormat? { destination.archiveFormat }
 
+    /// Apply the PDF page setup arguments: the CLI's --page-size, --landscape
+    /// and --split, or the MCP's page_size, landscape and split. Both front
+    /// ends call this so they accept and reject the same values with the same
+    /// messages. Returns an error message, leaving the configuration
+    /// untouched, when any value is invalid.
+    ///
+    /// The page size is shared by PDF and Vector PDF; orientation and split
+    /// apply to Vector PDF only, as they always have on the command line.
+    /// Rejected rather than ignored: a misspelled split would otherwise
+    /// silently produce a differently paginated export.
+    mutating func applyPDFPageSetup(pageSize: String?, landscape: Bool?, split: String?) -> String? {
+        var updated = self
+        if let pageSize {
+            guard let size = PDFConfiguration.pageSize(argument: pageSize) else {
+                return "Unknown page size '\(pageSize)'. Valid sizes: \(PDFConfiguration.advertisedPageSizes)."
+            }
+            updated.pdf.pageSize = size
+            updated.pdfVector.pageSize = size
+        }
+        if let landscape {
+            updated.pdfVector.orientation = landscape ? .landscape : .portrait
+        }
+        if let split {
+            guard let token = PDFVectorConfiguration.SplitToken(argument: split) else {
+                return "Unknown split '\(split)'. Valid splits: \(PDFVectorConfiguration.SplitToken.advertisedTokens)."
+            }
+            updated.pdfVector.apply(token)
+        }
+        self = updated
+        return nil
+    }
+
+    /// Apply every page setup and DOCX typography argument the CLI and the
+    /// MCP export_notes tool take, in one place so both front ends map and
+    /// validate them identically. Returns the first error message, leaving
+    /// the configuration untouched, or nil once everything is applied.
+    mutating func applyPageSetup(_ arguments: ExportPageSetupArguments) -> String? {
+        var updated = self
+        if let message = updated.applyPDFPageSetup(pageSize: arguments.pageSize,
+                                                   landscape: arguments.landscape,
+                                                   split: arguments.split)
+            ?? updated.docx.apply(font: arguments.docxFont, size: arguments.docxFontSize)
+            ?? updated.docx.apply(pageSize: arguments.docxPageSize,
+                                  landscape: arguments.docxLandscape,
+                                  margin: arguments.docxMargin,
+                                  lineSpacing: arguments.docxLineSpacing) {
+            return message
+        }
+        self = updated
+        return nil
+    }
+
     static var `default`: ExportConfigurations {
         ExportConfigurations(
             html: .defaultConfiguration,
             pdf: .defaultConfiguration,
             pdfVector: .defaultConfiguration,
             latex: .defaultConfiguration,
-            rtf: .defaultConfiguration
+            rtf: .defaultConfiguration,
+            docx: .defaultConfiguration
         )
     }
 
     // MARK: - UserDefaults Persistence
 
-    private static let userDefaultsKey = "ExportConfigurations"
+    static let userDefaultsKey = "ExportConfigurations"
 
     static func load() -> ExportConfigurations {
-        guard let data = UserDefaults.standard.data(forKey: userDefaultsKey),
-              let configurations = try? JSONDecoder().decode(ExportConfigurations.self, from: data) else {
-            return .default
-        }
-        return configurations
+        load(from: .standard) ?? .default
+    }
+
+    /// The configurations saved in `defaults`, or nil when nothing is saved
+    /// or what is saved no longer decodes. Shortcuts uses the nil to tell
+    /// "the app never saved options" apart from "the app saved the defaults".
+    static func load(from defaults: UserDefaults) -> ExportConfigurations? {
+        guard let data = defaults.data(forKey: userDefaultsKey) else { return nil }
+        return try? JSONDecoder().decode(ExportConfigurations.self, from: data)
     }
 
     func save() {
+        save(to: .standard)
+    }
+
+    func save(to defaults: UserDefaults) {
         if let data = try? JSONEncoder().encode(self) {
-            UserDefaults.standard.set(data, forKey: Self.userDefaultsKey)
+            defaults.set(data, forKey: Self.userDefaultsKey)
         }
     }
 
     enum CodingKeys: String, CodingKey {
-        case html, pdf, pdfVector, latex, rtf
+        case html, pdf, pdfVector, latex, rtf, docx
         case addDateToFilename, filenameDateFormat, includeAttachments
         case sharedAttachmentsFolder, incrementalSync
         case destination
@@ -669,6 +1052,7 @@ struct ExportConfigurations: Codable {
     init(html: HTMLConfiguration, pdf: PDFConfiguration,
          pdfVector: PDFVectorConfiguration = .defaultConfiguration,
          latex: LaTeXConfiguration, rtf: RTFConfiguration,
+         docx: DOCXConfiguration = .defaultConfiguration,
          addDateToFilename: Bool = false, filenameDateFormat: FilenameDateFormat = .iso,
          includeAttachments: Bool = true, sharedAttachmentsFolder: Bool = false,
          concatenateOutput: Bool = false, incrementalSync: Bool = false,
@@ -678,6 +1062,7 @@ struct ExportConfigurations: Codable {
         self.pdfVector = pdfVector
         self.latex = latex
         self.rtf = rtf
+        self.docx = docx
         self.addDateToFilename = addDateToFilename
         self.filenameDateFormat = filenameDateFormat
         self.includeAttachments = includeAttachments
@@ -697,6 +1082,8 @@ struct ExportConfigurations: Codable {
         pdfVector = try c.decodeIfPresent(PDFVectorConfiguration.self, forKey: .pdfVector) ?? .defaultConfiguration
         latex = try c.decode(LaTeXConfiguration.self, forKey: .latex)
         rtf = try c.decode(RTFConfiguration.self, forKey: .rtf)
+        // Added for #48; settings saved by an older build decode without it.
+        docx = try c.decodeIfPresent(DOCXConfiguration.self, forKey: .docx) ?? .defaultConfiguration
         addDateToFilename = try c.decodeIfPresent(Bool.self, forKey: .addDateToFilename) ?? false
         filenameDateFormat = try c.decodeIfPresent(FilenameDateFormat.self, forKey: .filenameDateFormat) ?? .iso
         includeAttachments = try c.decodeIfPresent(Bool.self, forKey: .includeAttachments) ?? true
@@ -726,6 +1113,7 @@ struct ExportConfigurations: Codable {
         try c.encode(pdfVector, forKey: .pdfVector)
         try c.encode(latex, forKey: .latex)
         try c.encode(rtf, forKey: .rtf)
+        try c.encode(docx, forKey: .docx)
         try c.encode(addDateToFilename, forKey: .addDateToFilename)
         try c.encode(filenameDateFormat, forKey: .filenameDateFormat)
         try c.encode(includeAttachments, forKey: .includeAttachments)
@@ -736,4 +1124,21 @@ struct ExportConfigurations: Codable {
         // contradict the destination.
         try c.encode(destination, forKey: .destination)
     }
+}
+
+/// The page setup and DOCX typography arguments of one export, as the CLI
+/// flags or the MCP export_notes arguments give them. nil means not given.
+struct ExportPageSetupArguments: Equatable {
+    /// --page-size / page_size, for pdf and pdf-vector.
+    var pageSize: String?
+    /// --landscape / landscape, for pdf-vector.
+    var landscape: Bool?
+    /// --split / split, for pdf-vector.
+    var split: String?
+    var docxFont: String?
+    var docxFontSize: Double?
+    var docxPageSize: String?
+    var docxLandscape: Bool?
+    var docxMargin: String?
+    var docxLineSpacing: String?
 }

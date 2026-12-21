@@ -124,4 +124,117 @@ if grep -q "definitely-not-notestore" "$TMP/tilde-stderr.txt" && grep -q "~/" "$
 fi
 pass "export --db expands tilde before open"
 
+"$CLI" export --help 2>&1 | grep -q "docx-font" || fail "export --help mentions docx-font"
+"$CLI" export --help 2>&1 | grep -q "docx-font-size" || fail "export --help mentions docx-font-size"
+pass "export --docx-font help"
+
+# Invalid DOCX typography is rejected with exit 2 before the database is
+# opened, so a missing NoteStore does not mask the validation error.
+for bad in "--docx-font comic-sans" "--docx-font-size 5" "--docx-font-size 100"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$CLI" export --output "$TMP/docx-bad" --format docx $bad \
+    --db "$TMP/missing/NoteStore.sqlite" >"$TMP/docx-stdout.txt" 2>"$TMP/docx-stderr.txt"
+  drc=$?
+  set -e
+  if [ "$drc" -ne 2 ]; then
+    fail "export $bad should exit 2 (rc=$drc)"
+  fi
+  grep -qi "docx" "$TMP/docx-stderr.txt" || fail "export $bad should explain the DOCX error"
+done
+pass "export rejects invalid --docx-font / --docx-font-size"
+
+for flag in docx-page-size docx-landscape docx-margin docx-line-spacing; do
+  "$CLI" export --help 2>&1 | grep -q -- "--$flag" || fail "export --help mentions $flag"
+done
+pass "export --docx page setup help"
+
+# Invalid DOCX/ODT page setup is rejected the same way.
+for bad in "--docx-page-size b9" "--docx-margin 10" "--docx-margin 3in" "--docx-margin wide" "--docx-line-spacing 3"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$CLI" export --output "$TMP/docx-bad" --format odt $bad \
+    --db "$TMP/missing/NoteStore.sqlite" >"$TMP/docx-stdout.txt" 2>"$TMP/docx-stderr.txt"
+  drc=$?
+  set -e
+  if [ "$drc" -ne 2 ]; then
+    fail "export $bad should exit 2 (rc=$drc)"
+  fi
+  grep -qi "docx" "$TMP/docx-stderr.txt" || fail "export $bad should explain the DOCX error"
+done
+pass "export rejects invalid --docx page setup"
+
+# Invalid PDF page setup is rejected with exit 2 before the database is opened.
+for bad in "--page-size b9" "--split ipad-12" "--page-size legal --split half"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$CLI" export --output "$TMP/pdf-bad" --format pdf-vector $bad \
+    --db "$TMP/missing/NoteStore.sqlite" >"$TMP/pdf-stdout.txt" 2>"$TMP/pdf-stderr.txt"
+  prc=$?
+  set -e
+  if [ "$prc" -ne 2 ]; then
+    fail "export $bad should exit 2 (rc=$prc)"
+  fi
+  grep -q "Unknown" "$TMP/pdf-stderr.txt" "$TMP/pdf-stdout.txt" || fail "export $bad should explain the error"
+done
+pass "export rejects invalid --page-size / --split"
+
+# MCP export_notes takes page_size, landscape and split, advertises the same
+# lists as the CLI, and rejects bad values with the CLI's messages. Only
+# invalid calls are sent: they fail before the Notes database is opened, and
+# the server has no database override, so a valid call would read the real
+# NoteStore.
+MCP="$(dirname "$CLI")/notes-export-mcp"
+if [ -x "$MCP" ]; then
+  mcp_out="$TMP/mcp-out"
+  {
+    echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"offline-test","version":"1"}}}'
+    echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    id=10
+    for args in '"page_size":"b9"' '"split":"ipad-12"' '"page_size":"legal","split":"half"' '"landscape":"yes"' '"page_size":5' '"split":true' '"docx_margin":200' '"docx_margin":true' '"docx_margin":"9in"'; do
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"export_notes\",\"arguments\":{\"output\":\"$mcp_out\",\"format\":\"pdf-vector\",$args}}}"
+      id=$((id + 1))
+    done
+    sleep 2
+  } | "$MCP" >"$TMP/mcp-responses.txt" 2>/dev/null || true
+  python3 - "$TMP/mcp-responses.txt" <<'PY' || fail "MCP page setup arguments"
+import json, sys
+responses = {}
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if line:
+        message = json.loads(line)
+        responses[message.get("id")] = message.get("result", {})
+props = [t for t in responses[2]["tools"] if t["name"] == "export_notes"][0]["inputSchema"]["properties"]
+assert props["page_size"]["enum"] == ["letter", "a4", "a5", "legal", "tabloid"], props["page_size"]
+assert props["landscape"]["type"] == "boolean", props["landscape"]
+assert props["docx_margin"]["type"] == ["number", "string"], props["docx_margin"]
+assert props["split"]["enum"] == ["fit-page", "ipad-11-portrait", "ipad-11-landscape",
+                                  "ipad-13-portrait", "ipad-13-landscape"], props["split"]
+splits = "Valid splits: fit-page, ipad-11-portrait, ipad-11-landscape, ipad-13-portrait, ipad-13-landscape."
+sizes = "Valid sizes: letter, a4, a5, legal, tabloid."
+expected = {
+    10: "Unknown page size 'b9'. " + sizes,
+    11: "Unknown split 'ipad-12'. " + splits,
+    12: "Unknown split 'half'. " + splits,
+    13: "'landscape' must be a boolean.",
+    14: "'page_size' must be a string. " + sizes,
+    15: "'split' must be a string. " + splits,
+    # A JSON number is quoted the way the CLI quotes --docx-margin 200.
+    16: "DOCX/ODT margin must be between 18 and 144 points (0.25in to 2in); got '200'.",
+    17: "'docx_margin' must be a number of points or a string such as \"1in\".",
+    18: "DOCX/ODT margin must be between 18 and 144 points (0.25in to 2in); got '9in'.",
+}
+for call_id, text in expected.items():
+    result = responses[call_id]
+    assert result.get("isError") is True, (call_id, result)
+    assert result["content"][0]["text"] == text, (call_id, result["content"][0]["text"])
+PY
+  [ ! -e "$mcp_out" ] || fail "MCP created the output directory for a rejected call"
+  pass "MCP page_size / landscape / split / docx_margin schema and rejection"
+else
+  fail "MCP not found at $MCP"
+fi
+
 echo "✅ Offline CLI checks passed"

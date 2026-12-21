@@ -57,9 +57,8 @@ class AppleNotesExporterState: ObservableObject {
     @Published var triggerChooseFolder: Bool = false
     @Published var triggerExport: Bool = false
     @Published var triggerMCPSetup: Bool = false
-
-    // Export Log Window reference
-    var exportLogWindow: NSWindow?
+    @Published var triggerLicenses: Bool = false
+    @Published var triggerShowLastExport: Bool = false
 
     // References to the new ViewModels
     let notesViewModel: NotesViewModel
@@ -71,38 +70,6 @@ class AppleNotesExporterState: ObservableObject {
 
         // Update counts from ViewModel
         updateCounts()
-    }
-
-    func showExportLog() {
-        // Check if window already exists and bring to front
-        if let window = exportLogWindow, window.isVisible {
-            window.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        // Create new window
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Export Log"
-        window.minSize = NSSize(width: 500, height: 400)
-        window.isReleasedWhenClosed = false
-        window.collectionBehavior = [.managed, .fullScreenDisallowsTiling]
-
-        // Create content view with close handler
-        let contentView = ExportLogView(onClose: {
-            window.close()
-        })
-        .environmentObject(exportViewModel)
-
-        window.contentView = NSHostingView(rootView: contentView)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-
-        exportLogWindow = window
     }
 
     func update() {
@@ -146,6 +113,8 @@ struct Apple_Notes_ExporterApp: App {
 
     @ObservedObject var sharedState: AppleNotesExporterState
 
+    @StateObject private var updater: AppUpdater
+
     /// True when the app process was launched as a host for an XCTest run.
     /// In that case we render an empty scene so the FDA / license dialog
     /// never opens; the unit-test bundle loads into the same process and
@@ -170,6 +139,12 @@ struct Apple_Notes_ExporterApp: App {
         self.sharedState = state
         self._notesViewModel = StateObject(wrappedValue: notesVM)
         self._exportViewModel = StateObject(wrappedValue: exportVM)
+
+        // Keep Sparkle from checking for updates or showing a prompt during
+        // test runs.
+        self._updater = StateObject(
+            wrappedValue: AppUpdater(startingUpdater: !Self.isRunningUnderXCTest)
+        )
     }
 
     var body: some Scene {
@@ -188,6 +163,11 @@ struct Apple_Notes_ExporterApp: App {
             }
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesButton(updater: updater)
+                AutomaticUpdatesToggle(updater: updater)
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button(action: {
                     sharedState.reload()
@@ -230,10 +210,13 @@ struct Apple_Notes_ExporterApp: App {
             CommandGroup(after: .newItem) {
                 let canInteract = sharedState.licenseAccepted && !sharedState.exporting
 
-                // Format selection shortcuts follow the 3-row grid in the UI.
-                // Row 1 (rich docs):   Cmd+1-6
-                // Row 2 (data):        Cmd+Opt+1-6
-                // Row 3 (outline/bin): Cmd+Ctrl+1-6
+                // Format selection shortcuts, grouped by kind rather than by
+                // grid position (the grid grows as formats are added).
+                // Rich docs:        Cmd+1-6
+                // Data:             Cmd+Opt+1-6
+                // Outline/binary:   Cmd+Ctrl+1-6
+                // Formats added later (Anytype) have a menu item but no
+                // shortcut.
 
                 // Row 1: HTML, PDF, TEX, MD, RTF, TXT
                 Button("HTML") { UserDefaults.standard.set("HTML", forKey: "outputFormat") }
@@ -244,6 +227,8 @@ struct Apple_Notes_ExporterApp: App {
                     .keyboardShortcut("3", modifiers: [.command]).disabled(!canInteract)
                 Button("Markdown (MD)") { UserDefaults.standard.set("MD", forKey: "outputFormat") }
                     .keyboardShortcut("4", modifiers: [.command]).disabled(!canInteract)
+                Button("Anytype") { UserDefaults.standard.set(ExportFormat.anytype.rawValue, forKey: "outputFormat") }
+                    .disabled(!canInteract)
                 Button("Rich Text (RTF)") { UserDefaults.standard.set("RTF", forKey: "outputFormat") }
                     .keyboardShortcut("5", modifiers: [.command]).disabled(!canInteract)
                 Button("Plain Text (TXT)") { UserDefaults.standard.set("TXT", forKey: "outputFormat") }
@@ -267,11 +252,8 @@ struct Apple_Notes_ExporterApp: App {
 
                 Divider()
 
-                // Row 3: RST, ADOC, DOCX, ODT, EPUB, ENEX
-                Button("reStructuredText (RST)") { UserDefaults.standard.set("RST", forKey: "outputFormat") }
-                    .keyboardShortcut("1", modifiers: [.command, .control]).disabled(!canInteract)
-                Button("AsciiDoc (ADOC)") { UserDefaults.standard.set("ADOC", forKey: "outputFormat") }
-                    .keyboardShortcut("2", modifiers: [.command, .control]).disabled(!canInteract)
+                // Row 3: DOCX, ODT, EPUB, ENEX. Cmd+Ctrl+1 and 2 belonged to
+                // RST and AsciiDoc, which were removed; the rest keep their keys.
                 Button("Word (DOCX)") { UserDefaults.standard.set("DOCX", forKey: "outputFormat") }
                     .keyboardShortcut("3", modifiers: [.command, .control]).disabled(!canInteract)
                 Button("OpenDocument (ODT)") { UserDefaults.standard.set("ODT", forKey: "outputFormat") }
@@ -301,17 +283,14 @@ struct Apple_Notes_ExporterApp: App {
                 .keyboardShortcut("e", modifiers: [.command])
                 .disabled(!canInteract)
 
-                Divider()
-            }
-
-            CommandGroup(after: .windowArrangement) {
-                Button(action: {
-                    sharedState.showExportLog()
-                }) {
-                    Text("Show Export Log")
+                // Done closes the export sheet but keeps the run until the
+                // next export starts; this brings the sheet back on it.
+                Button("Show Last Export") {
+                    sharedState.triggerShowLastExport = true
                 }
-                .keyboardShortcut("L", modifiers: [.command, .shift])
-                .disabled(!sharedState.licenseAccepted)
+                .disabled(!sharedState.licenseAccepted || !exportViewModel.hasFinishedRun)
+
+                Divider()
             }
 
             // The app ships no .help bundle, so the stock Help item raises
@@ -333,6 +312,11 @@ struct Apple_Notes_ExporterApp: App {
                 }
                 Button("Command Line & Automation") {
                     openDocumentation("https://github.com/kzaremski/apple-notes-exporter#scripting--automation")
+                }
+                // The license and third-party notices are otherwise only shown
+                // on first launch.
+                Button("Licenses & Acknowledgments") {
+                    sharedState.triggerLicenses = true
                 }
 
                 Divider()

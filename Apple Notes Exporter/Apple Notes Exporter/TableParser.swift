@@ -591,7 +591,8 @@ class TableParser {
                 // Extract text from the cell Note object
                 if cellObject.hasNote {
                     let cellText = cellObject.note.noteText
-                    Logger.noteQuery.debug("TableParser.parseCellColumns: Cell[\(rowIndex),\(colIndex)]: text='\(cellText)'")
+                    // Length only: cell text is note content and stays out of the log.
+                    Logger.noteQuery.debug("TableParser.parseCellColumns: Cell[\(rowIndex),\(colIndex)]: \(cellText.count) characters")
                     table[rowIndex][colIndex] = cellText
                     cellsFound += 1
                 } else {

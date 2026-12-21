@@ -44,7 +44,7 @@ enum EmbeddedImageExtractor {
 
     /// Scan `html` for `<img src="data:...">` tags, decode each one, replace
     /// the tag with a self-closing `<imgref id="rId<N>"/>` marker that the
-    /// DOCX/ODT parsers can recognise. Returns the rewritten HTML plus the
+    /// DOCX/ODT parsers can recognize. Returns the rewritten HTML plus the
     /// collected images.
     ///
     /// Non-data `<img>` tags (relative-path URLs) are left alone so the
@@ -218,20 +218,24 @@ enum HyperlinkExtractor {
 
     /// Walk the HTML, replace each `<a href="X">...</a>` pair with
     /// `<hrefopen id="rIdN"/>...<hrefclose/>` marker pairs that the DOCX
-    /// and ODT parsers can recognise. Anchors without an href (or
+    /// and ODT parsers can recognize. Anchors without an href (or
     /// non-text targets like javascript:) are left untouched so the
     /// existing underline fallback still applies.
     static func extract(html: String, startingRId: Int = 500) -> (html: String, links: [HyperlinkRef]) {
         var result = ""
         var links: [HyperlinkRef] = []
         var nextRId = startingRId
+        // One entry per open <a>: true when it became <hrefopen/>. A </a>
+        // only becomes <hrefclose/> when its opening tag was converted;
+        // otherwise it stays </a> so the parsers end the underline fallback.
+        var converted: [Bool] = []
         let chars = Array(html)
         var i = 0
         while i < chars.count {
             if chars[i] == "<",
                i + 2 < chars.count,
                (chars[i+1] == "a" || chars[i+1] == "A"),
-               (chars[i+2] == " " || chars[i+2] == "\t" || chars[i+2] == "\n") {
+               (chars[i+2] == " " || chars[i+2] == "\t" || chars[i+2] == "\n" || chars[i+2] == ">") {
                 // Find closing '>' for this opening tag
                 var j = i
                 while j < chars.count && chars[j] != ">" { j += 1 }
@@ -242,10 +246,12 @@ enum HyperlinkExtractor {
                     nextRId += 1
                     links.append(HyperlinkRef(rId: rId, href: href))
                     result.append("<hrefopen id=\"\(rId)\"/>")
+                    converted.append(true)
                     i = j + 1
                     continue
                 }
                 // No usable href; leave the tag verbatim.
+                converted.append(false)
                 result.append(tag)
                 i = j + 1
                 continue
@@ -256,7 +262,8 @@ enum HyperlinkExtractor {
                chars[i+1] == "/",
                (chars[i+2] == "a" || chars[i+2] == "A"),
                chars[i+3] == ">" {
-                result.append("<hrefclose/>")
+                let wasConverted = converted.popLast() ?? false
+                result.append(wasConverted ? "<hrefclose/>" : "</a>")
                 i += 4
                 continue
             }
@@ -267,9 +274,14 @@ enum HyperlinkExtractor {
     }
 
     private static func extractHref(_ tag: String) -> String? {
-        guard let r = tag.range(of: "href=\"", options: .caseInsensitive) else { return nil }
+        // NoteHTMLGenerator quotes note links with single quotes
+        // (`<a href='...'>`), so both quote styles must be accepted.
+        guard let r = tag.range(of: "href\\s*=\\s*[\"']", options: [.regularExpression, .caseInsensitive]) else {
+            return nil
+        }
+        let quote = tag[tag.index(before: r.upperBound)]
         let after = tag[r.upperBound...]
-        guard let end = after.firstIndex(of: "\"") else { return nil }
+        guard let end = after.firstIndex(of: quote) else { return nil }
         let raw = String(after[..<end])
         // Decode the common XML entities so the URL is usable.
         return raw
@@ -284,7 +296,9 @@ enum HyperlinkExtractor {
     /// or anchors with no target.
     private static func isSupportedHref(_ href: String) -> Bool {
         let trimmed = href.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty { return false }
+        // "#" is what NoteHTMLGenerator writes for a link scheme it does
+        // not allow; it has no target outside the HTML page.
+        if trimmed.isEmpty || trimmed == "#" { return false }
         let lower = trimmed.lowercased()
         if lower.hasPrefix("javascript:") { return false }
         return true

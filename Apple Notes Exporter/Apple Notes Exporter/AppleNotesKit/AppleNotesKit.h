@@ -100,6 +100,32 @@ typedef struct {
     int         account_type;     /* ZACCOUNTTYPE, -1 if column absent */
 } ane_account;
 
+/* ── Folder visibility ─────────────────────────────────────── */
+/* Why Apple Notes does not show a folder, as a bitmask in           */
+/* ane_folder.hidden_reason. Bits in ANE_FOLDER_HIDING_MASK hide the */
+/* folder (and the notes in it) from every surface. The other bits   */
+/* are recorded for diagnostics only and never hide anything.        */
+
+#define ANE_FOLDER_HIDDEN_MARKED       1   /* folder ZMARKEDFORDELETION set */
+#define ANE_FOLDER_HIDDEN_TRASH        2   /* Recently Deleted container: ZFOLDERTYPE 1
+                                            * or a "TrashFolder" identifier */
+#define ANE_FOLDER_HIDDEN_ACCOUNT      4   /* owning account marked for deletion */
+#define ANE_FOLDER_HIDDEN_PLACEHOLDER  8   /* ZNEEDSINITIALFETCHFROMCLOUD (diagnostic) */
+#define ANE_FOLDER_HIDDEN_ANCESTOR    16   /* an ancestor folder is hidden */
+#define ANE_FOLDER_HIDDEN_SMART       32   /* smart folder (diagnostic) */
+#define ANE_FOLDER_HIDDEN_ENCRYPTED   64   /* unapplied encrypted record data (diagnostic) */
+#define ANE_FOLDER_HIDDEN_MINVERSION 128   /* nonzero ZMINIMUMSUPPORTEDNOTESVERSION (diagnostic) */
+
+#define ANE_FOLDER_HIDING_MASK (ANE_FOLDER_HIDDEN_MARKED | ANE_FOLDER_HIDDEN_TRASH \
+                                | ANE_FOLDER_HIDDEN_ACCOUNT | ANE_FOLDER_HIDDEN_ANCESTOR)
+
+/* Owning account state, in ane_folder.owner_state. */
+#define ANE_FOLDER_OWNER_UNKNOWN  0   /* not checked (legacy schema or fallback query) */
+#define ANE_FOLDER_OWNER_NONE     1   /* no owner column value */
+#define ANE_FOLDER_OWNER_LIVE     2   /* owner row exists and is not marked for deletion */
+#define ANE_FOLDER_OWNER_DELETED  3   /* owner row is marked for deletion */
+#define ANE_FOLDER_OWNER_MISSING  4   /* owner value points at no row */
+
 typedef struct {
     int64_t     pk;
     char       *title;
@@ -109,6 +135,9 @@ typedef struct {
     char       *identifier;       /* ZIDENTIFIER of the folder itself; Apple marks
                                    * the account default folder "DefaultFolder-*".
                                    * NULL when the schema has no ZIDENTIFIER. */
+    int         hidden_reason;    /* ANE_FOLDER_HIDDEN_* bits, 0 when shown */
+    int         folder_type;      /* ZFOLDERTYPE, -1 when NULL or absent */
+    int         owner_state;      /* ANE_FOLDER_OWNER_* */
 } ane_folder;
 
 typedef struct {
@@ -127,7 +156,12 @@ typedef struct {
     int         is_password_protected;
     int         is_pinned;        /* ZISPINNED, 0 for legacy */
     int         is_legacy;        /* 1 if from legacy iOS 8 tables */
-    int         marked_for_deletion; /* ZMARKEDFORDELETION, Recently Deleted */
+    int         marked_for_deletion; /* ZMARKEDFORDELETION */
+    int         in_hidden_folder; /* 1 when the note's folder is hidden by
+                                   * ANE_FOLDER_HIDING_MASK (the Recently
+                                   * Deleted container, a deleted folder or a
+                                   * descendant of one, or a folder of a
+                                   * deleted account). 0 for legacy stores. */
 } ane_note;
 
 typedef struct {
@@ -190,13 +224,40 @@ int ane_is_valid(const ane_db *db);
 ane_account *ane_fetch_accounts(ane_db *db, size_t *count);
 
 /**
- * Fetch all folders. Caller owns the returned array.
+ * Fetch the folders Apple Notes shows: every titled folder whose
+ * hidden_reason has no bit of ANE_FOLDER_HIDING_MASK. Caller owns the
+ * returned array.
  */
 ane_folder *ane_fetch_folders(ane_db *db, size_t *count);
 
 /**
- * Fetch all non-deleted notes with protobuf body data.
- * Caller owns the returned array.
+ * Fetch every titled folder, hidden ones included, with hidden_reason,
+ * folder_type and owner_state filled in. For diagnostics. Caller owns the
+ * returned array; free it with ane_free_folders().
+ */
+ane_folder *ane_fetch_all_folders(ane_db *db, size_t *count);
+
+/**
+ * 1 when folder visibility could be computed with the full folder query,
+ * 0 when the parser fell back to the minimal query (hidden_reason is then
+ * always 0 and only folders without ZMARKEDFORDELETION are returned).
+ * Always 0 for the legacy schema.
+ */
+int ane_folder_visibility_available(ane_db *db);
+
+/**
+ * 1 when ZICCLOUDSYNCINGOBJECT has a column with this exact name, 0
+ * otherwise (and always 0 for the legacy schema). For diagnostics.
+ */
+int ane_schema_has_column(const ane_db *db, const char *name);
+
+/**
+ * Fetch all notes, including ones marked for deletion (see
+ * marked_for_deletion), ones in hidden folders (see in_hidden_folder) and
+ * ones whose body is not downloaded.
+ * Contentless stub rows (no title, no body blob, no creation or
+ * modification date, not locked) are not notes and are skipped; see
+ * ane_last_skipped_stub_count. Caller owns the returned array.
  */
 ane_note *ane_fetch_notes(ane_db *db, size_t *count);
 
@@ -205,11 +266,19 @@ ane_note *ane_fetch_notes(ane_db *db, size_t *count);
  * Converts to CoreTime internally using ANE_CORETIME_EPOCH.
  * Pass 0 for range_start to mean "from the beginning".
  * Pass 0 for range_end to mean "until now".
+ * Skips contentless stub rows the same way ane_fetch_notes does.
  */
 ane_note *ane_fetch_notes_in_range(ane_db *db,
                                     double range_start_unix,
                                     double range_end_unix,
                                     size_t *count);
+
+/**
+ * Number of contentless stub rows the last ane_fetch_notes or
+ * ane_fetch_notes_in_range call on this handle skipped. Always 0 for the
+ * legacy (iOS 8) schema, which has no stub rows.
+ */
+size_t ane_last_skipped_stub_count(const ane_db *db);
 
 /* ── Attachment prefetch cache ──────────────────────────────── */
 

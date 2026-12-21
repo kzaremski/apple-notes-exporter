@@ -9,8 +9,13 @@ on:
 jobs:
   build:
     name: Build
-    runs-on: macos-15
+    # Build with the Xcode that cuts releases. An older Xcode resolves a
+    # different package graph (16.4 pulls 16 more packages than 26.6), so the
+    # license check and the build would test something that never ships.
+    runs-on: macos-26
     timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 
     steps:
       - name: Checkout
@@ -74,6 +79,13 @@ jobs:
           CODE_SIGNING_REQUIRED=NO
           CODE_SIGNING_ALLOWED=NO
           build
+
+      # Every resolved package needs its license bundled and listed on the
+      # license screen, matching the package's own text, plus its Apache
+      # NOTICE file when it has one. Runs after the build because that is
+      # when the package sources are in build/SourcePackages/checkouts.
+      - name: Third-party licenses
+        run: python3 scripts/check-licenses.py --checkouts build/SourcePackages/checkouts
 
       - name: Verify embedded tools
         run: |

@@ -21,26 +21,56 @@
 import SwiftUI
 import OSLog
 
+/// One size for the sheets over the main window (the note selector, the
+/// format options and the export sheet), so moving between them does not
+/// resize the sheet.
+enum SheetSize {
+    static let width: CGFloat = 640
+    static let height: CGFloat = 520
+}
+
 struct ExportView: View {
     @ObservedObject var sharedState: AppleNotesExporterState
     @EnvironmentObject var exportViewModel: ExportViewModel
     @AppStorage("outputPath") private var outputPath: String = ""
+    /// Show the plain log in place of the tree. Remembered across exports.
+    @AppStorage("exportShowLogText") private var showLogText = false
+    /// Errors and warnings only, in the log text and what Copy copies.
+    @State private var logErrorsOnly = false
+    /// The tree's Show Only Problems. Kept here so it survives a trip to the
+    /// log text and back.
+    @State private var treeProblemsOnly = false
+
 
     var body: some View {
         VStack(spacing: 10) {
+            Text("Exporting Notes")
+                .font(.title)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            // The tree follows the note being exported; the log is the same
+            // run as text.
+            Group {
+                if showLogText {
+                    ExportLogPane(errorsOnly: logErrorsOnly)
+                        .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
+                } else {
+                    ExportStatusTreeView(onlyProblems: $treeProblemsOnly, followsCurrentNote: true) { ids in
+                        Task { await exportViewModel.retryNotes(ids) }
+                    }
+                }
+            }
+            // Takes whatever height the status and buttons leave.
+            .frame(maxHeight: .infinity)
+
             // Export status
             VStack(alignment: .leading, spacing: 3) {
-                Text("Exporting Notes")
-                    .font(.title)
-
                 if case .exporting(let progress) = exportViewModel.exportState {
-                    ProgressView(value: progress.percentage) {
-                        Text(progress.message)
-                            .font(.headline)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-                    .progressViewStyle(LinearProgressViewStyle())
+                    progressBar(value: progress.percentage, message: progress.message)
+                } else if case .idle = exportViewModel.exportState {
+                    // The sheet opens a moment before the export task sets its
+                    // first state. Show an empty bar rather than nothing.
+                    progressBar(value: 0, message: "Preparing export...")
                 } else if case .completed(let stats) = exportViewModel.exportState {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -75,7 +105,7 @@ struct ExportView: View {
                     HStack {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.orange)
-                        Text("Export cancelled")
+                        Text("Export canceled")
                             .font(.headline)
                     }
                 } else if case .error(let message) = exportViewModel.exportState {
@@ -95,15 +125,29 @@ struct ExportView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer()
-
             // Action buttons
             HStack {
-                Button {
-                    sharedState.showExportLog()
-                } label: {
-                    Text("View Export Log")
+                Toggle("View log text", isOn: $showLogText)
+                    .help("Show the export log as plain text instead of the tree")
+
+                if showLogText {
+                    Toggle("Only errors", isOn: $logErrorsOnly)
+                        .help("Show only errors and warnings")
+
+                    Button {
+                        copyLog()
+                    } label: {
+                        // Small scale: the full-size clipboard glyph is taller
+                        // than the text and stretched this button above the
+                        // others in the row.
+                        Image(systemName: "doc.on.clipboard")
+                            .imageScale(.small)
+                        Text(logErrorsOnly ? "Copy error log" : "Copy full log")
+                    }
+                    .help(logErrorsOnly ? "Copy the errors and warnings" : "Copy the whole export log")
                 }
+
+                Spacer()
 
                 if case .completed = exportViewModel.exportState {
                     // Opening an archive hands it to Archive Utility, which
@@ -134,19 +178,19 @@ struct ExportView: View {
                     .disabled(artifact == nil)
                 }
 
-                Spacer()
-
                 if case .exporting = exportViewModel.exportState {
                     Button {
                         Logger.noteExport.info("User triggered export cancellation")
                         exportViewModel.cancelExport()
                     } label: {
-                        Text(exportViewModel.shouldCancel ? "Cancelling..." : "Cancel Export")
+                        Text(exportViewModel.shouldCancel ? "Canceling..." : "Cancel Export")
                     }
                     .disabled(exportViewModel.shouldCancel)
                 } else {
+                    // Closes the sheet only. The run stays (tree, log,
+                    // retry) for File > Show Last Export until the next
+                    // export starts.
                     Button {
-                        exportViewModel.reset()
                         sharedState.showProgressWindow = false
                     } label: {
                         Text("Done")
@@ -156,6 +200,26 @@ struct ExportView: View {
             }
         }
         .padding(15)
+        .frame(width: SheetSize.width, height: SheetSize.height)
+    }
+
+    /// Copy the log as shown: all of it, or only errors and warnings.
+    private func copyLog() {
+        let lines = logErrorsOnly
+            ? exportViewModel.exportLog.filter(ExportLogLine.isErrorOrWarning)
+            : exportViewModel.exportLog
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+    }
+
+    private func progressBar(value: Double, message: String) -> some View {
+        ProgressView(value: value) {
+            Text(message)
+                .font(.headline)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .progressViewStyle(LinearProgressViewStyle())
     }
 
     /// Whether the export landed as a folder rather than a single file, which

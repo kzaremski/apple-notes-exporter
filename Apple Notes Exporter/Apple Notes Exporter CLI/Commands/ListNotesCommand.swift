@@ -32,7 +32,7 @@ struct ListNotesCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Filter by account name (partial match, case-insensitive).")
     var account: String?
 
-    @Option(name: .long, help: "Folder name (exact, case-insensitive) or folder id. Repeat or comma-separate. Includes subfolders unless --no-subfolders.")
+    @Option(name: .long, help: "Folder name (exact, case-insensitive) or folder id. Repeat or comma-separate. Includes subfolders unless --no-subfolders. A hidden folder id (list-folders --include-hidden) needs --include-deleted.")
     var folder: [String] = []
 
     @Flag(name: .long, help: "Treat --folder as a case-insensitive substring instead of an exact name.")
@@ -89,12 +89,18 @@ struct ListNotesCommand: AsyncParsableCommand {
         for fld in folders { folderLookup[fld.id] = fld }
 
         // Apply filters
+        // Hidden folders (list-folders --include-hidden) may be named by id.
+        // Only fetched when there is a folder filter to check.
+        let hiddenFolders = folder.isEmpty
+            ? []
+            : ((try? await engine.fetchFolderVisibility())?.hiddenFolders ?? [])
         // A mistyped --folder must not fall through to "no filter" and export
         // the whole library. Fail before doing any work.
         let unmatched = unmatchedFolderFilters(
             filters: folder,
             folders: folders,
-            matchContains: folderContains
+            matchContains: folderContains,
+            hiddenFolders: hiddenFolders
         )
         if !unmatched.isEmpty {
             CLIOutput.writeError(.unknownFolder(
@@ -102,6 +108,13 @@ struct ListNotesCommand: AsyncParsableCommand {
                 available: folders.map(\.name).sorted()
             ))
             throw ExitCode(CLIError.unknownFolder(requested: unmatched, available: []).exitCode)
+        }
+        let wantsTrash = parseListArgument(folder).contains { isRecentlyDeletedFolderName($0) }
+        let hiddenRequested = hiddenFolderFilters(
+            filters: folder, folders: folders, hiddenFolders: hiddenFolders, matchContains: folderContains)
+        if !hiddenRequested.isEmpty && !includeDeleted && !wantsTrash {
+            CLIOutput.writeError(.hiddenFolder(requested: hiddenRequested))
+            throw ExitCode(CLIError.hiddenFolder(requested: hiddenRequested).exitCode)
         }
 
         var filtered = applyNoteSelection(
@@ -111,7 +124,8 @@ struct ListNotesCommand: AsyncParsableCommand {
             matchContains: folderContains,
             includeSubfolders: !noSubfolders,
             includeDeleted: includeDeleted,
-            noteIds: []
+            noteIds: [],
+            hiddenFolders: hiddenFolders
         )
 
         if let accountFilter = account?.lowercased() {
@@ -169,7 +183,7 @@ struct ListNotesCommand: AsyncParsableCommand {
                         id: note.id,
                         title: note.title,
                         folderId: note.folderId,
-                        folderName: folderLookup[note.folderId]?.name ?? "Unknown",
+                        folderName: listedFolderName(for: note, folderLookup: folderLookup) ?? "Unknown",
                         accountId: note.accountId,
                         accountName: accountLookup[note.accountId] ?? "Unknown",
                         creationDate: note.creationDate,
@@ -184,7 +198,7 @@ struct ListNotesCommand: AsyncParsableCommand {
         } else {
             for note in filtered {
                 let accountName = accountLookup[note.accountId] ?? "Unknown"
-                let folderName = folderLookup[note.folderId]?.name ?? "Unknown"
+                let folderName = listedFolderName(for: note, folderLookup: folderLookup) ?? "Unknown"
                 print("\(note.id)\t\(note.title)\t[\(accountName)/\(folderName)]")
                 if includeContent {
                     print(note.plaintext)

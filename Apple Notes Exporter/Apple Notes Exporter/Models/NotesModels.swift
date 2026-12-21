@@ -95,6 +95,168 @@ struct NotesFolder: NotesItem {
     }
 }
 
+// MARK: - Folder Visibility
+
+/// Why Apple Notes does not show a folder. Mirrors the ANE_FOLDER_HIDDEN_*
+/// bits in AppleNotesKit.h. Only the bits in `hidingMask` hide a folder;
+/// the rest are recorded for diagnostics.
+struct FolderHiddenReason: OptionSet, Hashable {
+    let rawValue: Int
+
+    static let marked = FolderHiddenReason(rawValue: 1)
+    static let trash = FolderHiddenReason(rawValue: 2)
+    static let account = FolderHiddenReason(rawValue: 4)
+    static let placeholder = FolderHiddenReason(rawValue: 8)
+    static let ancestor = FolderHiddenReason(rawValue: 16)
+    static let smart = FolderHiddenReason(rawValue: 32)
+    static let encrypted = FolderHiddenReason(rawValue: 64)
+    static let minVersion = FolderHiddenReason(rawValue: 128)
+
+    /// The reasons that hide a folder and its notes (ANE_FOLDER_HIDING_MASK).
+    static let hidingMask: FolderHiddenReason = [.marked, .trash, .account, .ancestor]
+
+    /// Names in bit order, for diagnostics output.
+    static let named: [(FolderHiddenReason, String)] = [
+        (.marked, "marked"), (.trash, "trash"), (.account, "account"),
+        (.placeholder, "placeholder"), (.ancestor, "ancestor"), (.smart, "smart"),
+        (.encrypted, "encrypted"), (.minVersion, "minVersion"),
+    ]
+
+    var hidesFolder: Bool { !intersection(.hidingMask).isEmpty }
+
+    /// Names of the set bits in bit order. Unknown bits are named by value.
+    var names: [String] {
+        var result = Self.named.filter { self.contains($0.0) }.map { $0.1 }
+        let known = Self.named.reduce(0) { $0 | $1.0.rawValue }
+        let unknown = rawValue & ~known
+        if unknown != 0 { result.append("bits\(unknown)") }
+        return result
+    }
+
+    /// "none", or the set bit names joined with "+".
+    var label: String { isEmpty ? "none" : names.joined(separator: "+") }
+}
+
+/// State of a folder's owning account (ANE_FOLDER_OWNER_* in AppleNotesKit.h).
+enum FolderOwnerState: Int {
+    case unknown = 0
+    case none = 1
+    case live = 2
+    case deleted = 3
+    case missing = 4
+
+    var label: String {
+        switch self {
+        case .unknown: return "unknown"
+        case .none: return "none"
+        case .live: return "live"
+        case .deleted: return "deleted"
+        case .missing: return "missing"
+        }
+    }
+}
+
+/// One folder row with its visibility state.
+struct FolderVisibilityRecord {
+    let folder: NotesFolder
+    var hiddenReason: FolderHiddenReason = []
+    /// ZFOLDERTYPE, nil when NULL or when the schema has no such column.
+    var folderType: Int? = nil
+    var ownerState: FolderOwnerState = .unknown
+
+    var isHidden: Bool { hiddenReason.hidesFolder }
+}
+
+/// Every folder of a library with its visibility, plus the schema facts the
+/// diagnostics report needs.
+struct FolderVisibilityReport {
+    let records: [FolderVisibilityRecord]
+    /// Detected schema version (an ane_version raw value), nil when unknown.
+    let schemaVersion: Int?
+    /// False when the parser fell back to the minimal folder query.
+    let visibilityAvailable: Bool
+    /// Which folder state columns ZICCLOUDSYNCINGOBJECT has.
+    let columns: [String: Bool]
+
+    /// The folders Apple Notes does not show. Their notes are Recently
+    /// Deleted notes, and a folder filter may name one by id.
+    var hiddenFolders: [NotesFolder] {
+        records.filter(\.isHidden).map(\.folder)
+    }
+}
+
+/// Name-free aggregates over a library's folders, for bug reports about
+/// folders the exporter shows that Apple Notes does not (`list-folders
+/// --diagnose`). Holds counts only: no folder titles or identifiers.
+struct FolderDiagnostics: Encodable, Equatable {
+    let schemaVersion: Int?
+    let visibilityAvailable: Bool
+    let columns: [String: Bool]
+    let totalFolders: Int
+    let visibleFolders: Int
+    let hiddenFolders: Int
+    /// Folder count per full reason combination ("none", "marked+ancestor").
+    let reasonCombinations: [String: Int]
+    /// Folder count per reason bit; a folder counts once for each bit set.
+    let reasonCounts: [String: Int]
+    /// Folder count per raw ZFOLDERTYPE value ("null" when unset).
+    let folderTypes: [String: Int]
+    /// Parent state: "none", "visible", "hidden" or "dangling" (the parent
+    /// is not a folder row, such as an account or a missing row).
+    let parentStates: [String: Int]
+    /// Owner state: see `FolderOwnerState.label`.
+    let ownerStates: [String: Int]
+    /// Folders whose title is shared with at least one other folder.
+    let foldersWithDuplicateTitles: Int
+
+    init(report: FolderVisibilityReport) {
+        let records = report.records
+        schemaVersion = report.schemaVersion
+        visibilityAvailable = report.visibilityAvailable
+        columns = report.columns
+        totalFolders = records.count
+        hiddenFolders = records.filter(\.isHidden).count
+        visibleFolders = totalFolders - hiddenFolders
+
+        var combinations: [String: Int] = [:]
+        var perBit: [String: Int] = [:]
+        var types: [String: Int] = [:]
+        var owners: [String: Int] = [:]
+        for record in records {
+            combinations[record.hiddenReason.label, default: 0] += 1
+            for name in record.hiddenReason.names { perBit[name, default: 0] += 1 }
+            types[record.folderType.map { String($0) } ?? "null", default: 0] += 1
+            owners[record.ownerState.label, default: 0] += 1
+        }
+        reasonCombinations = combinations
+        reasonCounts = perBit
+        folderTypes = types
+        ownerStates = owners
+
+        var byId: [String: FolderVisibilityRecord] = [:]
+        for record in records { byId[record.folder.id] = record }
+        var parents: [String: Int] = [:]
+        for record in records {
+            let state: String
+            if let parentId = record.folder.parentId {
+                if let parent = byId[parentId] {
+                    state = parent.isHidden ? "hidden" : "visible"
+                } else {
+                    state = "dangling"
+                }
+            } else {
+                state = "none"
+            }
+            parents[state, default: 0] += 1
+        }
+        parentStates = parents
+
+        var titleCounts: [String: Int] = [:]
+        for record in records { titleCounts[record.folder.name, default: 0] += 1 }
+        foldersWithDuplicateTitles = titleCounts.values.filter { $0 > 1 }.reduce(0, +)
+    }
+}
+
 // MARK: - Note
 
 /// Represents an individual note with all its content and metadata
@@ -110,8 +272,15 @@ struct NotesNote: NotesItem {
     let attachments: [NotesAttachment]
     /// ZIDENTIFIER UUID used in applenotes:note/ links. Empty for legacy notes.
     var identifier: String = ""
-    /// True when ZMARKEDFORDELETION is set (Recently Deleted).
+    /// True for a note in Recently Deleted: the note is marked for deletion
+    /// (ZMARKEDFORDELETION), or it sits in a folder Apple Notes does not show
+    /// (the Recently Deleted folder itself, a deleted folder or one under it,
+    /// or a folder of a deleted account). Such notes are left out unless
+    /// deleted notes are requested, and export under "Recently Deleted".
     var isDeleted: Bool = false
+    /// True when the note's folder is one Apple Notes does not show. Always
+    /// implies `isDeleted`; kept separately for diagnostics.
+    var isInHiddenFolder: Bool = false
 
     var name: String { title }
     var description: String { title }
@@ -207,8 +376,17 @@ struct NotesHierarchy {
         let folder: NotesFolder
         let subfolders: [FolderNode]
         let notes: [NotesNote]
+        /// Every folder merged into this node. Same-named sibling folders (for
+        /// example several CloudKit "Notes" folders) share one node, and
+        /// `folder` is only the first of them.
+        var mergedFolderIds: [String] = []
 
         var id: String { folder.id }
+
+        /// `folder.id` plus the ids of every folder merged into this node.
+        var allFolderIds: Set<String> {
+            Set(mergedFolderIds).union([folder.id])
+        }
 
         /// Count all notes recursively
         var totalNoteCount: Int {
@@ -248,6 +426,15 @@ struct NotesHierarchy {
     ) -> NotesHierarchy {
         let accountIds = Set(accounts.map { $0.id })
         let folderIds = Set(folders.map { $0.id })
+
+        // Recently Deleted notes (only present when the caller fetched them)
+        // never go into a regular folder: their folder is hidden or they are
+        // marked for deletion. Each account shows them in one trailing
+        // "Recently Deleted" node, where the exporter writes them too. Those
+        // whose account is not listed (a deleted account) go under an
+        // "Unknown Account" node, matching the export's account directory.
+        let deletedNotes = notes.filter(\.isDeleted)
+        let notes = deletedNotes.isEmpty ? notes : notes.filter { !$0.isDeleted }
 
         // Infer a missing folder account from notes in that folder, then
         // the first real account. Treat a parent that is not a known folder
@@ -329,7 +516,8 @@ struct NotesHierarchy {
                     folderNodes[index] = FolderNode(
                         folder: node.folder,
                         subfolders: node.subfolders,
-                        notes: (node.notes + unfiled).sorted { sortNotes($0, $1, by: sortBy) }
+                        notes: (node.notes + unfiled).sorted { sortNotes($0, $1, by: sortBy) },
+                        mergedFolderIds: node.mergedFolderIds
                     )
                 } else {
                     let placeholder = NotesFolder(
@@ -346,10 +534,68 @@ struct NotesHierarchy {
                 }
             }
 
+            let deletedInAccount = deletedNotes.filter { $0.accountId == account.id }
+            if !deletedInAccount.isEmpty {
+                folderNodes.append(recentlyDeletedNode(
+                    accountId: account.id, notes: deletedInAccount, sortBy: sortBy))
+            }
+
             return AccountNode(account: account, folders: folderNodes)
         }
 
-        return NotesHierarchy(accounts: accountNodes)
+        let orphanedDeleted = deletedNotes.filter { !accountIds.contains($0.accountId) }
+        guard !orphanedDeleted.isEmpty else {
+            return NotesHierarchy(accounts: accountNodes)
+        }
+        let unknownAccount = NotesAccount(
+            id: unknownAccountNodeId,
+            name: unknownAccountName,
+            identifier: "",
+            accountType: .local
+        )
+        let unknownNode = AccountNode(
+            account: unknownAccount,
+            folders: [recentlyDeletedNode(
+                accountId: unknownAccountNodeId, notes: orphanedDeleted, sortBy: sortBy)]
+        )
+        return NotesHierarchy(accounts: accountNodes + [unknownNode])
+    }
+
+    /// The trailing Recently Deleted node of an account.
+    private static func recentlyDeletedNode(
+        accountId: String,
+        notes: [NotesNote],
+        sortBy: NoteSortOption
+    ) -> FolderNode {
+        FolderNode(
+            folder: NotesFolder(
+                id: recentlyDeletedNodeId(forAccount: accountId),
+                name: recentlyDeletedFolderName,
+                parentId: nil,
+                accountId: accountId
+            ),
+            subfolders: [],
+            notes: notes.sorted { sortNotes($0, $1, by: sortBy) }
+        )
+    }
+
+    /// Id of the synthetic account node that holds Recently Deleted notes
+    /// whose account is not in the account list. Not a real account id.
+    static let unknownAccountNodeId = "unknown-account"
+
+    /// Account node a Recently Deleted note is shown under: its own account
+    /// when that is listed, otherwise the "Unknown Account" node. A nil
+    /// `knownAccountIds` means the account list is not known, and the note's
+    /// own account id is used as is.
+    static func deletedNoteAccountNodeId(forAccount accountId: String, knownAccountIds: Set<String>?) -> String {
+        guard let knownAccountIds, !knownAccountIds.contains(accountId) else { return accountId }
+        return unknownAccountNodeId
+    }
+
+    /// Id of the synthetic Recently Deleted node of an account. Not a real
+    /// folder id, like the "unfiled-" placeholder.
+    static func recentlyDeletedNodeId(forAccount accountId: String) -> String {
+        "recently-deleted-\(accountId)"
     }
 
     private static func collectNoteIds(from node: FolderNode) -> Set<String> {
@@ -397,7 +643,12 @@ struct NotesHierarchy {
                 sortNotes(note1, note2, by: sortBy)
             }
 
-        return FolderNode(folder: representativeFolder, subfolders: subfolders, notes: folderNotes)
+        return FolderNode(
+            folder: representativeFolder,
+            subfolders: subfolders,
+            notes: folderNotes,
+            mergedFolderIds: folders.map(\.id)
+        )
     }
 
     /// Sort two folders based on the given sort option
@@ -445,6 +696,11 @@ struct NotesSelectionState {
     /// Check if a folder is selected (all notes within it selected)
     func isFolderSelected(_ folderId: String, in hierarchy: NotesHierarchy) -> Bool {
         selectedFolderIds.contains(folderId)
+    }
+
+    /// Select one note
+    mutating func selectNote(_ noteId: String) {
+        selectedNoteIds.insert(noteId)
     }
 
     /// Toggle note selection
@@ -507,6 +763,9 @@ enum ExportFormat: String, CaseIterable {
     case pdfVector = "PDFVECTOR"
     case tex = "TEX"
     case markdown = "MD"
+    /// Markdown with YAML front matter that Anytype's importer turns into
+    /// properties. Declared right after Markdown so its tile sits beside it.
+    case anytype = "ANYTYPE"
     case rtf = "RTF"
     case txt = "TXT"
     case json = "JSON"
@@ -515,23 +774,39 @@ enum ExportFormat: String, CaseIterable {
     case csv = "CSV"
     case opml = "OPML"
     case org = "ORG"
-    case rst = "RST"
-    case adoc = "ADOC"
     case docx = "DOCX"
     case odt = "ODT"
     case epub = "EPUB"
     case enex = "ENEX"
 
+    /// Exhaustive on purpose: two formats write an extension that is not
+    /// their lowercased raw value, and a new one must state which it does.
     var fileExtension: String {
-        // Vector PDF is a way of producing a PDF, so must not write ".pdfvector".
-        if self == .pdfVector { return "pdf" }
-        return rawValue.lowercased()
+        switch self {
+        case .pdfVector:
+            // Vector PDF is a way of producing a PDF, so must not write ".pdfvector".
+            return "pdf"
+        case .anytype:
+            // Anytype's Markdown importer reads plain .md files.
+            return "md"
+        case .html, .pdf, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml,
+             .csv, .opml, .org, .docx, .odt, .epub, .enex:
+            return rawValue.lowercased()
+        }
     }
 
-    /// What the user sees. Every other format's raw value already reads as a
-    /// name; "PDFVECTOR" does not.
+    /// What the user sees. Most raw values already read as a name;
+    /// "PDFVECTOR" and "ANYTYPE" do not.
     var displayName: String {
-        self == .pdfVector ? "Vector PDF" : rawValue
+        switch self {
+        case .pdfVector:
+            return "Vector PDF"
+        case .anytype:
+            return "Anytype"
+        case .html, .pdf, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml,
+             .csv, .opml, .org, .docx, .odt, .epub, .enex:
+            return rawValue
+        }
     }
 
     /// The token this format is advertised by on the command line and in the
@@ -550,8 +825,11 @@ enum ExportFormat: String, CaseIterable {
             // Cannot be `fileExtension`: that is "pdf", which already names
             // another format, so the token has to be spelled out.
             return "pdf-vector"
+        case .anytype:
+            // Its extension is "md", which already names Markdown.
+            return "anytype"
         case .html, .pdf, .rtf, .txt, .tex, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+             .opml, .org, .docx, .odt, .epub, .enex:
             return fileExtension
         }
     }
@@ -572,6 +850,7 @@ enum ExportFormat: String, CaseIterable {
         case .pdf:      return "Portable document format for sharing and printing."
         case .pdfVector:   return "Handwriting as sharp vector art, split across pages."
         case .markdown: return "Markdown format for documentation, wikis, and Obsidian, etc."
+        case .anytype:  return "Markdown with properties, ready to import into Anytype."
         case .txt:      return "Plain text format compatible with any editor."
         case .rtf:      return "Rich text format for word processors."
         case .tex:      return "For typesetting within LaTeX software."
@@ -581,8 +860,6 @@ enum ExportFormat: String, CaseIterable {
         case .csv:      return "Flat table format for spreadsheets and databases."
         case .opml:     return "Outline format for RSS readers and outliners."
         case .org:      return "Emacs Org-mode format for notes and task management."
-        case .rst:      return "reStructuredText for Sphinx and Python documentation."
-        case .adoc:     return "AsciiDoc format for technical documentation."
         case .docx:     return "Microsoft Word format for Office and Google Docs."
         case .odt:      return "OpenDocument text for LibreOffice and open-source editors."
         case .epub:     return "E-book format for Kindle, Apple Books, and readers."
@@ -600,6 +877,7 @@ enum ExportFormat: String, CaseIterable {
         case .pdfVector:   return "scribble.variable"
         case .tex:      return "function"
         case .markdown: return "number"
+        case .anytype:  return "square.stack.3d.up"
         case .rtf:      return "doc.text"
         case .txt:      return "text.alignleft"
         case .json:     return "curlybraces"
@@ -608,8 +886,6 @@ enum ExportFormat: String, CaseIterable {
         case .csv:      return "rectangle.split.3x3"
         case .opml:     return "list.bullet.indent"
         case .org:      return "leaf"
-        case .rst:      return "text.book.closed"
-        case .adoc:     return "doc.plaintext"
         case .docx:     return "doc.fill"
         case .odt:      return "doc.text.fill"
         case .epub:     return "book"
@@ -621,33 +897,51 @@ enum ExportFormat: String, CaseIterable {
     /// written out twice, three lines apart, in the view.
     var hasOptionsSheet: Bool {
         switch self {
-        case .html, .pdf, .pdfVector, .tex, .rtf:
+        case .html, .pdf, .pdfVector, .tex, .rtf, .docx, .odt:
             return true
-        case .markdown, .txt, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .docx, .odt, .epub, .enex:
+        case .markdown, .anytype, .txt, .json, .jsonl, .xml, .csv,
+             .opml, .org, .epub, .enex:
             return false
         }
     }
 
     /// Whether every note can be joined into one file.
     ///
-    /// The packaged formats (PDF, DOCX, ODT, EPUB) are containers with their
-    /// own internal structure, so there is nothing meaningful to concatenate.
     /// Single source of truth for the GUI selector and the CLI flag, which
     /// previously disagreed: the GUI allowed only MD and TXT while the CLI
     /// accepted any format and would happily write a DOCX into a text file.
-    var supportsConcatenation: Bool { !isBinaryFormat }
+    /// Derived from `concatenationUnavailableReason`, so every format that
+    /// cannot be joined has a reason to show for it.
+    var supportsConcatenation: Bool { concatenationUnavailableReason == nil }
+
+    /// Why Single File is not available for this format, or nil when it is.
+    /// Worded to follow "... is not available for <format>: ".
+    ///
+    /// Exhaustive on purpose: producing text is not enough to be joinable.
+    /// Anytype output is text, but its importer creates one object per file,
+    /// so a joined file would import as a single object holding every note.
+    var concatenationUnavailableReason: String? {
+        switch self {
+        case .pdf, .pdfVector, .docx, .odt, .epub:
+            // Containers with their own internal structure.
+            return "it is a packaged format with its own internal structure, so there is nothing to join."
+        case .anytype:
+            return "Anytype imports one object per file, so each note has to stay in its own file."
+        case .html, .tex, .markdown, .rtf, .txt, .json, .jsonl, .xml, .csv,
+             .opml, .org, .enex:
+            return nil
+        }
+    }
 
     /// Whether this format produces binary (Data) output instead of text (String)
     /// Exhaustive on purpose. Under a `default:` a newly added packaged format
-    /// would silently be treated as text and written with `String.write(to:)`,
-    /// and `supportsConcatenation` above would silently call it joinable.
+    /// would silently be treated as text and written with `String.write(to:)`.
     var isBinaryFormat: Bool {
         switch self {
         case .pdf, .pdfVector, .docx, .odt, .epub:
             return true
-        case .html, .txt, .markdown, .rtf, .tex, .json, .jsonl, .xml, .csv,
-             .opml, .org, .rst, .adoc, .enex:
+        case .html, .txt, .markdown, .anytype, .rtf, .tex, .json, .jsonl, .xml, .csv,
+             .opml, .org, .enex:
             return false
         }
     }

@@ -197,6 +197,13 @@ struct LicensePermissionsView: View {
                                 filename: "FullDiskAccess-LICENSE"
                             )
                             LicenseEntryView(
+                                name: "Sparkle",
+                                licenseType: "MIT License (includes BSD, MIT and zlib licensed components)",
+                                copyright: "Copyright (c) 2006-2013 Andy Matuschak and the Sparkle project contributors",
+                                url: "https://github.com/sparkle-project/Sparkle",
+                                filename: "Sparkle-LICENSE"
+                            )
+                            LicenseEntryView(
                                 name: "swift-html-to-pdf",
                                 licenseType: "Apache 2.0 License (with Runtime Library Exception)",
                                 copyright: "Copyright coenttb",
@@ -222,14 +229,16 @@ struct LicensePermissionsView: View {
                                 licenseType: "Apache 2.0 License",
                                 copyright: "Copyright Apple Inc. and the SwiftNIO project authors",
                                 url: "https://github.com/apple/swift-nio",
-                                filename: "swift-nio-LICENSE"
+                                filename: "swift-nio-LICENSE",
+                                noticeFilename: "swift-nio-NOTICE"
                             )
                             LicenseEntryView(
                                 name: "swift-log",
                                 licenseType: "Apache 2.0 License",
                                 copyright: "Copyright Apple Inc. and the Swift Logging API project authors",
                                 url: "https://github.com/apple/swift-log",
-                                filename: "swift-log-LICENSE"
+                                filename: "swift-log-LICENSE",
+                                noticeFilename: "swift-log-NOTICE"
                             )
                             LicenseEntryView(
                                 name: "swift-atomics",
@@ -313,7 +322,7 @@ struct LicensePermissionsView: View {
                         Divider()
                             .padding(.top, 10)
 
-                        Text("Acknowledgements").font(.title2).multilineTextAlignment(.leading).lineLimit(1)
+                        Text("Acknowledgments").font(.title2).multilineTextAlignment(.leading).lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.bottom, 5)
 
@@ -421,6 +430,9 @@ struct LicenseEntryView: View {
     let copyright: String
     let url: String
     let filename: String
+    /// An Apache 2.0 NOTICE file, which section 4(d) of the license requires
+    /// to travel with the package's license.
+    var noticeFilename: String? = nil
 
     @State private var expanded = false
 
@@ -458,6 +470,18 @@ struct LicenseEntryView: View {
                         Text("License text bundled as \(filename).txt")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                    }
+
+                    if let noticeFilename,
+                       let path = Bundle.main.path(forResource: noticeFilename, ofType: "txt", inDirectory: "Licenses"),
+                       let text = try? String(contentsOfFile: path, encoding: .utf8) {
+                        Text("NOTICE").font(.caption).bold()
+                        Text(text)
+                            .font(.system(size: 9, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(SwiftUI.Color.gray.opacity(0.15))
+                            .cornerRadius(4)
                     }
                 }
                 .padding(.leading, 14)

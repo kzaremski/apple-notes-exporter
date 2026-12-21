@@ -178,6 +178,13 @@ actor SyncManifestTracker {
         manifest.pruneDeleted(presentNoteIds: presentNoteIds)
     }
 
+    /// Put back an entry that `pruneDeleted` removed, for a note whose files
+    /// could not be deleted. The next sync then tries again instead of
+    /// forgetting files that are still on disk.
+    func restore(noteId: String, entry: SyncManifest.SyncedNoteEntry) {
+        manifest.notes[noteId] = entry
+    }
+
     /// Close out this incremental run with a file/folder-level diff.
     func finishRun(pruned: [SyncManifest.PrunedNote]) {
         let deleted = pruned.map { SyncManifest.HistoryItem(noteId: $0.noteId, path: $0.entry.exportedPath) }
@@ -196,14 +203,118 @@ actor SyncManifestTracker {
     }
 }
 
+// MARK: - Selection Refresh
+
+/// What a GUI selection covered wholesale, so that notes created after the
+/// library was loaded can join an export when the user had selected the whole
+/// library, a whole account, or a whole folder.
+struct NewNoteSelectionScope: Equatable {
+    /// Every note id the GUI knew about when the selection was made. A fresh
+    /// note outside this set was created after the library loaded.
+    var knownNoteIds: Set<String>
+    /// Folders whose entire contents (notes and subfolders) were selected.
+    var folderIds: Set<String>
+    /// Accounts whose entire contents were selected.
+    var accountIds: Set<String>
+    /// Real accounts in the tree, so a new Recently Deleted note of an
+    /// unlisted account is matched against the "Unknown Account" node it
+    /// would be shown under. nil when not known.
+    var knownAccountIds: Set<String>? = nil
+}
+
+/// Re-resolve a selection made against an older snapshot of the library.
+///
+/// The GUI loads the library once and the user may export much later, after
+/// notes were edited, deleted, trashed or created. Exporting the stale rows
+/// would write old content and old modification dates (so an incremental sync
+/// sees no change), and would hand deleted notes to the renderer.
+///
+/// - Selected notes that still exist are replaced by their fresh rows.
+/// - Selected notes missing from `library` are dropped.
+/// - Selected notes that were live when selected but are now in Recently
+///   Deleted are dropped, so a sync prunes them like any other deletion. A note
+///   that was already deleted when selected (an explicit choice) is kept.
+/// - With a `newNoteScope`, live notes created since the selection was made are
+///   appended when their account, or their folder or one of its ancestors, was
+///   selected wholesale. `folders` supplies the parent chain for that check and
+///   should come from the same snapshot as `library`.
+/// - With `includeDeleted` (the export also covers Recently Deleted), a note
+///   trashed since it was selected is kept, and new notes already in Recently
+///   Deleted can join under a wholesale selection, matching the CLI's
+///   `--include-deleted`, which exports such notes rather than pruning them.
+func refreshSelection(
+    _ selected: [NotesNote],
+    from library: [NotesNote],
+    newNoteScope: NewNoteSelectionScope? = nil,
+    folders: [NotesFolder] = [],
+    includeDeleted: Bool = false
+) -> [NotesNote] {
+    var fresh: [String: NotesNote] = [:]
+    fresh.reserveCapacity(library.count)
+    for note in library { fresh[note.id] = note }
+
+    var result: [NotesNote] = []
+    result.reserveCapacity(selected.count)
+    var seen: Set<String> = []
+    for old in selected {
+        guard !seen.contains(old.id), let current = fresh[old.id] else { continue }
+        if current.isDeleted && !old.isDeleted && !includeDeleted { continue }
+        seen.insert(old.id)
+        result.append(current)
+    }
+
+    guard let scope = newNoteScope,
+          !scope.folderIds.isEmpty || !scope.accountIds.isEmpty else { return result }
+
+    var parentOf: [String: String] = [:]
+    for folder in folders {
+        if let parent = folder.parentId { parentOf[folder.id] = parent }
+    }
+    func folderIsCovered(_ folderId: String) -> Bool {
+        var current: String? = folderId
+        var visited: Set<String> = []
+        // The cap and the visited set guard against a cyclic ZPARENT chain.
+        while let id = current, visited.count < 64, !visited.contains(id) {
+            if scope.folderIds.contains(id) { return true }
+            visited.insert(id)
+            current = parentOf[id]
+        }
+        return false
+    }
+
+    for note in library
+    where (includeDeleted || !note.isDeleted) && !seen.contains(note.id) && !scope.knownNoteIds.contains(note.id) {
+        // The GUI shows a deleted note only in its account's Recently Deleted
+        // node, never in its stored folder, so that node is the folder that
+        // covers it. A deleted note of an unlisted account is shown under the
+        // "Unknown Account" node instead.
+        let accountNodeId = note.isDeleted
+            ? NotesHierarchy.deletedNoteAccountNodeId(forAccount: note.accountId, knownAccountIds: scope.knownAccountIds)
+            : note.accountId
+        let covered = note.isDeleted
+            ? scope.folderIds.contains(NotesHierarchy.recentlyDeletedNodeId(forAccount: accountNodeId))
+            : folderIsCovered(note.folderId)
+        if scope.accountIds.contains(accountNodeId) || covered {
+            seen.insert(note.id)
+            result.append(note)
+        }
+    }
+    return result
+}
+
 // MARK: - Shared Deletion Helper
 
 /// Delete a previously-exported note file and its attachment files.
 /// Also deletes any resulting empty `(Attachments)` or ancestor folders up to (but not including) the output root.
+///
+/// Returns the relative paths that are still on disk afterwards, so a caller
+/// can keep the manifest entry and retry on the next sync. A file that was
+/// already gone counts as deleted.
+@discardableResult
 func deleteExportedNoteFiles(
     outputRoot: URL,
     entry: SyncManifest.SyncedNoteEntry
-) {
+) -> [String] {
     let fm = FileManager.default
 
     // Collect all files to delete: the note plus its attachments
@@ -212,11 +323,21 @@ func deleteExportedNoteFiles(
 
     // Track parent directories for cleanup pass
     var touchedDirs: Set<URL> = []
+    var failed: [String] = []
 
     for relPath in allPaths {
         let fileURL = outputRoot.appendingPathComponent(relPath)
-        try? fm.removeItem(at: fileURL)
         touchedDirs.insert(fileURL.deletingLastPathComponent())
+        // attributesOfItem does not follow symlinks, so a dangling link still
+        // counts as present and is removed rather than skipped.
+        guard (try? fm.attributesOfItem(atPath: fileURL.path)) != nil else { continue }
+        do {
+            try fm.removeItem(at: fileURL)
+        } catch {
+            if (try? fm.attributesOfItem(atPath: fileURL.path)) != nil {
+                failed.append(relPath)
+            }
+        }
     }
 
     // Bottom-up cleanup: remove now-empty folders (Attachments, then account/folder hierarchy),
@@ -238,6 +359,147 @@ func deleteExportedNoteFiles(
             current = current.deletingLastPathComponent()
         }
     }
+    return failed
+}
+
+/// What a sync prune did: the notes whose files are gone, and the notes whose
+/// files could not be deleted (their manifest entries were kept).
+struct ExportPruneOutcome {
+    var removed: [SyncManifest.PrunedNote] = []
+    var failed: [(note: SyncManifest.PrunedNote, paths: [String])] = []
+}
+
+/// Drop manifest entries for notes no longer in `presentNoteIds` and delete
+/// their exported files. Shared by the app and the CLI so a failed delete is
+/// handled the same way in both: the entry goes back into the manifest, so the
+/// next sync retries and run history does not claim a file was removed.
+func pruneDeletedExports(
+    tracker: SyncManifestTracker,
+    presentNoteIds: Set<String>,
+    outputRoot: URL
+) async -> ExportPruneOutcome {
+    var outcome = ExportPruneOutcome()
+    let candidates = await tracker.pruneDeleted(presentNoteIds: presentNoteIds)
+    for pruned in candidates {
+        let stillThere = deleteExportedNoteFiles(outputRoot: outputRoot, entry: pruned.entry)
+        if stillThere.isEmpty {
+            outcome.removed.append(pruned)
+        } else {
+            await tracker.restore(noteId: pruned.noteId, entry: pruned.entry)
+            outcome.failed.append((note: pruned, paths: stillThere))
+        }
+    }
+    return outcome
+}
+
+/// A sync format switch as reported in `CLIExportEngine.ExportResult`.
+struct SyncFormatChangeReport: Encodable, Equatable {
+    /// Raw `ExportFormat` the folder was last synced in; nil when the manifest
+    /// recorded none but some entries were still in another format.
+    let previousFormat: String?
+    let newFormat: String
+    /// Selected notes whose old files were removed so they are written again.
+    let reexportedNotes: Int
+    /// Old-format files (notes plus attachments) removed from disk.
+    let removedFiles: Int
+    /// Old-format files that could not be removed; their notes were skipped.
+    let notRemoved: [String]
+    /// The same line the app and the CLI log.
+    let message: String
+}
+
+/// What switching a sync folder to another format did before the export.
+struct SyncFormatChangeOutcome {
+    /// The format the manifest recorded before this run, when it differs
+    /// from this run's. nil when unchanged or when the manifest recorded none.
+    var previousFormat: String?
+    /// Selected notes whose old-format files were removed; they are exported
+    /// afresh in the new format.
+    var reexportedNoteIds: Set<String> = []
+    /// Old-format files (notes plus attachments) actually removed.
+    var removedFileCount = 0
+    /// Notes whose old files could not all be removed. Their entries stay in
+    /// the manifest so the next sync retries, and they are not exported this
+    /// run, since a new file beside the old one would leave the old one
+    /// untracked.
+    var failed: [(noteId: String, paths: [String])] = []
+
+    var skippedNoteIds: Set<String> { Set(failed.map(\.noteId)) }
+
+    /// What the CLI's JSON, the MCP tool result and the Shortcuts summary
+    /// report, so a caller that never sees the log still learns that old
+    /// files were removed. nil when the run changed nothing.
+    func report(newFormat: ExportFormat) -> SyncFormatChangeReport? {
+        let message = logMessage(newFormat: newFormat)
+            ?? (failed.isEmpty ? nil : "Could not remove the old-format files of \(failed.count) note(s)")
+        guard let message else { return nil }
+        return SyncFormatChangeReport(
+            previousFormat: previousFormat,
+            newFormat: newFormat.rawValue,
+            reexportedNotes: reexportedNoteIds.count,
+            removedFiles: removedFileCount,
+            notRemoved: failed.flatMap(\.paths),
+            message: message
+        )
+    }
+
+    /// The line both front ends log, or nil when nothing changed.
+    func logMessage(newFormat: ExportFormat) -> String? {
+        func name(_ raw: String) -> String { ExportFormat(rawValue: raw)?.displayName ?? raw }
+        let files = "removing \(removedFileCount) old file(s)"
+        if let previousFormat {
+            return "Format changed from \(name(previousFormat)) to \(newFormat.displayName): "
+                + "re-exporting \(reexportedNoteIds.count) note(s) and \(files)"
+        }
+        guard !reexportedNoteIds.isEmpty else { return nil }
+        return "Re-exporting \(reexportedNoteIds.count) note(s) last synced in another format "
+            + "as \(newFormat.displayName) and \(files)"
+    }
+}
+
+/// Prepare a loaded sync manifest for a run in `format`.
+///
+/// Records `format` in the manifest, then, for every selected note whose
+/// entry was written in another format, deletes the files that entry lists
+/// (and any attachment folders left empty) and drops the entry, so the note
+/// is exported again in the new format at a freshly allocated path. Only
+/// files the manifest lists are touched; anything else in the folder is left
+/// alone. Notes outside the selection keep their old files and entries until
+/// a sync covers them. Shared by the app and the CLI (and so MCP and
+/// Shortcuts), so a format switch behaves the same in each.
+///
+/// A manifest from an older build has no format and is taken to be in
+/// `format` already, so nothing is deleted or re-exported for it.
+func applySyncFormatChange(
+    manifest: inout SyncManifest,
+    selected notes: [NotesNote],
+    format: ExportFormat,
+    outputRoot: URL
+) -> SyncFormatChangeOutcome {
+    var outcome = SyncFormatChangeOutcome()
+    if let previous = manifest.adoptFormat(format), previous != format.rawValue {
+        outcome.previousFormat = previous
+    }
+    let fm = FileManager.default
+    for note in notes {
+        guard let entry = manifest.notes[note.id], manifest.isStale(entry) else { continue }
+        // Count only files that were on disk to begin with: the deletion
+        // treats an already missing file as deleted, but it was not removed
+        // by this run and must not inflate the count the log reports.
+        // attributesOfItem does not follow symlinks, matching the deletion.
+        let present = ([entry.exportedPath] + entry.attachmentPaths).filter {
+            (try? fm.attributesOfItem(atPath: outputRoot.appendingPathComponent($0).path)) != nil
+        }
+        let stillThere = deleteExportedNoteFiles(outputRoot: outputRoot, entry: entry)
+        outcome.removedFileCount += present.count - stillThere.count
+        if stillThere.isEmpty {
+            manifest.notes.removeValue(forKey: note.id)
+            outcome.reexportedNoteIds.insert(note.id)
+        } else {
+            outcome.failed.append((noteId: note.id, paths: stillThere))
+        }
+    }
+    return outcome
 }
 
 // MARK: - Export Progress Tracker Actor
@@ -270,6 +532,14 @@ actor ExportProgressTracker {
 /// Pre-allocate a unique filename for each note, honoring the sync manifest's existing paths.
 /// Returns `[note.id: <relative path from output root, including extension>]`.
 ///
+/// `existingManifest` must be the manifest the export writes against (after
+/// any path healing), so that its recorded paths are both reused and reserved.
+///
+/// `avoidFilesOnDisk` is set for incremental sync, which promises never to
+/// replace a file its manifest did not create: a name already on disk is then
+/// taken too. Plain exports leave it off and keep writing over a file of the
+/// same name, as they have since this pre-allocation was added.
+///
 /// Output filenames match what exportNote will produce later, so we can rewrite
 /// applenotes:note/UUID links to real file paths before the notes are rendered.
 func buildInternalLinkPathMap(
@@ -279,24 +549,41 @@ func buildInternalLinkPathMap(
     format: ExportFormat,
     addDatePrefix: Bool,
     dateFormat: String,
-    existingManifest: SyncManifest?
+    existingManifest: SyncManifest?,
+    avoidFilesOnDisk: Bool = false
 ) -> [String: String] {
     var map: [String: String] = [:]
+    var reservedByFolder: [String: Set<String>] = [:]
+    let rootPath = outputRoot.standardizedFileURL.path
 
-    // Start with any paths already recorded from previous sync runs.
+    // Start with the paths recorded by previous sync runs. Each of those files
+    // is still on disk, so its name is taken in its folder: a new note with the
+    // same title must get a suffix rather than overwrite it.
     if let manifest = existingManifest {
         for (id, entry) in manifest.notes {
             map[id] = entry.exportedPath
+            let fileURL = outputRoot.appendingPathComponent(entry.exportedPath)
+            let folderKey = fileURL.deletingLastPathComponent().standardizedFileURL.path
+            reservedByFolder[folderKey, default: []].insert(exportFilenameKey(fileURL.lastPathComponent))
+        }
+        // Links in note bodies use ZIDENTIFIER, which the manifest does not
+        // record, so map it for every note that already has a file.
+        for note in allNotes where !note.identifier.isEmpty {
+            if let entry = manifest.notes[note.id] {
+                map[note.identifier] = entry.exportedPath
+            }
         }
     }
 
     // Pre-allocate filenames for notes being exported this run.
-    var reservedByFolder: [String: Set<String>] = [:]
-    let rootPath = outputRoot.standardizedFileURL.path
-
     for pair in notesWithPaths {
         let note = pair.note
         let folderURL = pair.folderURL
+
+        // A note already in the manifest is written back to its recorded path
+        // (the export overrides the filename with it), so links must point
+        // there too rather than at a freshly allocated name.
+        if existingManifest?.notes[note.id] != nil { continue }
 
         let baseName: String
         if addDatePrefix {
@@ -317,9 +604,21 @@ func buildInternalLinkPathMap(
             used.insert(exportFilenameKey("index.html"))
         }
 
+        // In a sync, a file already on disk that no manifest entry accounts
+        // for is not ours to overwrite: a hand-written file, or one a format
+        // switch would otherwise collide with (a re-exported note's old file
+        // was removed, so its name is free). The export writes to this name
+        // without checking the disk again, so the check has to happen here.
+        // Files the manifest lists are already in `used`.
+        func taken(_ name: String) -> Bool {
+            if used.contains(exportFilenameKey(name)) { return true }
+            return avoidFilesOnDisk
+                && FileManager.default.fileExists(atPath: folderURL.appendingPathComponent(name).path)
+        }
+
         var filename = "\(baseName).\(format.fileExtension)"
         var counter = 2
-        while used.contains(exportFilenameKey(filename)) && counter <= 10000 {
+        while taken(filename) && counter <= 10000 {
             filename = "\(baseName) (\(counter)).\(format.fileExtension)"
             counter += 1
         }
@@ -452,6 +751,15 @@ func sanitizeExportFilename(_ name: String) -> String {
 /// reached on libraries with no ZIDENTIFIER column and no folder named "Notes".
 let fallbackNotesFolderName = "Notes"
 
+/// Account directory a note exports under when its account is not in the
+/// account list (a note left behind in a deleted account's folder). The GUI
+/// tree shows such notes under an account node of the same name.
+let unknownAccountName = "Unknown Account"
+
+/// Folder name Recently Deleted notes export under, inside their account.
+/// The GUI tree shows them under a folder of the same name.
+let recentlyDeletedFolderName = "Recently Deleted"
+
 /// The folder Apple Notes files an account's loose notes into: its default
 /// folder. Prefers Apple's "DefaultFolder" ZIDENTIFIER marker so this keeps
 /// working on localized libraries where the folder is called "Notizen" or
@@ -490,10 +798,21 @@ private func folderPath(for folder: NotesFolder, in folderLookup: [String: Notes
     return components.joined(separator: "/")
 }
 
+/// Folder name a note listing (CLI `list-notes`, MCP `list_notes`) shows for
+/// a note. A Recently Deleted note shows "Recently Deleted", as MCP
+/// `get_note` and the export do: its stored folder is often hidden and so
+/// missing from `folderLookup`, and even when it is not, the note is not in
+/// it as far as Apple Notes is concerned. nil when a live note's folder is
+/// unknown, so each caller keeps its own placeholder.
+func listedFolderName(for note: NotesNote, folderLookup: [String: NotesFolder]) -> String? {
+    if note.isDeleted { return recentlyDeletedFolderName }
+    return folderLookup[note.folderId]?.name
+}
+
 /// Build a relative folder path by walking up the parent folder chain.
 func buildExportFolderPath(folderId: String, folderLookup: [String: NotesFolder], accountId: String? = nil, isDeleted: Bool = false) -> String {
     if isDeleted {
-        return sanitizeExportFilename("Recently Deleted")
+        return sanitizeExportFilename(recentlyDeletedFolderName)
     }
     if let folder = folderLookup[folderId] {
         return folderPath(for: folder, in: folderLookup)
@@ -514,7 +833,7 @@ func expectedExportDirectory(
     accountLookup: [String: String],
     folderLookup: [String: NotesFolder]
 ) -> String {
-    let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? "Unknown Account")
+    let accountKey = sanitizeExportFilename(accountLookup[note.accountId] ?? unknownAccountName)
     let folderPath = buildExportFolderPath(
         folderId: note.folderId,
         folderLookup: folderLookup,
@@ -670,7 +989,7 @@ func plaintextFallbackHTMLDocument(plaintext: String) -> String {
 /// The HTML document a single exported note is wrapped in.
 ///
 /// This existed as two copies that had drifted in ways no one would spot by
-/// eye: the app centred the content with `margin: <n> auto` and the CLI did
+/// eye: the app centered the content with `margin: <n> auto` and the CLI did
 /// not, so CLI and MCP output was left-aligned. Formatting differences also
 /// leaked downstream, because TeX, RTF and ENEX pass whitespace through from
 /// the HTML they are converted from.
@@ -735,12 +1054,14 @@ func htmlConfiguration(for format: ExportFormat, base: HTMLConfiguration) -> HTM
         // base64 only for the converter to strip it is wasted work.
         config.embedImagesInline = false
         config.linkEmbeddedImages = false
-    case .markdown:
+    case .markdown, .anytype:
         // Markdown links the exported file rather than carrying the bytes.
+        // Anytype also drops base64 images on import, so linking is the only
+        // way its images arrive at all.
         config.embedImagesInline = false
         config.linkEmbeddedImages = true
     case .html, .pdf, .pdfVector, .rtf, .tex, .json, .jsonl, .xml, .csv,
-         .opml, .org, .rst, .adoc, .enex, .docx, .odt, .epub:
+         .opml, .org, .enex, .docx, .odt, .epub:
         break
     }
     return config
@@ -763,8 +1084,13 @@ let exportProducedExtensions: Set<String> = Set(ExportFormat.allCases.map(\.file
 /// falling back to the current selection: judging deletion against a subset
 /// would delete the exported files of every note the user simply did not
 /// select this time.
+///
+/// An empty library also returns nil. A read that comes back empty while a
+/// manifest still lists notes is far more likely to be a failed or truncated
+/// read than a library whose every note was deleted, and treating it as real
+/// would delete every exported file.
 func prunePresentNoteIds(libraryNoteIds: Set<String>?, selectedNoteIds: [String]) -> Set<String>? {
-    guard let libraryNoteIds else { return nil }
+    guard let libraryNoteIds, !libraryNoteIds.isEmpty else { return nil }
     return libraryNoteIds.union(selectedNoteIds)
 }
 
@@ -840,13 +1166,9 @@ enum ConcatenatedExport {
             return ",\n"                                    // array elements
         case .org:
             return "\n\n" + String(repeating: "-", count: 72) + "\n\n"
-        case .rst:
-            return "\n\n" + String(repeating: "=", count: 72) + "\n\n"
-        case .adoc:
-            return "\n\n'''\n\n"                            // thematic break
         case .jsonl, .xml, .csv, .opml, .enex:
             return "\n"
-        case .pdfVector, .docx, .odt, .epub:
+        case .pdfVector, .docx, .odt, .epub, .anytype:
             return ""                                       // cannot be joined
         }
     }
@@ -873,9 +1195,9 @@ enum ConcatenatedExport {
         case .opml:
             return OPMLDocument.wrap(joined)
         case .html, .txt, .markdown, .rtf, .tex, .jsonl,
-             .org, .rst, .adoc:
+             .org:
             return joined                       // no wrapper: notes just abut
-        case .pdf, .pdfVector, .docx, .odt, .epub:
+        case .pdf, .pdfVector, .docx, .odt, .epub, .anytype:
             return joined                       // never concatenated; see supportsConcatenation
         }
     }
@@ -954,28 +1276,39 @@ func tarDirectory(at sourceURL: URL, to destinationURL: URL) throws {
 
 /// Zip `sourceURL` (a directory) to `destinationURL`.
 ///
-/// NSFileCoordinator's .forUploading intent is what Finder's "Compress" uses,
-/// so the archive matches what a user would produce by hand. Synchronous and
-/// throwing: the caller needs to know whether the artifact was actually
-/// written before it reports success and deletes the staging directory.
+/// The archive holds one root folder named after `sourceURL`, the layout
+/// Finder's "Compress" produces. Synchronous and throwing: the caller needs to
+/// know whether the artifact was actually written before it reports success
+/// and deletes the staging directory.
+///
+/// This used NSFileCoordinator's .forUploading intent until it turned out to
+/// shift dates. A ZIP entry's DOS date and time is local time with no zone.
+/// .forUploading stores the UTC time only in an Info-ZIP 0x5455 extended
+/// timestamp, which `ditto -x -k` ignores; ditto then reads the DOS time as
+/// standard time, so a file modified during daylight saving time came back
+/// an hour late. `ditto -c -k` avoids that but writes no ZIP64 records, which
+/// breaks archives over 4 GB for every other unzipper. StreamingZIPWriter
+/// writes both UTC fields and ZIP64, streams to disk, and records folder
+/// entries, so the folder dates the exporter sets survive as well.
 func zipDirectory(at sourceURL: URL, to destinationURL: URL) throws {
-    let coordinator = NSFileCoordinator()
-    var coordinationError: NSError?
-    var writeError: Error?
-
-    coordinator.coordinate(readingItemAt: sourceURL, options: [.forUploading], error: &coordinationError) { zippedURL in
-        do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                try FileManager.default.removeItem(at: destinationURL)
-            }
-            try FileManager.default.copyItem(at: zippedURL, to: destinationURL)
-        } catch {
-            writeError = error
+    // Build the archive under a hidden name next to the destination and rename it
+    // into place only once it is complete. A failed or killed export then never
+    // leaves a truncated file under the final name, and an archive already there
+    // survives until the new one is ready to replace it.
+    let partialURL = destinationURL.deletingLastPathComponent()
+        .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).partial")
+    do {
+        try StreamingZIPWriter().archiveDirectory(at: sourceURL, to: partialURL)
+        guard rename(partialURL.path, destinationURL.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Could not move the archive to \(destinationURL.path): \(String(cString: strerror(errno))).",
+            ])
         }
+    } catch {
+        try? FileManager.default.removeItem(at: partialURL)
+        throw error
     }
-
-    if let coordinationError { throw coordinationError }
-    if let writeError { throw writeError }
 }
 
 /// A path in `directory` that collides with nothing already there.
@@ -1092,19 +1425,21 @@ func parseListArgument(_ value: String?) -> [String] {
     return parseListArgument([value])
 }
 
-/// True when a filter refers to Apple Notes' Recently Deleted smart folder.
+/// True when a filter refers to Apple Notes' Recently Deleted folder.
 func isRecentlyDeletedFolderName(_ name: String) -> Bool {
-    name.compare("Recently Deleted", options: .caseInsensitive) == .orderedSame
+    name.compare(recentlyDeletedFolderName, options: .caseInsensitive) == .orderedSame
 }
 
 /// Folder IDs matching `filters` (comma-separated or repeated).
 /// Default match is exact folder id or case-insensitive exact name.
 /// `matchContains` restores substring matching. Descendants are included unless disabled.
+/// With `matchNames` off only exact ids match (used for hidden folders).
 func matchingFolderIds(
     filters: [String],
     folders: [NotesFolder],
     matchContains: Bool = false,
-    includeDescendants: Bool = true
+    includeDescendants: Bool = true,
+    matchNames: Bool = true
 ) -> Set<String> {
     let tokens = parseListArgument(filters)
     guard !tokens.isEmpty else { return [] }
@@ -1115,8 +1450,8 @@ func matchingFolderIds(
         let lowered = token.lowercased()
         let hits = folders.filter { folder in
             folder.id.caseInsensitiveCompare(token) == .orderedSame
-                || folder.name.compare(token, options: .caseInsensitive) == .orderedSame
-                || (matchContains && folder.name.lowercased().contains(lowered))
+                || (matchNames && folder.name.compare(token, options: .caseInsensitive) == .orderedSame)
+                || (matchNames && matchContains && folder.name.lowercased().contains(lowered))
         }
         for folder in hits { matched.insert(folder.id) }
     }
@@ -1151,24 +1486,68 @@ func matchingFolderIds(filter: String, folders: [NotesFolder]) -> Set<String> {
 /// An empty match set is indistinguishable from "no filter requested" once it
 /// reaches `selectedNotes`, so a mistyped `--folder` would otherwise select the
 /// whole library instead of nothing. Callers use this to fail loudly instead.
-/// The Recently Deleted smart folder is not a real folder row, so it never
-/// counts as unmatched.
+/// Recently Deleted is never in the folder list (on stores that keep it as a
+/// folder row, that row is hidden), so it never counts as unmatched. Nor does
+/// the id of a folder in `hiddenFolders` (see `hiddenFolderFilters`).
 func unmatchedFolderFilters(
     filters: [String],
     folders: [NotesFolder],
-    matchContains: Bool = false
+    matchContains: Bool = false,
+    hiddenFolders: [NotesFolder] = []
 ) -> [String] {
     parseListArgument(filters).filter { token in
         if isRecentlyDeletedFolderName(token) { return false }
-        let lowered = token.lowercased()
-        return !folders.contains { folder in
-            folder.id.caseInsensitiveCompare(token) == .orderedSame
-                || folder.name.compare(token, options: .caseInsensitive) == .orderedSame
-                || (matchContains && folder.name.lowercased().contains(lowered))
+        if hiddenFolders.contains(where: { $0.id.caseInsensitiveCompare(token) == .orderedSame }) {
+            return false
         }
+        return !folderFilterMatchesShownFolder(token, folders: folders, matchContains: matchContains)
     }
 }
 
+private func folderFilterMatchesShownFolder(_ token: String, folders: [NotesFolder], matchContains: Bool) -> Bool {
+    let lowered = token.lowercased()
+    return folders.contains { folder in
+        folder.id.caseInsensitiveCompare(token) == .orderedSame
+            || folder.name.compare(token, options: .caseInsensitive) == .orderedSame
+            || (matchContains && folder.name.lowercased().contains(lowered))
+    }
+}
+
+/// Folder filters that name a hidden folder (one `list-folders
+/// --include-hidden` prints) by id and match no shown folder. Hidden folders
+/// are matched by id only, so a filter by name never reaches into them.
+///
+/// The notes of a hidden folder are Recently Deleted notes. Callers accept
+/// these filters when deleted notes are included and otherwise fail with
+/// `hiddenFolderFilterMessage`, instead of reporting an unknown folder.
+func hiddenFolderFilters(
+    filters: [String],
+    folders: [NotesFolder],
+    hiddenFolders: [NotesFolder],
+    matchContains: Bool = false
+) -> [String] {
+    parseListArgument(filters).filter { token in
+        !isRecentlyDeletedFolderName(token)
+            && !folderFilterMatchesShownFolder(token, folders: folders, matchContains: matchContains)
+            && hiddenFolders.contains { $0.id.caseInsensitiveCompare(token) == .orderedSame }
+    }
+}
+
+/// Error for folder filters naming hidden folders while deleted notes are
+/// not included. `remedy` names the option that includes them on the
+/// calling surface (a CLI flag, an MCP argument or a Shortcuts parameter).
+func hiddenFolderFilterMessage(_ tokens: [String], remedy: String) -> String {
+    let names = tokens.map { "'\($0)'" }.joined(separator: ", ")
+    let single = tokens.count == 1
+    let subject = single ? "Folder \(names) is" : "Folders \(names) are"
+    return "\(subject) hidden in Apple Notes (a deleted folder, a folder inside one, "
+        + "a folder of a deleted account, or Recently Deleted), so \(single ? "its" : "their") notes count as "
+        + "Recently Deleted notes. \(remedy) to select them."
+}
+
+/// Apply CLI/MCP/Shortcuts note selection. `hiddenFolders` lets a filter
+/// name a hidden folder by id; its notes (all Recently Deleted) are selected
+/// only when deleted notes are kept.
 func applyNoteSelection(
     notes: [NotesNote],
     folders: [NotesFolder],
@@ -1176,17 +1555,27 @@ func applyNoteSelection(
     matchContains: Bool,
     includeSubfolders: Bool,
     includeDeleted: Bool,
-    noteIds: [String]
+    noteIds: [String],
+    hiddenFolders: [NotesFolder] = []
 ) -> [NotesNote] {
     let tokens = parseListArgument(folderFilters)
     let wantsTrash = tokens.contains { isRecentlyDeletedFolderName($0) }
     let keepDeleted = includeDeleted || wantsTrash
-    let folderIds = matchingFolderIds(
+    var folderIds = matchingFolderIds(
         filters: tokens,
         folders: folders,
         matchContains: matchContains,
         includeDescendants: includeSubfolders
     )
+    if keepDeleted && !hiddenFolders.isEmpty {
+        folderIds.formUnion(matchingFolderIds(
+            filters: hiddenFolderFilters(filters: tokens, folders: folders,
+                                         hiddenFolders: hiddenFolders, matchContains: matchContains),
+            folders: hiddenFolders,
+            includeDescendants: includeSubfolders,
+            matchNames: false
+        ))
+    }
     return selectedNotes(
         from: notes,
         folderIds: folderIds,
@@ -1198,7 +1587,7 @@ func applyNoteSelection(
 
 /// Apply CLI/MCP note selection: listed note ids UNION notes in matching folders.
 /// `includeDeleted` keeps Recently Deleted notes in the pool.
-/// `selectAllTrash` is set when a filter is the Recently Deleted smart folder.
+/// `selectAllTrash` is set when a filter is the Recently Deleted folder.
 func selectedNotes(
     from notes: [NotesNote],
     folderIds: Set<String>,
@@ -1649,6 +2038,7 @@ func generateExportTextContent(
     case .html:     return note.htmlBody ?? ""
     case .txt:      return note.toPlainText()
     case .markdown: return note.toMarkdown()
+    case .anytype:  return note.toAnytypeMarkdown(folderPath: folderName, accountName: accountName)
     case .rtf:      return note.toRTF(fontFamily: rtfFontFamily, fontSize: rtfFontSize)
     case .tex:      return note.toLatex(template: latexTemplate)
     case .json:     return note.toJSON(folderName: folderName, accountName: accountName)
@@ -1661,13 +2051,125 @@ func generateExportTextContent(
     case .opml:
         return concatenating ? note.toOPMLOutline() : note.toOPML()
     case .org:      return note.toOrg()
-    case .rst:      return note.toRST()
-    case .adoc:     return note.toAsciiDoc()
     case .enex:
         return concatenating
             ? note.toENEXNoteElement(attachmentResources: attachmentResources)
             : note.toENEX(attachmentResources: attachmentResources)
     case .pdf, .pdfVector, .docx, .odt, .epub:
         fatalError("Format \(format.rawValue) should not use generateExportTextContent()")
+    }
+}
+
+// MARK: - Export time estimate
+
+/// Estimates the time left in an export from how fast work is getting done.
+///
+/// Two things make it better than notes-done over time-elapsed:
+///
+/// - It counts work, not notes. Each note gets a cost from what is known
+///   before it is exported (its attachments, weighted by type), so a run of
+///   photo-heavy notes ahead raises the estimate before the export reaches
+///   them, and a run of plain text notes lowers it.
+/// - It uses the recent rate, not the average since the start. Throughput is
+///   an exponentially weighted moving average with a time constant of about
+///   ten seconds, so a slowdown or speed-up shows within seconds.
+///
+/// The shown value is steadied: it changes at most once a second, drops
+/// straight to a lower estimate, and climbs only part of the way toward a
+/// higher one, so one heavy note does not make it jump.
+struct ExportTimeEstimator {
+    /// Rate samples are taken over at least this long.
+    static let sampleInterval: TimeInterval = 0.5
+    /// Time constant of the moving average.
+    static let timeConstant: TimeInterval = 10
+    /// How often the shown estimate may change.
+    static let displayInterval: TimeInterval = 1
+    /// Fraction of a rise in the estimate that is shown at each update.
+    static let riseFactor = 0.3
+
+    let totalWork: Double
+    private(set) var doneWork: Double = 0
+    private(set) var doneNotes = 0
+
+    private var rate: Double?
+    private var lastSample: (time: TimeInterval, work: Double) = (0, 0)
+    private var shown: (time: TimeInterval, seconds: TimeInterval)?
+
+    init(totalWork: Double) {
+        self.totalWork = max(totalWork, 0)
+    }
+
+    /// Relative cost of exporting a note. Text is 1; attachments add by
+    /// type, image conversion (HEIC to JPEG) being the slowest. Without
+    /// attachments only their placeholders are rendered, which is cheap.
+    static func cost(of note: NotesNote, includeAttachments: Bool) -> Double {
+        note.attachments.reduce(1) { total, attachment in
+            guard includeAttachments else { return total + 0.2 }
+            let uti = attachment.typeUTI.lowercased()
+            if uti.contains("heic") || uti.contains("heif") { return total + 6 }
+            if uti.hasPrefix("public.") && (uti.contains("jpeg") || uti.contains("png")
+                || uti.contains("image") || uti.contains("tiff") || uti.contains("gif")) {
+                return total + 3
+            }
+            if uti.contains("pdf") || uti.contains("movie") || uti.contains("video")
+                || uti.contains("audio") || uti.contains("mpeg") {
+                return total + 4
+            }
+            return total + 1.5
+        }
+    }
+
+    /// Record a finished note. `elapsed` is seconds since the first note
+    /// started.
+    mutating func noteFinished(cost: Double, elapsed: TimeInterval) {
+        doneWork += cost
+        doneNotes += 1
+        let interval = elapsed - lastSample.time
+        guard interval >= Self.sampleInterval else { return }
+        let sample = (doneWork - lastSample.work) / interval
+        if let current = rate {
+            let weight = 1 - exp(-interval / Self.timeConstant)
+            rate = current + weight * (sample - current)
+        } else {
+            // First sample: the average so far, which is all there is.
+            rate = doneWork / max(elapsed, Self.sampleInterval)
+        }
+        lastSample = (elapsed, doneWork)
+    }
+
+    /// Seconds left, or nil while there is too little to go on: fewer than
+    /// three notes or two seconds in, or the export finished.
+    mutating func remaining(elapsed: TimeInterval) -> TimeInterval? {
+        guard doneNotes >= 3, elapsed >= 2, doneWork < totalWork else { return nil }
+        let currentRate = rate ?? doneWork / elapsed
+        guard currentRate > 0 else { return nil }
+        let estimate = (totalWork - doneWork) / currentRate
+
+        guard let previous = shown else {
+            shown = (elapsed, estimate)
+            return estimate
+        }
+        // What the last shown value has counted down to by now.
+        let projected = max(previous.seconds - (elapsed - previous.time), 0)
+        guard elapsed - previous.time >= Self.displayInterval else { return projected }
+        let next = estimate <= projected ? estimate : projected + Self.riseFactor * (estimate - projected)
+        shown = (elapsed, next)
+        return next
+    }
+
+    /// "a few seconds", "about 40 sec", "about 4 min", "about 1 hr 20 min".
+    static func describe(_ seconds: TimeInterval) -> String {
+        switch seconds {
+        case ..<10:
+            return "a few seconds"
+        case ..<60:
+            return "about \(Int((seconds / 5).rounded()) * 5) sec"
+        case ..<3600:
+            return "about \(max(1, Int((seconds / 60).rounded()))) min"
+        default:
+            let minutes = Int((seconds / 60).rounded())
+            let hours = minutes / 60, rest = minutes % 60
+            return rest == 0 ? "about \(hours) hr" : "about \(hours) hr \(rest) min"
+        }
     }
 }

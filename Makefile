@@ -2,7 +2,8 @@
 # For terminal-based development workflow
 
 .PHONY: help build run clean logs test test-ui test-cli test-all test-formats rebuild install icon \
-        release release-archive release-export release-notarize release-zip release-verify release-clean
+        release release-archive release-export release-notarize release-zip release-verify release-clean \
+        sparkle-keys release-appcast check-licenses
 
 # Configuration
 PROJECT = Apple Notes Exporter/Apple Notes Exporter.xcodeproj
@@ -36,12 +37,29 @@ NOTARY_PROFILE  = ANE-NOTARYTOOL
 # with whatever the .xcconfig / project says. Slow (one xcodebuild call), so
 # only invoke when the variables are actually used (=).
 RELEASE_VERSION  = $(shell xcodebuild -project "$(PROJECT)" -scheme "$(SCHEME)" -configuration Release -showBuildSettings 2>/dev/null | awk '/^ +MARKETING_VERSION = /{print $$3}' | head -1)
-RELEASE_BUILD    = $(shell xcodebuild -project "$(PROJECT)" -scheme "$(SCHEME)" -configuration Release -showBuildSettings 2>/dev/null | awk '/^ +CURRENT_PROJECT_VERSION = /{print $$3}' | head -1)
-# Naming convention from past releases:
-#   build 1  -> AppleNotesExporter_v<VERSION>.zip
-#   build N  -> AppleNotesExporter_v<VERSION>-<N>.zip
-RELEASE_SUFFIX   = $(if $(filter 1,$(RELEASE_BUILD)),,-$(RELEASE_BUILD))
-RELEASE_ZIP_NAME = AppleNotesExporter_v$(RELEASE_VERSION)$(RELEASE_SUFFIX)
+RELEASE_ZIP_NAME = AppleNotesExporter_v$(RELEASE_VERSION)
+
+# Sparkle (automatic updates). Local secrets live in .env, which is gitignored;
+# see .env.example. SPARKLE_PRIVATE_KEY signs the appcast. Without it,
+# Sparkle's tools fall back to the key in the login Keychain.
+-include .env
+export SPARKLE_PRIVATE_KEY
+
+INFO_PLIST       = Apple Notes Exporter/Apple-Notes-Exporter-Info.plist
+APPCAST          = docs/appcast.xml
+APPCAST_STAGING  = $(RELEASE_DIR)/sparkle
+RELEASES_URL     = https://github.com/kzaremski/apple-notes-exporter/releases/download
+RELEASE_PAGE_URL = https://github.com/kzaremski/apple-notes-exporter/releases
+# Release notes shown in Sparkle's update dialog: an HTML fragment (no
+# <html> or <body>) per version, embedded into the appcast.
+RELEASE_NOTES    = release-notes/$(RELEASE_VERSION).html
+# Sparkle's command-line tools ship inside its Swift package. Look in the
+# Makefile's build folder and then in Xcode's DerivedData; set SPARKLE_BIN in
+# .env to point somewhere else.
+# (A shell loop rather than $(wildcard), which splits BUILD_DIR at its spaces.)
+SPARKLE_BIN ?= $(shell for d in "$(BUILD_DIR)/SourcePackages/artifacts/sparkle/Sparkle/bin" \
+                       "$(HOME)"/Library/Developer/Xcode/DerivedData/Apple_Notes_Exporter-*/SourcePackages/artifacts/sparkle/Sparkle/bin; \
+                       do [ -x "$$d/generate_appcast" ] && { echo "$$d"; break; }; done)
 
 # Default target
 help:
@@ -61,6 +79,8 @@ help:
 	@echo "                      Needs Full Disk Access on the terminal."
 	@echo "  make install      - Build and install to /Applications"
 	@echo "  make icon         - Generate app icon from icon/icon.svg"
+	@echo "  make check-licenses - Check every package's license (and NOTICE) is bundled,"
+	@echo "                      current and listed on the license screen."
 	@echo ""
 	@echo "Release flow:"
 	@echo "  make release         - Archive, export, notarize, staple, and produce a"
@@ -72,6 +92,10 @@ help:
 	@echo "  make release-verify  - Verify a built zip (ZIP=path) and print reference"
 	@echo "                          CDHashes for the release notes."
 	@echo "  make release-clean   - Remove the release/ output directory."
+	@echo "  make release-appcast - Add the release zip to docs/appcast.xml, signed with"
+	@echo "                          SPARKLE_PRIVATE_KEY from .env (or the Keychain)."
+	@echo "  make sparkle-keys    - One-time: create the Sparkle key pair, save the"
+	@echo "                          private key to .env and the public key to Info.plist."
 	@echo ""
 	@echo "The notes-export CLI and notes-export-mcp server are built as dependencies"
 	@echo "of the main app target and embedded into Contents/SharedSupport/ of the .app."
@@ -101,7 +125,7 @@ build:
 #   make test-formats OUTPUT=/path FILTER=test FORMATS="pdf html md"  # subset of formats
 OUTPUT ?= $(HOME)/Downloads/ane-format-test
 FILTER ?=
-FORMATS ?= html pdf pdf-vector markdown rtf txt tex json jsonl xml csv opml org rst adoc docx odt epub enex
+FORMATS ?= html pdf pdf-vector markdown anytype rtf txt tex json jsonl xml csv opml org docx odt epub enex
 
 test-formats: build
 	@CLI="$(BUILD_DIR)/Build/Products/$(CONFIG)/$(APP_NAME)/Contents/SharedSupport/notes-export"; \
@@ -253,8 +277,10 @@ release: release-archive release-export release-notarize release-zip
 	@echo "✅ Release complete."
 	@echo "    Artifact: $(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip"
 	@echo "    Upload to GitHub Releases via:"
-	@echo "      gh release create v$(RELEASE_VERSION)$(RELEASE_SUFFIX) \\"
+	@echo "      gh release create v$(RELEASE_VERSION) \\"
 	@echo "        $(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip"
+	@echo "    Then publish the update to Sparkle users:"
+	@echo "      make release-appcast   (and commit $(APPCAST) to main)"
 
 release-archive:
 	@echo "📦 Archiving Release configuration..."
@@ -453,3 +479,80 @@ icon:
 	@echo ""
 	@echo "Generated files in $(ICON_DIR)/:"
 	@ls -lh "$(ICON_DIR)"/icon_*.png 2>/dev/null | awk '{print "  " $$9 " (" $$5 ")"}'
+
+# ─────────────────────────────────────────────────────────────────────────
+# Sparkle updates
+# ─────────────────────────────────────────────────────────────────────────
+
+# One-time setup. generate_keys creates the key pair in the login Keychain, or
+# reuses the one already there. The private key is exported straight into .env
+# without being printed; the public key goes into Info.plist, which is
+# committed, since every build needs it to verify updates. Keep a copy of the
+# private key in a password manager: losing it means existing installs can no
+# longer accept updates.
+sparkle-keys:
+	@if [ -z "$(SPARKLE_BIN)" ]; then \
+		echo "❌ Sparkle's tools were not found. Build the app once so Xcode fetches the package."; exit 1; \
+	fi
+	@if grep -qs '^SPARKLE_PRIVATE_KEY=.' .env; then \
+		echo "❌ .env already has SPARKLE_PRIVATE_KEY. Remove that line first if you mean to replace it."; exit 1; \
+	fi
+	@"$(SPARKLE_BIN)/generate_keys" >/dev/null
+	@set -e; \
+		DIR=$$(mktemp -d -t sparkle-key); \
+		trap 'rm -rf "$$DIR" .env.tmp' EXIT; \
+		"$(SPARKLE_BIN)/generate_keys" -x "$$DIR/key" >/dev/null; \
+		test -s "$$DIR/key"; \
+		touch .env; \
+		{ grep -v '^SPARKLE_PRIVATE_KEY=' .env || true; \
+		  printf 'SPARKLE_PRIVATE_KEY=%s\n' "$$(cat "$$DIR/key")"; } > .env.tmp; \
+		chmod 600 .env.tmp; \
+		mv .env.tmp .env
+	@PUB=$$("$(SPARKLE_BIN)/generate_keys" -p); \
+		/usr/libexec/PlistBuddy -c "Delete :SUPublicEDKey" "$(INFO_PLIST)" >/dev/null 2>&1; \
+		/usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $$PUB" "$(INFO_PLIST)" && \
+		echo "✅ Private key saved to .env (not committed). Copy it into your password manager." && \
+		echo "✅ Public key $$PUB written to $(INFO_PLIST)."
+
+# Add the release zip to the appcast and sign it. Run after the zip is uploaded
+# to the GitHub release, since the appcast points at that download. Existing
+# entries are kept: generate_appcast updates the appcast already in its folder.
+release-appcast:
+	@if [ -z "$(SPARKLE_BIN)" ]; then \
+		echo "❌ Sparkle's tools were not found. Build the app once so Xcode fetches the package."; exit 1; \
+	fi
+	@if [ ! -f "$(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip" ]; then \
+		echo "❌ $(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip not found. Run 'make release' first."; exit 1; \
+	fi
+	@if [ ! -f "$(RELEASE_NOTES)" ]; then \
+		echo "❌ $(RELEASE_NOTES) not found. Write the release notes Sparkle shows in its update dialog."; exit 1; \
+	fi
+	@rm -rf "$(APPCAST_STAGING)" && mkdir -p "$(APPCAST_STAGING)" "$(dir $(APPCAST))"
+	@# The published appcast lives on main. Start from it when this branch has
+	@# no copy, so earlier releases stay in the feed.
+	@if [ -f "$(APPCAST)" ]; then cp "$(APPCAST)" "$(APPCAST_STAGING)/appcast.xml"; \
+	elif git show origin/main:$(APPCAST) > "$(APPCAST_STAGING)/appcast.xml" 2>/dev/null; then \
+		echo "ℹ️  Starting from origin/main's $(APPCAST)."; \
+	else rm -f "$(APPCAST_STAGING)/appcast.xml"; fi
+	@cp "$(RELEASE_DIR)/$(RELEASE_ZIP_NAME).zip" "$(APPCAST_STAGING)/"
+	@cp "$(RELEASE_NOTES)" "$(APPCAST_STAGING)/$(RELEASE_ZIP_NAME).html"
+	@if [ -n "$$SPARKLE_PRIVATE_KEY" ]; then \
+		printf '%s' "$$SPARKLE_PRIVATE_KEY" | "$(SPARKLE_BIN)/generate_appcast" --ed-key-file - \
+			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)/" \
+			--embed-release-notes --full-release-notes-url "$(RELEASE_PAGE_URL)" --link "$(RELEASE_PAGE_URL)" \
+			"$(APPCAST_STAGING)"; \
+	else \
+		echo "ℹ️  SPARKLE_PRIVATE_KEY is not set in .env; using the key in the login Keychain."; \
+		"$(SPARKLE_BIN)/generate_appcast" \
+			--download-url-prefix "$(RELEASES_URL)/v$(RELEASE_VERSION)/" \
+			--embed-release-notes --full-release-notes-url "$(RELEASE_PAGE_URL)" --link "$(RELEASE_PAGE_URL)" \
+			"$(APPCAST_STAGING)"; \
+	fi
+	@cp "$(APPCAST_STAGING)/appcast.xml" "$(APPCAST)"
+	@echo "✅ Updated $(APPCAST). Commit it to main; GitHub Pages serves it to the app."
+
+# Every resolved package's license (and Apache NOTICE file) bundled, current
+# and listed on the license screen. Compares text against the package
+# sources when a build has fetched them; CI runs it after its Debug build.
+check-licenses:
+	@python3 scripts/check-licenses.py

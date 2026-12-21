@@ -34,8 +34,9 @@ struct FormatOptionsView: View {
             // Only wrap non-LaTeX views in ScrollView
             if format == .tex {
                 LaTeXOptionsView(config: $exportViewModel.configurations.latex)
-                    .padding(.trailing, 20)
             } else {
+                // A bordered box like the note selector's list, so options
+                // below the fold read as scrollable rather than cut off.
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         switch format {
@@ -47,15 +48,26 @@ struct FormatOptionsView: View {
                             PDFVectorOptionsView(config: $exportViewModel.configurations.pdfVector)
                         case .rtf:
                             RTFOptionsView(config: $exportViewModel.configurations.rtf)
+                        case .docx, .odt:
+                            // One setting for both: they are the same kind of
+                            // document, so the font follows from one to the other.
+                            DOCXOptionsView(config: $exportViewModel.configurations.docx)
                         default:
                             Text("No configuration options available for this format.")
                                 .foregroundColor(.secondary)
                         }
                     }
-                    .padding(.trailing, 20)
-                    .padding(.bottom, 20)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(SwiftUI.Color(NSColor.controlBackgroundColor))
+                .border(SwiftUI.Color(NSColor.separatorColor), width: 1)
             }
+
+            // Keeps the buttons at the bottom of the fixed-height sheet when
+            // the options are shorter than it.
+            Spacer(minLength: 0)
 
             // Buttons
             HStack {
@@ -80,14 +92,10 @@ struct FormatOptionsView: View {
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.top, 10)
-            .padding(.trailing, 20)
         }
-        .padding(.vertical, 20)
-        .padding(.leading, 20)
-        .padding(.trailing, 0)
-        .frame(width: 600)
-        .frame(maxHeight: 500)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(20)
+        // The same size as the note selector and export sheets.
+        .frame(width: SheetSize.width, height: SheetSize.height)
         .onAppear {
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 if event.keyCode == 53 { // Escape key
@@ -475,4 +483,123 @@ struct RTFOptionsView: View {
             }
         }
     }
+}
+
+// MARK: - DOCX Options
+
+struct DOCXOptionsView: View {
+    @Binding var config: DOCXConfiguration
+
+    /// Commits on end of editing (Return or focus loss), not per keystroke,
+    /// so typing "12" or "10.5" is not clamped halfway through. Shows 11 as
+    /// "11" and 10.5 as "10.5"; out-of-range or non-numeric input is rejected.
+    private static let sizeFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = 1
+        formatter.minimum = NSNumber(value: DOCXConfiguration.sizeRange.lowerBound)
+        formatter.maximum = NSNumber(value: DOCXConfiguration.sizeRange.upperBound)
+        return formatter
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Text("Font Settings")
+                .font(.headline)
+
+            HStack {
+                Text("Font Family:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.fontFamily) {
+                    ForEach(DOCXConfiguration.FontFamily.allCases, id: \.self) { family in
+                        Text(family.displayName).tag(family)
+                    }
+                }
+                .frame(width: 180)
+            }
+
+            HStack {
+                Text("Font Size:")
+                    .frame(width: 120, alignment: .leading)
+                TextField("", value: $config.fontSizePoints, formatter: Self.sizeFormatter)
+                    .frame(width: 60)
+                Stepper("", value: $config.fontSizePoints, in: DOCXConfiguration.sizeRange, step: 1)
+                Text("pt")
+            }
+
+            Text("Headings scale with the body size. Bold, italic, headings, lists and text colors are kept. Shared by Word (DOCX) and OpenDocument (ODT). Word and LibreOffice substitute fonts that are not installed.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            Text("Page Setup")
+                .font(.headline)
+
+            HStack {
+                Text("Page Size:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.pageSize) {
+                    ForEach(PDFConfiguration.PageSize.allCases, id: \.self) { size in
+                        Text(size.rawValue).tag(size)
+                    }
+                }
+                .frame(width: 150)
+            }
+
+            HStack {
+                Text("Orientation:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.orientation) {
+                    ForEach(PDFVectorConfiguration.Orientation.allCases, id: \.self) { orientation in
+                        Text(orientation.rawValue).tag(orientation)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 200)
+            }
+
+            HStack {
+                Text("Margin:")
+                    .frame(width: 120, alignment: .leading)
+                TextField("", value: $config.marginPoints, formatter: Self.marginFormatter)
+                    .frame(width: 60)
+                Stepper("", value: $config.marginPoints, in: DOCXConfiguration.marginRange, step: 9)
+                Text("pt")
+                Text(String(format: "(%.2f in)", config.clampedMarginPoints / 72))
+                    .foregroundColor(.secondary)
+            }
+
+            HStack {
+                Text("Line Spacing:")
+                    .frame(width: 120, alignment: .leading)
+                Picker("", selection: $config.lineSpacing) {
+                    ForEach(DOCXConfiguration.LineSpacing.allCases, id: \.self) { spacing in
+                        Text(spacing.displayName).tag(spacing)
+                    }
+                }
+                .frame(width: 150)
+            }
+
+            Text("The margin applies to all four sides, from 18 pt (0.25 in) to 144 pt (2 in). Default line spacing is Word's 1.08 in DOCX and the app's own in ODT.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Like `sizeFormatter`: commits on end of editing, whole points only,
+    /// out-of-range input rejected.
+    private static let marginFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.maximumFractionDigits = 0
+        formatter.minimum = NSNumber(value: DOCXConfiguration.marginRange.lowerBound)
+        formatter.maximum = NSNumber(value: DOCXConfiguration.marginRange.upperBound)
+        return formatter
+    }()
 }
