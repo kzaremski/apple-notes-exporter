@@ -399,7 +399,7 @@ See [CONTRIBUTORS.txt](CONTRIBUTORS.txt) for the full list.
 Apple Notes Exporter is free software under the
 [GNU General Public License v3.0 or later](LICENSE).
 
-Copyright © 2026 Konstantin Zaremski
+Copyright © 2026 Konstantin Zaremski and contributors
 
 You are free to use it, study how it works, modify it, and share it. If you
 distribute the app or anything built from its source, modified or not, that
