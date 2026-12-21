@@ -343,6 +343,9 @@ Apple Notes Exporter builds on a number of open source Swift packages, including
 
 Thanks to everyone who has contributed to this project:
 
+* [Muhannad (@MuhannadYT)](https://github.com/MuhannadYT) - Added Vector PDF export, redrawing handwritten notes as vector art split across pages
+* [Vasily Zakharov (@vzd3v)](https://github.com/vzd3v) - Stopped exports from copying the Notes database once per note with attachments
+* [Camille Damore (@camilledamore)](https://github.com/camilledamore) - Fixed notes with titles differing only by case overwriting each other on export
 * [Vaughan Risher (@vrisher)](https://github.com/vrisher) - Preserved image attachments in Markdown exports
 * [David Ginsburg (@davideg)](https://github.com/davideg) - Fixed Markdown export to decode HTML entities
 * [Sascha Schneppmüller (@Schneppi)](https://github.com/Schneppi) - Redesigned app icon for v2.0
@@ -360,11 +363,31 @@ See [CONTRIBUTORS.txt](CONTRIBUTORS.txt) for the full list.
       </a>
     </td>
     <td align="center">
+      <a href="https://github.com/MuhannadYT">
+        <img src="https://github.com/MuhannadYT.png?size=80" width="80" height="80" alt="@MuhannadYT" /><br />
+        <sub><b>@MuhannadYT</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/vzd3v">
+        <img src="https://github.com/vzd3v.png?size=80" width="80" height="80" alt="@vzd3v" /><br />
+        <sub><b>@vzd3v</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/camilledamore">
+        <img src="https://github.com/camilledamore.png?size=80" width="80" height="80" alt="@camilledamore" /><br />
+        <sub><b>@camilledamore</b></sub>
+      </a>
+    </td>
+    <td align="center">
       <a href="https://github.com/vrisher">
         <img src="https://github.com/vrisher.png?size=80" width="80" height="80" alt="@vrisher" /><br />
         <sub><b>@vrisher</b></sub>
       </a>
     </td>
+  </tr>
+  <tr>
     <td align="center">
       <a href="https://github.com/davideg">
         <img src="https://github.com/davideg.png?size=80" width="80" height="80" alt="@davideg" /><br />
