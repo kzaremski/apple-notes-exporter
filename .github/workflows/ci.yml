@@ -108,6 +108,36 @@ jobs:
       - name: Unit tests
         run: make test BUILD_DIR=build
 
+      # The filtered test output names a failed test but not why it failed.
+      # Print each failure's message from the result bundle, and keep the
+      # bundle and the full log for a closer look.
+      - name: Show test failures
+        if: failure()
+        run: |
+          bundle=$(ls -dt build/Logs/Test/*.xcresult 2>/dev/null | head -1)
+          if [ -z "$bundle" ]; then echo "No result bundle was written."; exit 0; fi
+          xcrun xcresulttool get test-results summary --path "$bundle" > summary.json
+          python3 - summary.json <<'EOF'
+          import json, sys
+          failures = json.load(open(sys.argv[1])).get("testFailures", [])
+          print(f"{len(failures)} test failure(s)")
+          for f in failures:
+              name = f.get("testIdentifierString") or f.get("testName", "?")
+              text = f.get("failureText", "").replace("\n", " ")
+              print(f"::error title={name}::{text}")
+          EOF
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: |
+            test.log
+            build/Logs/Test/*.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Offline CLI checks
         run: make test-cli BUILD_DIR=build
 
